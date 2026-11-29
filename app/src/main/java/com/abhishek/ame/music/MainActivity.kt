@@ -1080,9 +1080,9 @@ private fun AmeApp(
         }
     }
     LaunchedEffect(localMusicFolderUri, filterNonMusicAudio) {
-        val open = topDetail?.browseId
+        val open = topDetail?.browseId ?: return@LaunchedEffect
         if (open == "local:all" || LocalGroups.folderOf(open) == "local:all") {
-            viewModel.reloadLocalDetail(open!!)
+            viewModel.reloadLocalDetail(open)
         }
     }
     LaunchedEffect(webdavUrl) {
@@ -4446,8 +4446,9 @@ private fun AmeApp(
             val menuIsAudioVersion = if (AppSettings.musicFirst.value) {
                 !isExplicitVideo
             } else {
-                if (optimisticVersionSong != null) {
-                    !optimisticVersionSong!!.isVideo
+                val optimistic = optimisticVersionSong
+                if (optimistic != null) {
+                    !optimistic.isVideo
                 } else {
                     !song.isVideo && convertedVideoId != song.videoId
                 }

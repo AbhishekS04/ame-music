@@ -27,16 +27,18 @@ class AuthStore(context: Context) {
         get() = prefs.getString(KEY_COOKIE, null)
         set(value) = prefs.edit().putString(KEY_COOKIE, value).apply()
 
+    private val sessionLock = Any()
+
     /**
      * The durable account registry. Credentials remain in this encrypted store;
      * the old single-cookie entry is migrated lazily so an update never logs a
      * listener out.
      */
     var sessions: List<GoogleAccountSession>
-        get() {
+        get() = synchronized(sessionLock) {
             val saved = sessionsFromJson(prefs.getString(KEY_SESSIONS, null))
-            if (saved.isNotEmpty()) return saved
-            val legacy = cookie ?: return emptyList()
+            if (saved.isNotEmpty()) return@synchronized saved
+            val legacy = cookie ?: return@synchronized emptyList()
             val profile = YouTubeProfile(
                 profileId = profileId(channelPageId, channelDataSyncId, channelName ?: "Personal"),
                 name = channelName ?: "Personal",
@@ -45,7 +47,7 @@ class AuthStore(context: Context) {
                 authUser = channelAuthUser,
                 isBrandAccount = channelPageId != null,
             )
-            return listOf(GoogleAccountSession(
+            listOf(GoogleAccountSession(
                 accountId = sessionId(legacy, channelDataSyncId), cookie = legacy,
                 profiles = listOf(profile), activeProfileId = profile.profileId,
             )).also { replaceSessions(it) }
@@ -61,14 +63,16 @@ class AuthStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_ACTIVE_PROFILE, value).apply()
 
     val activeSession: GoogleAccountSession?
-        get() = sessions.firstOrNull { it.accountId == activeAccountId }
-            ?: sessions.firstOrNull()
+        get() = synchronized(sessionLock) {
+            sessions.firstOrNull { it.accountId == activeAccountId }
+                ?: sessions.firstOrNull()
+        }
 
-    fun replaceSessions(value: List<GoogleAccountSession>) {
+    fun replaceSessions(value: List<GoogleAccountSession>) = synchronized(sessionLock) {
         prefs.edit().putString(KEY_SESSIONS, value.toJson()).apply()
     }
 
-    fun upsertSession(session: GoogleAccountSession, activate: Boolean = true) {
+    fun upsertSession(session: GoogleAccountSession, activate: Boolean = true) = synchronized(sessionLock) {
         val existing = sessions
         val index = existing.indexOfFirst { it.accountId == session.accountId }
         val next = if (index >= 0) {
@@ -80,19 +84,19 @@ class AuthStore(context: Context) {
         if (activate) select(session.accountId, session.activeProfileId)
     }
 
-    fun select(accountId: String, profileId: String?) {
-        activeAccountId = accountId
+    fun select(accountId: String?, profileId: String?) = synchronized(sessionLock) {
+        activeAccountId = accountId?.takeIf { it.isNotBlank() }
         activeProfileId = profileId
     }
 
-    fun removeAccount(accountId: String): GoogleAccountSession? {
+    fun removeAccount(accountId: String): GoogleAccountSession? = synchronized(sessionLock) {
         val remaining = sessions.filterNot { it.accountId == accountId }
         replaceSessions(remaining)
         val fallback = remaining.firstOrNull()
-        select(fallback?.accountId.orEmpty(), fallback?.activeProfileId)
+        select(fallback?.accountId, fallback?.activeProfileId)
         prefs.edit().putString(KEY_COOKIE, fallback?.cookie).apply()
         BrowserSession.clearGoogleCookies()
-        return fallback
+        fallback
     }
 
     val isSignedIn: Boolean
@@ -185,7 +189,7 @@ class AuthStore(context: Context) {
     /**
      * Signs out of YouTube Music only — the Discord login is a separate account.
      */
-    fun signOut() {
+    fun signOut() = synchronized(sessionLock) {
         prefs.edit().remove(KEY_COOKIE).remove(KEY_SESSIONS)
             .remove(KEY_ACTIVE_ACCOUNT).remove(KEY_ACTIVE_PROFILE).apply()
         clearChannel()

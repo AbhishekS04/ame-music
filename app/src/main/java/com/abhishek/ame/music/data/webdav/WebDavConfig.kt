@@ -102,7 +102,7 @@ fun WebDavAuth.update(url: String, username: String, password: String) {
             else -> -1
         }
     } ?: -1
-    update(
+    updateEndpoint(
         host = WebDavConfig.hostOf(url),
         header = WebDavConfig.basicAuthHeader(username, password),
         scheme = scheme,

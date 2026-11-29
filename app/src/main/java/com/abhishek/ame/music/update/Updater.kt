@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * Manages GitHub Releases update checking, APK downloading, and silent
@@ -29,7 +30,7 @@ class Updater(context: Context) {
 
     private val app = context.applicationContext
     private val json = Json { ignoreUnknownKeys = true }
-    private val client = OkHttpClient()
+    private val client = sharedClient
 
     /** The last whole percent handed to the notification; throttles notification redraws. */
     private var lastReported = -1
@@ -185,24 +186,31 @@ class Updater(context: Context) {
         _state.value = State.Downloading(null)
         onProgress(null)
 
-        val apk = runCatching {
+        val apk = try {
             withContext(Dispatchers.IO) { download(update, onProgress) }
-        }.getOrElse {
-            android.util.Log.w(TAG, "download failed: $it")
-            _state.value = State.Failed(it.message ?: "download")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "download failed: $e")
+            _state.value = State.Failed(e.message ?: "download")
             return
         }
 
-        runCatching { withContext(Dispatchers.IO) { commit(apk) } }
-            .onSuccess { _state.value = State.Installing }
-            .onFailure {
-                android.util.Log.w(TAG, "install failed: $it")
-                apk.delete()
-                _state.value = State.Failed(it.message ?: "install")
-            }
+        try {
+            withContext(Dispatchers.IO) { commit(apk) }
+            _state.value = State.Installing
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            apk.delete()
+            throw e
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "install failed: $e")
+            apk.delete()
+            _state.value = State.Failed(e.message ?: "install")
+        }
     }
 
     private fun download(update: State.Available, onProgress: (Float?) -> Unit): File {
+        require(update.url.startsWith("https://", ignoreCase = true)) { "Refusing non-HTTPS update URL" }
         val target = File(app.cacheDir, "update.apk")
         target.delete()
         lastReported = -1
@@ -284,6 +292,13 @@ class Updater(context: Context) {
 
     companion object {
         private const val TAG = "Updater"
+        private val sharedClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(10, TimeUnit.MINUTES)
+                .build()
+        }
         private val _state = MutableStateFlow<State>(State.Idle)
         private val _channelReleases = MutableStateFlow<Map<UpdateChannel, Release>>(emptyMap())
 

@@ -14,7 +14,11 @@ object WebDavAuth {
     @Volatile var port: Int = -1
 
     /** [host] and [header] as WebDavConfig derives them from the saved server. */
-    fun update(host: String?, header: String?, scheme: String? = null, port: Int = -1) {
+    fun update(host: String?, header: String?) {
+        updateEndpoint(host, header, scheme = null, port = -1)
+    }
+
+    fun updateEndpoint(host: String?, header: String?, scheme: String?, port: Int) {
         this.host = host
         this.authHeader = header
         this.scheme = scheme?.lowercase()

@@ -42,10 +42,14 @@ class UpdateService : Service() {
 
         val updater = Updater(applicationContext)
         scope.launch {
-            updater.fetchAndInstall(url, version, bytes) { progress ->
-                notify(version, progress)
+            try {
+                updater.fetchAndInstall(url, version, bytes) { progress ->
+                    notify(version, progress)
+                }
+            } finally {
+                running = false
+                stopSelf()
             }
-            stopSelf()
         }
         return START_NOT_STICKY
     }

@@ -5,6 +5,7 @@ import android.net.Uri
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.SearchHistory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -76,7 +77,7 @@ object Backup {
                 ?.use { it.write(text.toByteArray()) }
                 ?: error("Couldn't open that file for writing")
             buckets.size
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     /**
@@ -90,7 +91,7 @@ object Backup {
     suspend fun importFrom(context: Context, source: Uri): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
             val text = context.contentResolver.openInputStream(source)
-                ?.use { it.readBytes().decodeToString() }
+                ?.use { readBoundedUtf8(it, MAX_BACKUP_BYTES) }
                 ?: error("Couldn't open that file")
             val file = runCatching { json.decodeFromString(BackupFile.serializer(), text) }
                 .getOrElse { error("That doesn't look like a Ame backup") }
@@ -110,7 +111,25 @@ object Backup {
                 from = file.versionName,
                 at = file.exportedAt,
             )
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private const val MAX_BACKUP_BYTES = 20 * 1024 * 1024
+
+    internal fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                error("Backup file is too large (max ${maxBytes / (1024 * 1024)} MB)")
+            }
+            out.write(buf, 0, read)
         }
+        return out.toByteArray().decodeToString()
     }
 
     /** What an import turned out to contain, for the line shown afterwards. */

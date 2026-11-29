@@ -39,6 +39,7 @@ object CrashReporter {
     private const val PREFS = "crash_reports"
     private const val KEY_ACKNOWLEDGED = "acknowledged"
     private const val MAX_TEXT_CHARS = 64 * 1024
+    private const val MAX_RETAINED_REPORTS = 20
 
     /**
      * Installs the uncaught-exception handler and imports historical exits.
@@ -126,6 +127,15 @@ object CrashReporter {
             appendLine(error.stackTraceToString())
         }
         File(dir, "crash-${System.currentTimeMillis()}.txt").writeText(report)
+        pruneOldReports(dir)
+    }
+
+    private fun pruneOldReports(dir: File) {
+        val files = dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".txt") }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return
+        files.drop(MAX_RETAINED_REPORTS).forEach { runCatching { it.delete() } }
     }
 
     private fun collectHistorical(context: Context) {
