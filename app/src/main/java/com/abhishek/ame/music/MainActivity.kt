@@ -2203,29 +2203,22 @@ private fun AmeApp(
     // 29 on, where MediaStore grants an app its own rows; notifications are
     // only asked for from API 33. So the branches below are mutually exclusive
     // by SDK level, and nothing here can stack two dialogs on each other.
-    var downloadPending by remember { mutableStateOf<List<Song>>(emptyList()) }
-    /**
-     * What the pending batch was asked for as, held alongside it for the same
-     * reason: the storage-permission dialog is a round trip through another
-     * process, and the release has to survive it or a whole album granted
-     * permission arrives as forty loose tracks.
-     */
-    var downloadPendingFrom by remember { mutableStateOf<DownloadTarget?>(null) }
+    var downloadPendingBatches by remember { mutableStateOf<List<Pair<List<Song>, DownloadTarget?>>>(emptyList()) }
     val notifyPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Refusing costs the progress notification, not the download. */ }
     val storagePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        val songs = downloadPending
-        val from = downloadPendingFrom
-        downloadPending = emptyList()
-        downloadPendingFrom = null
+        val batches = downloadPendingBatches
+        downloadPendingBatches = emptyList()
         when {
-            songs.isEmpty() -> Unit
+            batches.isEmpty() -> Unit
             granted -> {
-                songs.forEach { Downloads.enqueue(context, it, from?.title) }
-                if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
+                batches.forEach { (songs, from) ->
+                    songs.forEach { Downloads.enqueue(context, it, from?.title) }
+                    if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
+                }
             }
             // The one case where refusing is fatal: below API 29 there is no
             // other way to reach the Music folder.
@@ -2351,8 +2344,7 @@ private fun AmeApp(
             }
 
             if (needsStorage) {
-                downloadPending = songs
-                downloadPendingFrom = from
+                downloadPendingBatches = downloadPendingBatches + (songs to from)
                 storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             } else {
                 songs.forEach { Downloads.enqueue(context, it, from?.title) }
@@ -5807,6 +5799,8 @@ private fun AmeApp(
                                 .onFailure { e ->
                                     lastfmError = e.message ?: context.getString(R.string.login_failed)
                                 }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             lastfmError = e.message ?: context.getString(R.string.login_failed)
                         } finally {

@@ -113,7 +113,7 @@ object LastFM {
             postAndDecode<TokenResponse>(
                 method = "auth.getToken",
             )
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
     suspend fun getSession(token: String) =
         runCatching {
@@ -121,7 +121,7 @@ object LastFM {
                 method = "auth.getSession",
                 extra = mapOf("token" to token),
             )
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
     fun getAuthUrl(token: String): String {
         val config = runtimeConfig
@@ -140,7 +140,7 @@ object LastFM {
             method = "auth.getMobileSession",
             extra = mapOf("username" to username, "password" to password),
         )
-    }
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
     class LastFmException(
         val code: Int,
@@ -166,7 +166,7 @@ object LastFM {
                     duration?.let { put("duration", it.toString()) }
                 },
         )
-    }
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
     suspend fun scrobble(
         artist: String,
@@ -189,7 +189,7 @@ object LastFM {
                     duration?.let { put("duration[0]", it.toString()) }
                 },
         )
-    }
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
     fun initialize(
         apiKey: String,
@@ -285,7 +285,8 @@ object LastFM {
         if (!response.status.isSuccess()) {
             throw LastFmException(response.status.value, response.status.description)
         }
-        if (responseText.contains("\"error\"")) {
+        val parsed = runCatching { json.parseToJsonElement(responseText) as? kotlinx.serialization.json.JsonObject }.getOrNull()
+        if (parsed != null && "error" in parsed) {
             val error = json.decodeFromString<LastFmError>(responseText)
             throw LastFmException(error.error, error.message)
         }

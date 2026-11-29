@@ -1386,14 +1386,18 @@ class PlaybackService : MediaLibraryService() {
                 mediaIdIn(dataSpec.uri)?.let { id -> runBlocking(about) { DirectSourceGate.awaitOpen(id) } }
                 val directYouTube =
                     dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1"
-                val stream = runBlocking(about) {
-                    withTimeout(RESOLVE_TIMEOUT_MS) {
-                        if (directYouTube) {
-                            SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))
-                        } else {
-                            SourceResolver.resolve(dataSpec.uri)
+                val stream = try {
+                    runBlocking(about) {
+                        withTimeout(RESOLVE_TIMEOUT_MS) {
+                            if (directYouTube) {
+                                SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))
+                            } else {
+                                SourceResolver.resolve(dataSpec.uri)
+                            }
                         }
                     }
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    throw java.io.IOException("Source resolution timed out for ${dataSpec.uri}", e)
                 } ?: throw java.io.IOException(
                     if (directYouTube) {
                         "No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter("n")}"
@@ -7711,10 +7715,10 @@ class PlaybackService : MediaLibraryService() {
                 runCatching { rpc.closeRPC() }
             }
         }
-        scope.cancel()
         QueueShuffle.isCrossfadeTransitioning = null
         crossfade?.release()
         crossfade = null
+        scope.cancel()
         mediaSession?.release()
         mediaSession = null
         player?.removeListener(playbackListener)

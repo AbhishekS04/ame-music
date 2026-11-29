@@ -96,6 +96,9 @@ internal object QuickJsExecutor {
         var started = 0
         /** Engines actually made, for closing them on unload. Guarded by [lock]. */
         val made = mutableListOf<QuickJs>()
+        /** Guarded by [engineLock]: active callers inside [callOn] and retirement flag. */
+        var inFlight = 0
+        var retired = false
     }
 
     /** Whether [moduleId] still has a live pool, i.e. hasn't been evicted. */
@@ -126,7 +129,10 @@ internal object QuickJsExecutor {
                 while (pools.size >= MAX_MODULES) {
                     val lruId = pools.keys.firstOrNull() ?: break
                     TrackLog.d(TAG, "  Evicting LRU module engine: $lruId")
-                    pools.remove(lruId)?.let { addAll(it.made) }
+                    pools.remove(lruId)?.let { pool ->
+                        pool.retired = true
+                        if (pool.inFlight == 0) addAll(pool.made)
+                    }
                 }
             }
         }
@@ -229,25 +235,34 @@ internal object QuickJsExecutor {
     // ── Call ─────────────────────────────────────────────────────────────
 
     suspend fun callExport(moduleId: String, functionName: String, args: List<String>): Result<String> {
-        val pool = synchronized(engineLock) { pools[moduleId] }
-            ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
+        val pool = synchronized(engineLock) {
+            pools[moduleId]?.takeIf { !it.retired }?.also { it.inFlight++ }
+        } ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
 
         TrackLog.d(TAG, "QuickJsExecutor.callExport($moduleId, $functionName) args=$args")
-        return withContext(Dispatchers.Default) {
-            val qjs = try {
-                acquire(moduleId, pool)
-            } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                return@withContext Result.failure(e)
+        return try {
+            withContext(Dispatchers.Default) {
+                val qjs = try {
+                    acquire(moduleId, pool)
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    return@withContext Result.failure(e)
+                }
+                try {
+                    callOn(qjs, moduleId, functionName, args)
+                } finally {
+                    // Back into circulation on every path, including a throw: an
+                    // engine that is never returned is a slot the pool can never
+                    // hand out again, and three of those would deadlock the module.
+                    pool.free.trySend(qjs)
+                }
             }
-            try {
-                callOn(qjs, moduleId, functionName, args)
-            } finally {
-                // Back into circulation on every path, including a throw: an
-                // engine that is never returned is a slot the pool can never
-                // hand out again, and three of those would deadlock the module.
-                pool.free.trySend(qjs)
+        } finally {
+            val closeNow = synchronized(engineLock) {
+                pool.inFlight--
+                if (pool.retired && pool.inFlight == 0) pool.made.toList() else emptyList()
             }
+            closeNow.forEach { runCatching { it.close() } }
         }
     }
 
@@ -292,6 +307,7 @@ internal object QuickJsExecutor {
                 TrackLog.d(TAG, "  callExport result (${rawResult.length} chars): ${rawResult.take(500)}")
                 rawResult
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 TrackLog.e(TAG, "  ✗ callExport FAILED for $moduleId.$functionName: ${it.message}", it)
             }
         }
@@ -299,14 +315,22 @@ internal object QuickJsExecutor {
     // ── Unload ───────────────────────────────────────────────────────────
 
     fun unload(moduleId: String) {
-        val closing = synchronized(engineLock) { pools.remove(moduleId) }?.made.orEmpty()
+        val closing = synchronized(engineLock) {
+            pools.remove(moduleId)?.let { pool ->
+                pool.retired = true
+                if (pool.inFlight == 0) pool.made.toList() else emptyList()
+            }.orEmpty()
+        }
         closing.forEach { runCatching { it.close() } }
         TrackLog.d(TAG, "QuickJsExecutor.unload($moduleId)")
     }
 
     fun unloadAll() {
         val all = synchronized(engineLock) {
-            val values = pools.values.flatMap { it.made }
+            val values = pools.values.flatMap { pool ->
+                pool.retired = true
+                if (pool.inFlight == 0) pool.made.toList() else emptyList()
+            }
             pools.clear()
             values
         }

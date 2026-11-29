@@ -2409,6 +2409,7 @@ object AudioCache {
                 }
             }
         }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
             // Expected on a skip, and never worth failing playback over — see
             // [readAheadCacheFactory] for why this is now also the ordinary
             // shape of losing the race to the player.

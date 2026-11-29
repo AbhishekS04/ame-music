@@ -72,7 +72,7 @@ object SmbClient {
                 }
             }
             Listing(audio, images)
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     /**

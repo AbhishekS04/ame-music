@@ -10,17 +10,33 @@ package com.abhishek.ame.music.data.webdav
 object WebDavAuth {
     @Volatile var host: String? = null
     @Volatile var authHeader: String? = null
+    @Volatile var scheme: String? = null
+    @Volatile var port: Int = -1
 
     /** [host] and [header] as WebDavConfig derives them from the saved server. */
-    fun update(host: String?, header: String?) {
+    fun update(host: String?, header: String?, scheme: String? = null, port: Int = -1) {
         this.host = host
-        authHeader = header
+        this.authHeader = header
+        this.scheme = scheme?.lowercase()
+        this.port = port
     }
 
-    fun shouldAuthorize(requestHost: String): Boolean {
+    fun shouldAuthorize(requestHost: String): Boolean =
+        shouldAuthorize(requestHost, requestScheme = null, requestPort = -1)
+
+    fun shouldAuthorize(requestHost: String, requestScheme: String?, requestPort: Int): Boolean {
         val expected = host ?: return false
         val header = authHeader ?: return false
         if (header.isBlank()) return false
-        return requestHost.equals(expected, ignoreCase = true)
+        if (!requestHost.equals(expected, ignoreCase = true)) return false
+        val expectedScheme = scheme
+        if (expectedScheme != null && requestScheme != null && !requestScheme.equals(expectedScheme, ignoreCase = true)) {
+            return false
+        }
+        val expectedPort = port
+        if (expectedPort > 0 && requestPort > 0 && requestPort != expectedPort) {
+            return false
+        }
+        return true
     }
 }

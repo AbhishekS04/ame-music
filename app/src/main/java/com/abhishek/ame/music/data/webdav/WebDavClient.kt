@@ -102,7 +102,7 @@ object WebDavClient {
                 }
             }
             Listing(foundAudio.values.toList(), foundImages.values.toList())
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     suspend fun listAudioFiles(

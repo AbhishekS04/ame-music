@@ -45,6 +45,8 @@ class DownloadService : Service() {
     /** What the notification is currently about. */
     @Volatile
     private var current: Song? = null
+    private var lastStartId: Int = 0
+    private var cancelledAll = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,6 +56,7 @@ class DownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         // Must happen within a few seconds of the start request whatever the
         // intent turns out to be, the cancel below included — a service started
         // with startForegroundService and never promoted takes the app down
@@ -61,11 +64,13 @@ class DownloadService : Service() {
         promote()
 
         if (intent?.action == ACTION_CANCEL_ALL) {
+            cancelledAll = true
             Downloads.active.value.keys.toList().forEach(Downloads::cancel)
             shutdown(stopWork = true)
             return START_NOT_STICKY
         }
 
+        cancelledAll = false
         if (drain == null) {
             drain = scope.launch {
                 drainQueue()
@@ -152,13 +157,35 @@ class DownloadService : Service() {
         notifier?.cancel()
         drain = null
         notifier = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (stopWork) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        // Only stop if no newer startId arrived while draining; otherwise
+        // keep running and start a fresh drain for the newly queued track.
+        if (stopSelfResult(lastStartId)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            drain = scope.launch {
+                drainQueue()
+                shutdown(stopWork = false)
+            }
+            notifier = scope.launch { reflectProgress() }
+        }
     }
 
     override fun onDestroy() {
         scope.cancel()
         Downloads.onStopped()
+        if (!cancelledAll && Downloads.busy()) {
+            runCatching {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    applicationContext,
+                    Intent(applicationContext, DownloadService::class.java),
+                )
+            }
+        }
         super.onDestroy()
     }
 

@@ -165,6 +165,8 @@ object AppUpdateChecker {
                     }
                 }
             }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
         }
 
         refreshAvailableForChannel(AppSettings.updateChannel.value)
@@ -231,7 +233,8 @@ object AppUpdateChecker {
         runCatching {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
-            val target = File(dir, "ame-${info.version}.apk")
+            val safeVersion = info.version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val target = File(dir, "ame-$safeVersion.apk")
 
             val request = Request.Builder().url(url).build()
             Http.client.newCall(request).execute().use { response ->
@@ -262,6 +265,7 @@ object AppUpdateChecker {
             }
             _download.value = DownloadState.Ready(target)
         }.onFailure { error ->
+            if (error is kotlinx.coroutines.CancellationException) throw error
             _download.value = if (downloadCancelled) {
                 DownloadState.Idle
             } else {
@@ -340,31 +344,50 @@ object AppUpdateChecker {
         }
     }
 
-    /** A version split into its numeric dotted parts and pre-release suffix info. */
+    /** A version split into its numeric dotted parts and pre-release identifiers. */
     private data class ParsedVersion(
         val parts: List<Int>,
-        val isPreRelease: Boolean,
-        val preReleaseNum: Int = 0,
-    )
+        val preRelease: List<String>,
+    ) {
+        val isPreRelease: Boolean get() = preRelease.isNotEmpty()
+    }
 
     private fun parseVersion(raw: String): ParsedVersion {
-        val dash = raw.indexOf('-')
-        val base = if (dash >= 0) raw.substring(0, dash) else raw
-        val isPre = dash >= 0
-        var preNum = 0
-        if (isPre) {
-            val suffix = raw.substring(dash + 1)
-            preNum = suffix.filter { it.isDigit() }.toIntOrNull() ?: 0
+        val clean = raw.trim().substringBefore('+')
+        val dash = clean.indexOf('-')
+        val base = if (dash >= 0) clean.substring(0, dash) else clean
+        val pre = if (dash >= 0) {
+            clean.substring(dash + 1).split('.').filter { it.isNotEmpty() }
+        } else {
+            emptyList()
         }
         return ParsedVersion(
-            parts = base.split(".").map { it.toIntOrNull() ?: 0 },
-            isPreRelease = isPre,
-            preReleaseNum = preNum,
+            parts = base.split('.').map { it.toIntOrNull() ?: 0 },
+            preRelease = pre,
         )
     }
 
+    private fun comparePreRelease(a: List<String>, b: List<String>): Int {
+        for (i in 0 until maxOf(a.size, b.size)) {
+            if (i >= a.size) return -1
+            if (i >= b.size) return 1
+            val sa = a[i]
+            val sb = b[i]
+            val na = sa.toIntOrNull()
+            val nb = sb.toIntOrNull()
+            val cmp = when {
+                na != null && nb != null -> na.compareTo(nb)
+                na != null -> -1 // numeric identifiers have lower precedence than non-numeric per SemVer 2.0
+                nb != null -> 1
+                else -> sa.compareTo(sb, ignoreCase = true)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
+    }
+
     /**
-     * Numeric, dot-separated comparison with pre-release handling.
+     * Numeric, dot-separated comparison with SemVer pre-release handling.
      */
     fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
@@ -377,7 +400,7 @@ object AppUpdateChecker {
         if (c.isPreRelease && !l.isPreRelease) return true
         if (!c.isPreRelease && l.isPreRelease) return false
         if (c.isPreRelease && l.isPreRelease) {
-            return l.preReleaseNum > c.preReleaseNum
+            return comparePreRelease(l.preRelease, c.preRelease) > 0
         }
         return false
     }

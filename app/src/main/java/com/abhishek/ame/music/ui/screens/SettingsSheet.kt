@@ -1902,6 +1902,8 @@ fun SettingsScreen(
                                     .onFailure { e ->
                                         lastfmError = e.message ?: context.getString(R.string.login_failed)
                                     }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 lastfmError = e.message ?: context.getString(R.string.login_failed)
                             } finally {

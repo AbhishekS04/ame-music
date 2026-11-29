@@ -95,6 +95,7 @@ Java_com_abhishek_ame_music_playback_dsd_DsdBlockDecoder_create(JNIEnv* env, job
 extern "C" JNIEXPORT void JNICALL
 Java_com_abhishek_ame_music_playback_dsd_DsdBlockDecoder_reset(JNIEnv*, jobject, jlong handle, jlong byte, jlong frame) {
     auto* d = reinterpret_cast<Decoder*>(handle);
+    if (!d || byte < 0 || frame < 0) return;
     d->source = byte; d->frame = frame; d->position = 0; d->full = 0;
     std::fill(d->history.begin(), d->history.end(), 0);
 }

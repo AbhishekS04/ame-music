@@ -183,6 +183,7 @@ fun MeshGradientBackground(
             .background(baseColor)
             .blur(blurRadius),
     ) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
         val anchors = listOf(
             Offset(0.20f, 0.25f),
             Offset(0.80f, 0.20f),

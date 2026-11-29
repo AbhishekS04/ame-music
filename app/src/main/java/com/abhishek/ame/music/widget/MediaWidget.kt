@@ -130,7 +130,8 @@ abstract class MediaWidget : AppWidgetProvider() {
         fun refresh(context: Context) {
             val app = context.applicationContext
             MediaWidgetPill.refresh(app)
-            scope.launch {
+            refreshJob?.cancel()
+            refreshJob = scope.launch {
                 val manager = runCatching { AppWidgetManager.getInstance(app) }.getOrNull() ?: return@launch
                 for ((provider, fallbackWidthDp) in PROVIDERS) {
                     val ids = runCatching {
@@ -187,23 +188,12 @@ abstract class MediaWidget : AppWidgetProvider() {
             key: String,
             fallbackWidthDp: Int,
         ) {
+            val gen = genSeq.incrementAndGet()
+            renderGen[id] = gen
             val size = measure(context, manager, id, fallbackWidthDp)
             val cached = MediaWidgetArt.peek(key, size.widthPx, size.heightPx, size.bandPx)
             if (cached == null) {
-                // The picture still has to be drawn, and that can mean a network
-                // fetch. Push the transport now so a tap is answered in a frame;
-                // the artwork catches up below.
-                //
-                // With the cover this widget last drew, not with nothing. A
-                // RemoteViews replaces the whole tree, so leaving widget_art
-                // unset does not leave it alone — it clears it, and the layout's
-                // placeholder background shows through. That is only correct if
-                // the render below then succeeds; when it fails, or times out, or
-                // never gets a turn, the wipe is all that happens and the widget
-                // sits on a gradient until something else refreshes it. Holding
-                // the old cover for the fraction of a second the new one takes is
-                // the smaller wrong: it is briefly the wrong picture rather than
-                // durably no picture.
+                if (renderGen[id] != gen) return
                 manager.push(id, views(context, snapshot, size, lastArt[id]))
             }
             val art = cached ?: MediaWidgetArt.render(
@@ -215,6 +205,7 @@ abstract class MediaWidget : AppWidgetProvider() {
                 key = key,
                 cornerRadiusPx = size.cornerRadiusPx,
             )
+            if (renderGen[id] != gen) return
             lastArt[id] = art
             manager.push(id, views(context, snapshot, size, art))
         }
@@ -428,6 +419,10 @@ abstract class MediaWidget : AppWidgetProvider() {
          * [refresh] is not called from a receiver at all.
          */
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        @Volatile
+        private var refreshJob: kotlinx.coroutines.Job? = null
+        private val genSeq = java.util.concurrent.atomic.AtomicLong(0)
+        private val renderGen = ConcurrentHashMap<Int, Long>()
 
         /** How long any one widget's artwork may take before it is given up on. */
         private const val RENDER_TIMEOUT_MS = 8_000L
@@ -450,7 +445,7 @@ abstract class MediaWidget : AppWidgetProvider() {
          */
         private val lastArt = ConcurrentHashMap<Int, Bitmap>()
 
-        private const val MAX_BITMAP_PX = 1_200f
+        private const val MAX_BITMAP_PX = 440f
 
         private const val ALPHA_ENABLED = 255
         private const val ALPHA_DISABLED = 90

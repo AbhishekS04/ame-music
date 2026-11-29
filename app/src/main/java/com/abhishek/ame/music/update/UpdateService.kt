@@ -29,11 +29,16 @@ class UpdateService : Service() {
         val version = intent?.getStringExtra(EXTRA_VERSION).orEmpty()
         val bytes = intent?.getLongExtra(EXTRA_BYTES, 0L) ?: 0L
 
-        if (url.isNullOrEmpty() || running) return START_NOT_STICKY
-        running = true
-
         channel()
         startForeground(NOTIFICATION_ID, notification(version, null))
+
+        if (url.isNullOrEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (running) return START_NOT_STICKY
+        running = true
 
         val updater = Updater(applicationContext)
         scope.launch {

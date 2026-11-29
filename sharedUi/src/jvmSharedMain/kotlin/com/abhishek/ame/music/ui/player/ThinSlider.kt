@@ -148,6 +148,8 @@ fun ThinSlider(
         label = "fillFactor",
     )
 
+    val currentOnValueChange by androidx.compose.runtime.rememberUpdatedState(onValueChange)
+    val currentOnValueChangeFinished by androidx.compose.runtime.rememberUpdatedState(onValueChangeFinished)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -159,8 +161,10 @@ fun ThinSlider(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val w = size.width
+                    if (w <= 0) return@awaitEachGesture
                     dragging = true
-                    onValueChange((down.position.x / size.width).coerceIn(0f, 1f))
+                    currentOnValueChange((down.position.x / w).coerceIn(0f, 1f))
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -170,13 +174,16 @@ fun ThinSlider(
                             break
                         }
                         if (pointer.positionChanged()) {
-                            onValueChange((pointer.position.x / size.width).coerceIn(0f, 1f))
+                            val curW = size.width
+                            if (curW > 0) {
+                                currentOnValueChange((pointer.position.x / curW).coerceIn(0f, 1f))
+                            }
                             pointer.consume()
                         }
                     }
 
                     dragging = false
-                    onValueChangeFinished?.invoke()
+                    currentOnValueChangeFinished?.invoke()
                 }
             },
         contentAlignment = Alignment.Center,
@@ -374,10 +381,11 @@ fun rememberMixPulse(mixBlend: () -> MixBlend?, enabled: Boolean): MixPulse {
                 last = now
                 val blend = pulse.blendNow()
                 val beatNanos = blend?.beatMs?.takeIf { it > 0f }?.let { it * 1_000_000.0 }
+                val beatNanosLong = beatNanos?.toLong()?.takeIf { it > 0L }
                 var phase = pulse.phase
-                if (beatNanos != null && blend != null) {
+                if (beatNanos != null && beatNanosLong != null && blend != null) {
                     phase += dt / beatNanos
-                    val target = Math.floorMod(now - blend.beatAnchorNanos, beatNanos.toLong()) / beatNanos
+                    val target = Math.floorMod(now - blend.beatAnchorNanos, beatNanosLong) / beatNanos
                     // Shortest way round the circle to where the beat should be. The very first
                     // lock snaps — nothing is showing yet — and every one after only leans.
                     val error = ((target - phase) % 1.0 + 1.5) % 1.0 - 0.5

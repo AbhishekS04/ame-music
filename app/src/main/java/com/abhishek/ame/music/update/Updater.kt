@@ -34,7 +34,6 @@ class Updater(context: Context) {
     /** The last whole percent handed to the notification; throttles notification redraws. */
     private var lastReported = -1
 
-    private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
 
     data class Release(
@@ -46,7 +45,6 @@ class Updater(context: Context) {
 
     enum class UpdateChannel { STABLE, BETA }
 
-    private val _channelReleases = MutableStateFlow<Map<UpdateChannel, Release>>(emptyMap())
     val channelReleases: StateFlow<Map<UpdateChannel, Release>> = _channelReleases.asStateFlow()
 
     sealed interface State {
@@ -75,12 +73,15 @@ class Updater(context: Context) {
         installedVersionName: String = BuildConfig.VERSION_NAME,
     ) {
         _state.value = State.Checking
-        val result = runCatching { withContext(Dispatchers.IO) { fetchRelease(channel) } }
-            .getOrElse {
-                android.util.Log.w(TAG, "check failed: $it")
-                _state.value = State.Failed(it.message ?: "network")
-                return
-            }
+        val result = try {
+            withContext(Dispatchers.IO) { fetchRelease(channel) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "check failed: $e")
+            _state.value = State.Failed(e.message ?: "network")
+            return
+        }
 
         if (result != null) {
             _channelReleases.value += (channel to result)
@@ -243,19 +244,27 @@ class Updater(context: Context) {
             PackageInstaller.SessionParams.MODE_FULL_INSTALL,
         )
         val sessionId = installer.createSession(params)
-        installer.openSession(sessionId).use { session ->
-            session.openWrite("update_stream", 0, apk.length()).use { output ->
-                apk.inputStream().use { it.copyTo(output) }
-                session.fsync(output)
+        var committed = false
+        try {
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("update_stream", 0, apk.length()).use { output ->
+                    apk.inputStream().use { it.copyTo(output) }
+                    session.fsync(output)
+                }
+                session.commit(
+                    PendingIntent.getBroadcast(
+                        app,
+                        0,
+                        Intent(app, InstallReceiver::class.java).setPackage(app.packageName),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    ).intentSender,
+                )
+                committed = true
             }
-            session.commit(
-                PendingIntent.getBroadcast(
-                    app,
-                    0,
-                    Intent(app, InstallReceiver::class.java).setPackage(app.packageName),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-                ).intentSender,
-            )
+        } finally {
+            if (!committed) {
+                runCatching { installer.abandonSession(sessionId) }
+            }
         }
         apk.delete()
     }
@@ -275,6 +284,8 @@ class Updater(context: Context) {
 
     companion object {
         private const val TAG = "Updater"
+        private val _state = MutableStateFlow<State>(State.Idle)
+        private val _channelReleases = MutableStateFlow<Map<UpdateChannel, Release>>(emptyMap())
 
         const val REPO = "AbhishekS04/ame-music"
 
