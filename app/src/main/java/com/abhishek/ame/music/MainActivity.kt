@@ -3412,7 +3412,7 @@ private fun AmeApp(
                                 onTopPickClick = openTopPick,
                                 onMoodClick = playMood,
                                 onMoodsShowAll = { navigator.push(AppRoute.Moods) },
-                                artworkMotion = artworkMotion,
+                                artworkMotion = artworkMotion && !isPreview && selectedTab == TAB_HOME,
                                 onTopPickLongPress = { pick ->
                                     pick.browseId?.let { browseId ->
                                         onShelfLongPress(

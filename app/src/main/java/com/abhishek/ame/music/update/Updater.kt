@@ -293,7 +293,7 @@ class Updater(context: Context) {
     companion object {
         private const val TAG = "Updater"
         private val sharedClient by lazy {
-            OkHttpClient.Builder()
+            com.abhishek.ame.music.data.Http.client.newBuilder()
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(10, TimeUnit.MINUTES)

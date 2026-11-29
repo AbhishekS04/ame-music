@@ -188,6 +188,7 @@ fun ThinSlider(
             },
         contentAlignment = Alignment.Center,
     ) {
+        val featherBrushCache = remember { FeatherBrushCache() }
         Canvas(
             Modifier
                 .fillMaxWidth()
@@ -212,23 +213,15 @@ fun ThinSlider(
                     val feather = (span * WINDOW_FEATHER_SHARE)
                         .coerceIn(WINDOW_FEATHER_MIN.toPx(), WINDOW_FEATHER_MAX.toPx())
                         .coerceAtMost(span / 2f)
-                    val f = feather / span
-                    val full = markerColor.alpha * windowAlpha
-                    // Smoothstep down each feather: no slope break where the
-                    // ramp meets the flat middle, so there is no line for the
-                    // eye to catch at either end.
-                    val ramp = (0..WINDOW_FEATHER_STEPS).map { step ->
-                        val t = step / WINDOW_FEATHER_STEPS.toFloat()
-                        t to markerColor.copy(alpha = full * t * t * (3f - 2f * t))
-                    }
-                    val stops = ramp.map { (t, c) -> f * t to c } +
-                        ramp.reversed().map { (t, c) -> 1f - f * t to c }
+                    val brush = featherBrushCache.get(
+                        from = from,
+                        to = to,
+                        featherFraction = feather / span,
+                        color = markerColor,
+                        alpha = markerColor.alpha * windowAlpha,
+                    )
                     drawRoundRect(
-                        brush = Brush.horizontalGradient(
-                            colorStops = stops.toTypedArray(),
-                            startX = from,
-                            endX = to,
-                        ),
+                        brush = brush,
                         size = size,
                         cornerRadius = radius,
                     )
@@ -472,6 +465,13 @@ private fun MixSheen(height: Dp, color: Color) {
         ),
         label = "mixSheenPhase",
     )
+    val colorStops = remember(color) {
+        arrayOf(
+            0f to Color.Transparent,
+            0.5f to color,
+            1f to Color.Transparent,
+        )
+    }
     Canvas(
         Modifier
             .fillMaxWidth()
@@ -481,11 +481,7 @@ private fun MixSheen(height: Dp, color: Color) {
         val x = phase * size.width
         drawRoundRect(
             brush = Brush.horizontalGradient(
-                colorStops = arrayOf(
-                    0f to Color.Transparent,
-                    0.5f to color,
-                    1f to Color.Transparent,
-                ),
+                colorStops = colorStops,
                 startX = x,
                 endX = x + band,
             ),
@@ -495,5 +491,56 @@ private fun MixSheen(height: Dp, color: Color) {
             // crossed the rounded ends.
             cornerRadius = CornerRadius(size.height / 2f),
         )
+    }
+}
+
+private class FeatherBrushCache {
+    private var lastFrom = Float.NaN
+    private var lastTo = Float.NaN
+    private var lastFeather = Float.NaN
+    private var lastColor = Color.Unspecified
+    private var lastAlpha = Float.NaN
+    private var cached: Brush? = null
+
+    fun get(
+        from: Float,
+        to: Float,
+        featherFraction: Float,
+        color: Color,
+        alpha: Float,
+    ): Brush {
+        val existing = cached
+        if (existing != null &&
+            from == lastFrom &&
+            to == lastTo &&
+            featherFraction == lastFeather &&
+            color == lastColor &&
+            alpha == lastAlpha
+        ) {
+            return existing
+        }
+        val count = WINDOW_FEATHER_STEPS + 1
+        val stops = Array(count * 2) { i ->
+            if (i < count) {
+                val t = i / WINDOW_FEATHER_STEPS.toFloat()
+                (featherFraction * t) to color.copy(alpha = alpha * t * t * (3f - 2f * t))
+            } else {
+                val rev = (count * 2 - 1) - i
+                val t = rev / WINDOW_FEATHER_STEPS.toFloat()
+                (1f - featherFraction * t) to color.copy(alpha = alpha * t * t * (3f - 2f * t))
+            }
+        }
+        return Brush.horizontalGradient(
+            colorStops = stops,
+            startX = from,
+            endX = to,
+        ).also {
+            lastFrom = from
+            lastTo = to
+            lastFeather = featherFraction
+            lastColor = color
+            lastAlpha = alpha
+            cached = it
+        }
     }
 }

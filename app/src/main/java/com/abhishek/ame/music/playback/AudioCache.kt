@@ -201,6 +201,14 @@ object AudioCache {
 
     private lateinit var appContext: Context
 
+    @Volatile
+    private var initStarted = false
+    private val initReady = java.util.concurrent.CountDownLatch(1)
+
+    private fun awaitInit() {
+        if (initStarted) initReady.await()
+    }
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
@@ -222,48 +230,53 @@ object AudioCache {
      * dropping the spans that named them.
      */
     fun init(context: Context) {
-        appContext = context.applicationContext
-        evictor.maxBytes = AppSettings.audioCacheLimitBytes.value
-        val dir = File(context.noBackupFilesDir, CACHE_DIR_NAME)
-        val databaseProvider = StandaloneDatabaseProvider(context)
-        migrateFromCacheDir(File(context.cacheDir, LEGACY_CACHE_DIR_NAME), dir, databaseProvider)
-        cache = SimpleCache(dir, evictor, databaseProvider)
-        // Builds before album/explicit/video-aware and credit-aware matching
-        // may have cached a completely different recording under a YouTube
-        // track's `#alt` key.
-        // Those bytes otherwise outlive the matcher fix: playback serves them
-        // without resolving, then refuses the correct 320kbps replacement as
-        // no quality gain. Drop only the substitution-capable entries once;
-        // ordinary YouTube cache entries remain warm.
-        val state = context.getSharedPreferences(CACHE_STATE_PREFS, Context.MODE_PRIVATE)
-        // Replaces wiping the whole cache on every app update, which emptied
-        // the Cached songs folder each time a new build was installed. Only a
-        // build that actually changes what a key means, or how its bytes are
-        // laid out, bumps [CACHE_FORMAT]. An install that has never recorded a
-        // format is taken to be current rather than wiped.
-        val format = state.getInt(KEY_CACHE_FORMAT, -1)
-        if (format in 0 until CACHE_FORMAT) {
-            cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
-            TrackLog.d(TAG, "cleared the song cache for cache format $CACHE_FORMAT")
-        }
-        if (format != CACHE_FORMAT) state.edit().putInt(KEY_CACHE_FORMAT, CACHE_FORMAT).apply()
-        if (state.getInt(KEY_MATCHING_SCHEMA, 0) < MATCHING_SCHEMA) {
-            val stale = cache.keys.filter { it.endsWith(ALT_SUFFIX) }
-            stale.forEach { runCatching { cache.removeResource(it) } }
-            state.edit().putInt(KEY_MATCHING_SCHEMA, MATCHING_SCHEMA).apply()
-            TrackLog.d(TAG, "invalidated ${stale.size} source cache entries after matcher upgrade")
-        }
-        // Nothing is playing yet, so a partial addon file has nobody to finish
-        // it — see [dropForeignEntries]. Whole ones stay.
-        dropForeignEntries(keep = emptySet())
-        // A SimpleCache can only be opened once per process, so the ceiling
-        // moves by mutating this evictor rather than reopening the cache —
-        // see [DynamicLruCacheEvictor].
-        scope.launch {
-            AppSettings.audioCacheLimitBytes.collect { maxBytes ->
-                evictor.maxBytes = maxBytes
-                evictor.applyNow(cache)
+        initStarted = true
+        try {
+            appContext = context.applicationContext
+            evictor.maxBytes = AppSettings.audioCacheLimitBytes.value
+            val dir = File(context.noBackupFilesDir, CACHE_DIR_NAME)
+            val databaseProvider = StandaloneDatabaseProvider(context)
+            migrateFromCacheDir(File(context.cacheDir, LEGACY_CACHE_DIR_NAME), dir, databaseProvider)
+            cache = SimpleCache(dir, evictor, databaseProvider)
+            // Builds before album/explicit/video-aware and credit-aware matching
+            // may have cached a completely different recording under a YouTube
+            // track's `#alt` key.
+            // Those bytes otherwise outlive the matcher fix: playback serves them
+            // without resolving, then refuses the correct 320kbps replacement as
+            // no quality gain. Drop only the substitution-capable entries once;
+            // ordinary YouTube cache entries remain warm.
+            val state = context.getSharedPreferences(CACHE_STATE_PREFS, Context.MODE_PRIVATE)
+            // Replaces wiping the whole cache on every app update, which emptied
+            // the Cached songs folder each time a new build was installed. Only a
+            // build that actually changes what a key means, or how its bytes are
+            // laid out, bumps [CACHE_FORMAT]. An install that has never recorded a
+            // format is taken to be current rather than wiped.
+            val format = state.getInt(KEY_CACHE_FORMAT, -1)
+            if (format in 0 until CACHE_FORMAT) {
+                cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
+                TrackLog.d(TAG, "cleared the song cache for cache format $CACHE_FORMAT")
             }
+            if (format != CACHE_FORMAT) state.edit().putInt(KEY_CACHE_FORMAT, CACHE_FORMAT).apply()
+            if (state.getInt(KEY_MATCHING_SCHEMA, 0) < MATCHING_SCHEMA) {
+                val stale = cache.keys.filter { it.endsWith(ALT_SUFFIX) }
+                stale.forEach { runCatching { cache.removeResource(it) } }
+                state.edit().putInt(KEY_MATCHING_SCHEMA, MATCHING_SCHEMA).apply()
+                TrackLog.d(TAG, "invalidated ${stale.size} source cache entries after matcher upgrade")
+            }
+            // Nothing is playing yet, so a partial addon file has nobody to finish
+            // it — see [dropForeignEntries]. Whole ones stay.
+            dropForeignEntries(keep = emptySet())
+            // A SimpleCache can only be opened once per process, so the ceiling
+            // moves by mutating this evictor rather than reopening the cache —
+            // see [DynamicLruCacheEvictor].
+            scope.launch {
+                AppSettings.audioCacheLimitBytes.collect { maxBytes ->
+                    evictor.maxBytes = maxBytes
+                    evictor.applyNow(cache)
+                }
+            }
+        } finally {
+            initReady.countDown()
         }
     }
 
@@ -1302,13 +1315,16 @@ object AudioCache {
             .onFailure { TrackLog.d(TAG, "cache entry $key still in use: ${it.message}", about = videoId) }
     }
 
-    private fun cacheFactory(upstream: DataSource.Factory) = CacheDataSource.Factory()
-        .setCache(cache)
-        .setUpstreamDataSourceFactory(upstream)
-        .setCacheKeyFactory(keyFactory)
-        // A cache write that fails (full disk, evicted mid-write) should drop
-        // to streaming, not surface as a playback error.
-        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    private fun cacheFactory(upstream: DataSource.Factory): CacheDataSource.Factory {
+        awaitInit()
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setCacheKeyFactory(keyFactory)
+            // A cache write that fails (full disk, evicted mid-write) should drop
+            // to streaming, not surface as a playback error.
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
 
     /**
      * As [cacheFactory], minus [CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR] —

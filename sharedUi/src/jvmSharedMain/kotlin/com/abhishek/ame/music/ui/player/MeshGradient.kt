@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import coil3.compose.LocalPlatformContext
@@ -172,6 +173,12 @@ fun MeshGradientBackground(
     // that is the far side of the window and nobody ever saw it, which is how it
     // went unnoticed; in a pane beside a page it was a hand's width of gradient
     // laid over the feed.
+    // Cache radial brushes across frames by radius and colors so 120fps drift
+    // translates pre-built gradients instead of allocating 5 Brushes + Lists per frame.
+    val brushCache = remember(animatedColors) {
+        MeshBrushCache(animatedColors)
+    }
+
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -184,48 +191,63 @@ fun MeshGradientBackground(
             .blur(blurRadius),
     ) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
-        val anchors = listOf(
-            Offset(0.20f, 0.25f),
-            Offset(0.80f, 0.20f),
-            Offset(0.75f, 0.80f),
-            Offset(0.25f, 0.75f),
-        )
-        val speeds = listOf(1f, -0.7f, 0.85f, -1.15f)
         val drift = phase.value
+        val radius = size.maxDimension * 0.62f
+        val brushes = brushCache.forRadius(radius)
 
-        animatedColors.forEachIndexed { index, color ->
-            val anchor = anchors[index]
-            val center = Offset(
-                x = (anchor.x + 0.16f * cos(drift * speeds[index] + index * 1.7f)) * size.width,
-                y = (anchor.y + 0.16f * sin(drift * speeds[index] * 0.9f + index * 2.3f)) * size.height,
-            )
-            val radius = size.maxDimension * 0.62f
-            drawCircle(
-                // Along smootherstep rather than a straight falloff: a straight one
-                // stops dead at the rim, and that corner showed as a ring where each
-                // blob ended, even through the blur.
-                brush = Brush.radialGradient(
-                    colorStops = Array(FADE_CURVE_STOPS + 1) { i ->
-                        val t = i / FADE_CURVE_STOPS.toFloat()
-                        t to color.copy(alpha = BLOB_ALPHA * (1f - smootherStep(t)))
-                    },
-                    center = center,
+        for (index in brushes.indices) {
+            val anchor = MESH_ANCHORS[index]
+            val cx = (anchor.x + 0.16f * cos(drift * MESH_SPEEDS[index] + index * 1.7f)) * size.width
+            val cy = (anchor.y + 0.16f * sin(drift * MESH_SPEEDS[index] * 0.9f + index * 2.3f)) * size.height
+            translate(left = cx, top = cy) {
+                drawCircle(
+                    brush = brushes[index],
                     radius = radius,
-                ),
-                radius = radius,
-                center = center,
-            )
+                    center = Offset.Zero,
+                )
+            }
         }
 
         // Gentle scrim so white text stays legible over bright art.
-        drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color.Black.copy(alpha = 0.10f),
-                    Color.Black.copy(alpha = 0.38f),
-                ),
-            ),
-        )
+        drawRect(brush = MESH_SCRIM_BRUSH)
+    }
+}
+
+private val MESH_ANCHORS = arrayOf(
+    Offset(0.20f, 0.25f),
+    Offset(0.80f, 0.20f),
+    Offset(0.75f, 0.80f),
+    Offset(0.25f, 0.75f),
+)
+
+private val MESH_SPEEDS = floatArrayOf(1f, -0.7f, 0.85f, -1.15f)
+
+private val MESH_SCRIM_BRUSH = Brush.verticalGradient(
+    colors = listOf(
+        Color.Black.copy(alpha = 0.10f),
+        Color.Black.copy(alpha = 0.38f),
+    ),
+)
+
+private class MeshBrushCache(private val colors: List<Color>) {
+    private var cachedRadius = -1f
+    private var cachedBrushes: Array<Brush> = emptyArray()
+
+    fun forRadius(radius: Float): Array<Brush> {
+        if (radius == cachedRadius && cachedBrushes.isNotEmpty()) return cachedBrushes
+        cachedRadius = radius
+        cachedBrushes = Array(colors.size) { index ->
+            val color = colors[index]
+            Brush.radialGradient(
+                colorStops = Array(FADE_CURVE_STOPS + 1) { i ->
+                    val t = i / FADE_CURVE_STOPS.toFloat()
+                    t to color.copy(alpha = BLOB_ALPHA * (1f - smootherStep(t)))
+                },
+                center = Offset.Zero,
+                radius = radius,
+            )
+        }
+        return cachedBrushes
     }
 }
 
