@@ -3,6 +3,7 @@ package com.abhishek.ame.music.data.spotify
 import android.content.Context
 import android.content.SharedPreferences
 import com.abhishek.ame.music.data.model.Song
+import com.abhishek.ame.music.data.stats.UserDataSync
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -120,6 +121,23 @@ object LocalPlaylistStore {
                 jsonArray.put(pObj)
             }
             prefs.edit().putString(KEY_PLAYLISTS, jsonArray.toString()).apply()
+            UserDataSync.scheduleExport()
         }
+    }
+
+    fun exportRaw(): String? {
+        if (!this::prefs.isInitialized) return null
+        return prefs.getString(KEY_PLAYLISTS, null)
+    }
+
+    fun importRaw(raw: String?) {
+        if (!this::prefs.isInitialized) return
+        if (raw.isNullOrBlank()) {
+            prefs.edit().remove(KEY_PLAYLISTS).apply()
+            _playlists.value = emptyList()
+            return
+        }
+        prefs.edit().putString(KEY_PLAYLISTS, raw).apply()
+        load()
     }
 }

@@ -173,6 +173,14 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
         // PlaybackService because the Replay page reads it from the UI side and
         // both live in this process — one owner, one directory.
         ListeningStats.init(this)
+        com.abhishek.ame.music.data.stats.UserDataSync.init(this)
+        androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onStop(owner: androidx.lifecycle.LifecycleOwner) {
+                    com.abhishek.ame.music.data.stats.UserDataSync.flushIfDirty()
+                }
+            },
+        )
         // After AppSettings, whose switch decides whether half of it runs.
         ArtistFacts.init(this)
         // One cache directory can only be opened once per process, and
