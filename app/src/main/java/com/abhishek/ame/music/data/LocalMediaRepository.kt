@@ -8,7 +8,6 @@ import android.database.Cursor
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -96,7 +95,7 @@ object LocalMediaRepository {
                     MediaStore.Audio.Media.DATE_MODIFIED,
                 )
                 val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-                val selectionArgs = arrayOf("${Environment.DIRECTORY_MUSIC}/${DownloadStore.FOLDER}/%")
+                val selectionArgs = arrayOf("%${DownloadStore.FOLDER}%")
 
                 context.contentResolver.query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,

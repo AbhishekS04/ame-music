@@ -41,19 +41,14 @@ object CanvasCache {
     private const val CACHE_LIMIT_BYTES = 150L * 1024 * 1024
 
     private lateinit var cache: SimpleCache
-    private val initReady = java.util.concurrent.CountDownLatch(1)
 
     /** Opened once per process, alongside [com.abhishek.ame.music.playback.AudioCache.init]. */
     fun init(context: Context) {
-        try {
-            cache = SimpleCache(
-                File(context.cacheDir, "canvas"),
-                LeastRecentlyUsedCacheEvictor(CACHE_LIMIT_BYTES),
-                StandaloneDatabaseProvider(context),
-            )
-        } finally {
-            initReady.countDown()
-        }
+        cache = SimpleCache(
+            File(context.cacheDir, "canvas"),
+            LeastRecentlyUsedCacheEvictor(CACHE_LIMIT_BYTES),
+            StandaloneDatabaseProvider(context),
+        )
     }
 
     /**
@@ -63,11 +58,9 @@ object CanvasCache {
      * plain streaming rather than surfacing as a playback error, the same
      * choice [com.abhishek.ame.music.playback.AudioCache] makes for audio.
      */
-    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory {
-        initReady.await()
-        return CacheDataSource.Factory()
+    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory =
+        CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-    }
 }

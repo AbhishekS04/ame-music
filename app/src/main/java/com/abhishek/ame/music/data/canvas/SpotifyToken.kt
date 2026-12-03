@@ -172,8 +172,6 @@ internal object SpotifyToken {
             }
 
             withTimeoutOrNull(HARVEST_TIMEOUT_MS) { deferred.await() }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
         } catch (e: Exception) {
             Log.w(TAG, "token harvest threw: ${e.message}")
             null

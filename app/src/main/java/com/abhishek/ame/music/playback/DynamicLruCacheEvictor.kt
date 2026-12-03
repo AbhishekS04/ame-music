@@ -54,7 +54,6 @@ class DynamicLruCacheEvictor(
     private val headBudgetBytes: Long = DEFAULT_HEAD_BUDGET_BYTES,
 ) : CacheEvictor {
 
-    private val lock = Any()
     private val leastRecentlyUsed = TreeSet<CacheSpan>(::compare)
 
     /**
@@ -80,43 +79,28 @@ class DynamicLruCacheEvictor(
     }
 
     override fun onSpanAdded(cache: Cache, span: CacheSpan) {
-        synchronized(lock) {
-            if (isHead(span) && protectedSize + span.length <= headBudgetBytes) {
-                protectedHeads.add(span)
-                protectedSize += span.length
-            } else {
-                leastRecentlyUsed.add(span)
-            }
-            currentSize += span.length
+        if (isHead(span) && protectedSize + span.length <= headBudgetBytes) {
+            protectedHeads.add(span)
+            protectedSize += span.length
+        } else {
+            leastRecentlyUsed.add(span)
         }
+        currentSize += span.length
         evictCache(cache, 0)
     }
 
     override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
-        synchronized(lock) {
-            if (protectedHeads.remove(span)) {
-                protectedSize -= span.length
-            } else if (leastRecentlyUsed.remove(span)) {
-                // removed from LRU
-            } else {
-                return
-            }
-            currentSize -= span.length
+        if (protectedHeads.remove(span)) {
+            protectedSize -= span.length
+        } else {
+            leastRecentlyUsed.remove(span)
         }
+        currentSize -= span.length
     }
 
     override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
-        synchronized(lock) {
-            onSpanRemoved(cache, oldSpan)
-            if (isHead(newSpan) && protectedSize + newSpan.length <= headBudgetBytes) {
-                protectedHeads.add(newSpan)
-                protectedSize += newSpan.length
-            } else {
-                leastRecentlyUsed.add(newSpan)
-            }
-            currentSize += newSpan.length
-        }
-        evictCache(cache, 0)
+        onSpanRemoved(cache, oldSpan)
+        onSpanAdded(cache, newSpan)
     }
 
     /**
@@ -127,24 +111,18 @@ class DynamicLruCacheEvictor(
     fun applyNow(cache: Cache) = evictCache(cache, 0)
 
     private fun evictCache(cache: Cache, requiredSpace: Long) {
-        var lastAttempted: CacheSpan? = null
-        while (true) {
-            val toRemove = synchronized(lock) {
-                if (currentSize + requiredSpace <= maxBytes) return
-                if (leastRecentlyUsed.isNotEmpty()) {
-                    leastRecentlyUsed.first()
-                } else {
-                    val oldest = protectedHeads.pollFirst() ?: return
-                    protectedSize -= oldest.length
-                    leastRecentlyUsed.add(oldest)
-                    null
-                }
+        while (currentSize + requiredSpace > maxBytes) {
+            if (leastRecentlyUsed.isNotEmpty()) {
+                cache.removeSpan(leastRecentlyUsed.first())
+                continue
             }
-            if (toRemove != null) {
-                if (toRemove === lastAttempted) return
-                lastAttempted = toRemove
-                cache.removeSpan(toRemove)
-            }
+            // Nothing left but protected heads. Releasing the oldest back to
+            // ordinary LRU is what stops the exemption from becoming a way to
+            // wedge the cache above its own ceiling: the loop then evicts it on
+            // the next pass like any other span.
+            val oldest = protectedHeads.pollFirst() ?: return
+            protectedSize -= oldest.length
+            leastRecentlyUsed.add(oldest)
         }
     }
 

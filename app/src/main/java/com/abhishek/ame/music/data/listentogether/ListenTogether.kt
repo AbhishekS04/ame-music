@@ -794,7 +794,6 @@ object ListenTogether {
         }
 
         val failure = attempt.exceptionOrNull() ?: return@withLock Result.failure(IllegalStateException("Unknown create failure"))
-        if (failure is kotlinx.coroutines.CancellationException) throw failure
 
         if (normalizeServerBase(primary) != defaultServer && isEligibleForFallback(failure)) {
             Log.w(TAG, "createParty failed on custom server, falling back to default: ${redact(failure.message)}")
@@ -806,7 +805,6 @@ object ListenTogether {
                 return@withLock Result.success(fallbackAttempt.getOrThrow())
             }
             val fallbackFailure = fallbackAttempt.exceptionOrNull() ?: failure
-            if (fallbackFailure is kotlinx.coroutines.CancellationException) throw fallbackFailure
             _state.update { it.copy(error = fallbackFailure.displayMessage()) }
             return@withLock Result.failure(fallbackFailure)
         }
@@ -865,7 +863,6 @@ object ListenTogether {
         runCatching {
             doJoinOnServer(targetServer, code, nickname)
         }.onFailure { failure ->
-            if (failure is kotlinx.coroutines.CancellationException) throw failure
             Log.w(TAG, "could not enter a party: ${redact(failure.message)}")
             _state.update { it.copy(error = failure.displayMessage()) }
         }
@@ -1615,7 +1612,6 @@ object ListenTogether {
             }
             response.body<PartyPreview>()
         }.onFailure {
-            if (it is kotlinx.coroutines.CancellationException) throw it
             Log.w(TAG, "could not look up a party: ${redact(it.message)}")
         }
     }

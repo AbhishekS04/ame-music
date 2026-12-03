@@ -9,12 +9,9 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.settings.AppSettings
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -85,7 +82,6 @@ object AppUpdateChecker {
     /** Set from the UI thread when the user cancels; polled between network reads. */
     @Volatile
     private var downloadCancelled = false
-    private val downloadMutex = Mutex()
 
     /**
      * Reads the repository's published releases to find the latest Stable and Beta builds.
@@ -93,94 +89,86 @@ object AppUpdateChecker {
     suspend fun check(force: Boolean = false) = withContext(Dispatchers.IO) {
         if (_isChecking.value && !force) return@withContext
         _isChecking.value = true
-        try {
-            val primaryResult = runCatching {
-                val request = Request.Builder()
-                    .url(ALL_RELEASES_URL)
+        runCatching {
+            val request = Request.Builder()
+                .url(ALL_RELEASES_URL)
+                .header("Accept", "application/vnd.github+json")
+                .build()
+
+            Http.client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val raw = response.body.string()
+                    val releases = json.parseToJsonElement(raw).jsonArray
+
+                    var foundStable: UpdateInfo? = null
+                    var foundBeta: UpdateInfo? = null
+
+                    for (element in releases) {
+                        val obj = element as? JsonObject ?: continue
+                        val isDraft = obj["draft"]?.jsonPrimitive?.booleanOrNull ?: false
+                        if (isDraft) continue
+
+                        val isPrerelease = obj["prerelease"]?.jsonPrimitive?.booleanOrNull ?: false
+                        val tag = obj["tag_name"]?.jsonPrimitive?.contentOrNull
+                            ?.trim()
+                            ?.removePrefix("v")
+                            ?.removePrefix("V") ?: continue
+                        val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val isBetaRelease = isPrerelease ||
+                            tag.contains("beta", ignoreCase = true) ||
+                            name.contains("beta", ignoreCase = true)
+
+                        val info = UpdateInfo(
+                            version = tag,
+                            releaseUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            apkUrl = apkAssetUrl(obj),
+                            notes = obj["body"]?.jsonPrimitive?.contentOrNull,
+                            isBeta = isBetaRelease,
+                            publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull,
+                        )
+
+                        if (isBetaRelease && foundBeta == null) {
+                            foundBeta = info
+                        } else if (!isBetaRelease && foundStable == null) {
+                            foundStable = info
+                        }
+                        if (foundStable != null && foundBeta != null) break
+                    }
+
+                    if (foundStable != null) _latestStable.value = foundStable
+                    if (foundBeta != null) _latestBeta.value = foundBeta
+                }
+            }
+        }.onFailure {
+            // Fallback to latest endpoint if all releases failed or rate limited
+            runCatching {
+                val req = Request.Builder()
+                    .url(LATEST_RELEASE_URL)
                     .header("Accept", "application/vnd.github+json")
                     .build()
-
-                Http.client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val raw = response.body.string()
-                        val releases = json.parseToJsonElement(raw).jsonArray
-
-                        var foundStable: UpdateInfo? = null
-                        var foundBeta: UpdateInfo? = null
-
-                        for (element in releases) {
-                            val obj = element as? JsonObject ?: continue
-                            val isDraft = obj["draft"]?.jsonPrimitive?.booleanOrNull ?: false
-                            if (isDraft) continue
-
-                            val isPrerelease = obj["prerelease"]?.jsonPrimitive?.booleanOrNull ?: false
-                            val tag = obj["tag_name"]?.jsonPrimitive?.contentOrNull
-                                ?.trim()
-                                ?.removePrefix("v")
-                                ?.removePrefix("V") ?: continue
-                            val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val isBetaRelease = isPrerelease ||
-                                tag.contains("beta", ignoreCase = true) ||
-                                name.contains("beta", ignoreCase = true)
-
-                            val info = UpdateInfo(
-                                version = tag,
-                                releaseUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                                apkUrl = apkAssetUrl(obj),
-                                notes = obj["body"]?.jsonPrimitive?.contentOrNull,
-                                isBeta = isBetaRelease,
-                                publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull,
-                            )
-
-                            if (isBetaRelease && foundBeta == null) {
-                                foundBeta = info
-                            } else if (!isBetaRelease && foundStable == null) {
-                                foundStable = info
-                            }
-                            if (foundStable != null && foundBeta != null) break
-                        }
-
-                        if (foundStable != null) _latestStable.value = foundStable
-                        if (foundBeta != null) _latestBeta.value = foundBeta
+                Http.client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = json.parseToJsonElement(resp.body.string()).jsonObject
+                        val tag = obj["tag_name"]?.jsonPrimitive?.contentOrNull
+                            ?.trim()
+                            ?.removePrefix("v")
+                            ?.removePrefix("V") ?: return@use
+                        val info = UpdateInfo(
+                            version = tag,
+                            releaseUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            apkUrl = apkAssetUrl(obj),
+                            notes = obj["body"]?.jsonPrimitive?.contentOrNull,
+                            isBeta = false,
+                            publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull,
+                        )
+                        _latestStable.value = info
                     }
                 }
             }
-            primaryResult.exceptionOrNull()?.let { err ->
-                if (err is CancellationException) throw err
-                // Fallback to latest endpoint if all releases failed or rate limited
-                val fallback = runCatching {
-                    val req = Request.Builder()
-                        .url(LATEST_RELEASE_URL)
-                        .header("Accept", "application/vnd.github+json")
-                        .build()
-                    Http.client.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val obj = json.parseToJsonElement(resp.body.string()).jsonObject
-                            val tag = obj["tag_name"]?.jsonPrimitive?.contentOrNull
-                                ?.trim()
-                                ?.removePrefix("v")
-                                ?.removePrefix("V") ?: return@use
-                            val info = UpdateInfo(
-                                version = tag,
-                                releaseUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                                apkUrl = apkAssetUrl(obj),
-                                notes = obj["body"]?.jsonPrimitive?.contentOrNull,
-                                isBeta = false,
-                                publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull,
-                            )
-                            _latestStable.value = info
-                        }
-                    }
-                }
-                if (fallback.exceptionOrNull() is CancellationException) {
-                    throw fallback.exceptionOrNull()!!
-                }
-            }
-
-            refreshAvailableForChannel(AppSettings.updateChannel.value)
-        } finally {
-            _isChecking.value = false
         }
+
+        refreshAvailableForChannel(AppSettings.updateChannel.value)
+        _isChecking.value = false
     }
 
     /**
@@ -235,66 +223,52 @@ object AppUpdateChecker {
      * Streams the APK into the app cache, reporting progress through [download].
      */
     suspend fun downloadApk(context: Context, specificInfo: UpdateInfo? = null): Unit = withContext(Dispatchers.IO) {
-        downloadMutex.withLock {
-            val info = specificInfo ?: _available.value ?: return@withLock
-            val url = info.apkUrl?.takeIf { isSafeDownloadUrl(it) } ?: return@withLock
-            downloadCancelled = false
-            _download.value = DownloadState.Downloading(0f)
+        val info = specificInfo ?: _available.value ?: return@withContext
+        val url = info.apkUrl ?: return@withContext
+        downloadCancelled = false
+        _download.value = DownloadState.Downloading(0f)
 
+        runCatching {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
-            val safeVersion = info.version.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val target = File(dir, "ame-$safeVersion.apk")
+            val target = File(dir, "ame-${info.version}.apk")
 
-            try {
-                val request = Request.Builder().url(url).build()
-                Http.client.newCall(request).execute().use { response ->
-                    check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
-                    val body = response.body ?: error("Empty download body")
-                    val total = body.contentLength().takeIf { it > 0 }
+            val request = Request.Builder().url(url).build()
+            Http.client.newCall(request).execute().use { response ->
+                check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
+                val body = response.body ?: error("Empty download body")
+                val total = body.contentLength().takeIf { it > 0 }
 
-                    body.byteStream().use { input ->
-                        target.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var readTotal = 0L
-                            while (true) {
-                                if (downloadCancelled) {
-                                    target.delete()
-                                    _download.value = DownloadState.Idle
-                                    return@withLock
-                                }
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                readTotal += read
-                                total?.let {
-                                    _download.value =
-                                        DownloadState.Downloading((readTotal.toFloat() / it).coerceIn(0f, 1f))
-                                }
+                body.byteStream().use { input ->
+                    target.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var readTotal = 0L
+                        while (true) {
+                            if (downloadCancelled) {
+                                _download.value = DownloadState.Idle
+                                return@withContext
+                            }
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            readTotal += read
+                            total?.let {
+                                _download.value =
+                                    DownloadState.Downloading((readTotal.toFloat() / it).coerceIn(0f, 1f))
                             }
                         }
                     }
                 }
-                _download.value = DownloadState.Ready(target)
-            } catch (error: CancellationException) {
-                target.delete()
-                _download.value = DownloadState.Idle
-                throw error
-            } catch (error: Throwable) {
-                target.delete()
-                _download.value = if (downloadCancelled) {
-                    DownloadState.Idle
-                } else {
-                    DownloadState.Failed(error.message ?: "Download failed")
-                }
+            }
+            _download.value = DownloadState.Ready(target)
+        }.onFailure { error ->
+            _download.value = if (downloadCancelled) {
+                DownloadState.Idle
+            } else {
+                DownloadState.Failed(error.message ?: "Download failed")
             }
         }
     }
-
-    internal fun isSafeDownloadUrl(url: String): Boolean = runCatching {
-        val uri = java.net.URI(url.trim())
-        uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
-    }.getOrDefault(false)
 
     /** Stops an in-flight download; the next read loop sees this and bails. */
     fun cancelDownload() {
@@ -366,50 +340,31 @@ object AppUpdateChecker {
         }
     }
 
-    /** A version split into its numeric dotted parts and pre-release identifiers. */
+    /** A version split into its numeric dotted parts and pre-release suffix info. */
     private data class ParsedVersion(
         val parts: List<Int>,
-        val preRelease: List<String>,
-    ) {
-        val isPreRelease: Boolean get() = preRelease.isNotEmpty()
-    }
+        val isPreRelease: Boolean,
+        val preReleaseNum: Int = 0,
+    )
 
     private fun parseVersion(raw: String): ParsedVersion {
-        val clean = raw.trim().substringBefore('+')
-        val dash = clean.indexOf('-')
-        val base = if (dash >= 0) clean.substring(0, dash) else clean
-        val pre = if (dash >= 0) {
-            clean.substring(dash + 1).split('.').filter { it.isNotEmpty() }
-        } else {
-            emptyList()
+        val dash = raw.indexOf('-')
+        val base = if (dash >= 0) raw.substring(0, dash) else raw
+        val isPre = dash >= 0
+        var preNum = 0
+        if (isPre) {
+            val suffix = raw.substring(dash + 1)
+            preNum = suffix.filter { it.isDigit() }.toIntOrNull() ?: 0
         }
         return ParsedVersion(
-            parts = base.split('.').map { it.toIntOrNull() ?: 0 },
-            preRelease = pre,
+            parts = base.split(".").map { it.toIntOrNull() ?: 0 },
+            isPreRelease = isPre,
+            preReleaseNum = preNum,
         )
     }
 
-    private fun comparePreRelease(a: List<String>, b: List<String>): Int {
-        for (i in 0 until maxOf(a.size, b.size)) {
-            if (i >= a.size) return -1
-            if (i >= b.size) return 1
-            val sa = a[i]
-            val sb = b[i]
-            val na = sa.toIntOrNull()
-            val nb = sb.toIntOrNull()
-            val cmp = when {
-                na != null && nb != null -> na.compareTo(nb)
-                na != null -> -1 // numeric identifiers have lower precedence than non-numeric per SemVer 2.0
-                nb != null -> 1
-                else -> sa.compareTo(sb, ignoreCase = true)
-            }
-            if (cmp != 0) return cmp
-        }
-        return 0
-    }
-
     /**
-     * Numeric, dot-separated comparison with SemVer pre-release handling.
+     * Numeric, dot-separated comparison with pre-release handling.
      */
     fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
@@ -422,7 +377,7 @@ object AppUpdateChecker {
         if (c.isPreRelease && !l.isPreRelease) return true
         if (!c.isPreRelease && l.isPreRelease) return false
         if (c.isPreRelease && l.isPreRelease) {
-            return comparePreRelease(l.preRelease, c.preRelease) > 0
+            return l.preReleaseNum > c.preReleaseNum
         }
         return false
     }

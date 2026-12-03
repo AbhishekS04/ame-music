@@ -165,7 +165,6 @@ fun DiscordLoginScreen(
                 webViewClient = object : WebViewClient() {
                     @Deprecated("Deprecated in Java")
                     override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                        if (!url.startsWith("https://", ignoreCase = true)) return true
                         if (isSignedIn(url)) harvestToken()
                         return false
                     }
@@ -201,10 +200,6 @@ fun DiscordLoginScreen(
                     ): Boolean {
                         result.confirm()
                         if (captured) return true
-                        val host = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull()
-                        val isDiscordOrigin = url.startsWith("https://", ignoreCase = true) &&
-                            (host == "discord.com" || host?.endsWith(".discord.com") == true)
-                        if (!isDiscordOrigin) return true
 
                         val token = message.takeUnless {
                             it.isBlank() || it == "null" || it == "undefined"
@@ -230,7 +225,6 @@ fun DiscordLoginScreen(
                 loadUrl("https://discord.com/login")
             }
         },
-        onRelease = { it.destroy() },
     )
 
     BackHandler(enabled = canGoBack) {

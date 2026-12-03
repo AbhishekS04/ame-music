@@ -148,8 +148,6 @@ fun ThinSlider(
         label = "fillFactor",
     )
 
-    val currentOnValueChange by androidx.compose.runtime.rememberUpdatedState(onValueChange)
-    val currentOnValueChangeFinished by androidx.compose.runtime.rememberUpdatedState(onValueChangeFinished)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -161,10 +159,8 @@ fun ThinSlider(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    val w = size.width
-                    if (w <= 0) return@awaitEachGesture
                     dragging = true
-                    currentOnValueChange((down.position.x / w).coerceIn(0f, 1f))
+                    onValueChange((down.position.x / size.width).coerceIn(0f, 1f))
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -174,21 +170,17 @@ fun ThinSlider(
                             break
                         }
                         if (pointer.positionChanged()) {
-                            val curW = size.width
-                            if (curW > 0) {
-                                currentOnValueChange((pointer.position.x / curW).coerceIn(0f, 1f))
-                            }
+                            onValueChange((pointer.position.x / size.width).coerceIn(0f, 1f))
                             pointer.consume()
                         }
                     }
 
                     dragging = false
-                    currentOnValueChangeFinished?.invoke()
+                    onValueChangeFinished?.invoke()
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        val featherBrushCache = remember { FeatherBrushCache() }
         Canvas(
             Modifier
                 .fillMaxWidth()
@@ -213,15 +205,23 @@ fun ThinSlider(
                     val feather = (span * WINDOW_FEATHER_SHARE)
                         .coerceIn(WINDOW_FEATHER_MIN.toPx(), WINDOW_FEATHER_MAX.toPx())
                         .coerceAtMost(span / 2f)
-                    val brush = featherBrushCache.get(
-                        from = from,
-                        to = to,
-                        featherFraction = feather / span,
-                        color = markerColor,
-                        alpha = markerColor.alpha * windowAlpha,
-                    )
+                    val f = feather / span
+                    val full = markerColor.alpha * windowAlpha
+                    // Smoothstep down each feather: no slope break where the
+                    // ramp meets the flat middle, so there is no line for the
+                    // eye to catch at either end.
+                    val ramp = (0..WINDOW_FEATHER_STEPS).map { step ->
+                        val t = step / WINDOW_FEATHER_STEPS.toFloat()
+                        t to markerColor.copy(alpha = full * t * t * (3f - 2f * t))
+                    }
+                    val stops = ramp.map { (t, c) -> f * t to c } +
+                        ramp.reversed().map { (t, c) -> 1f - f * t to c }
                     drawRoundRect(
-                        brush = brush,
+                        brush = Brush.horizontalGradient(
+                            colorStops = stops.toTypedArray(),
+                            startX = from,
+                            endX = to,
+                        ),
                         size = size,
                         cornerRadius = radius,
                     )
@@ -374,11 +374,10 @@ fun rememberMixPulse(mixBlend: () -> MixBlend?, enabled: Boolean): MixPulse {
                 last = now
                 val blend = pulse.blendNow()
                 val beatNanos = blend?.beatMs?.takeIf { it > 0f }?.let { it * 1_000_000.0 }
-                val beatNanosLong = beatNanos?.toLong()?.takeIf { it > 0L }
                 var phase = pulse.phase
-                if (beatNanos != null && beatNanosLong != null && blend != null) {
+                if (beatNanos != null && blend != null) {
                     phase += dt / beatNanos
-                    val target = Math.floorMod(now - blend.beatAnchorNanos, beatNanosLong) / beatNanos
+                    val target = Math.floorMod(now - blend.beatAnchorNanos, beatNanos.toLong()) / beatNanos
                     // Shortest way round the circle to where the beat should be. The very first
                     // lock snaps — nothing is showing yet — and every one after only leans.
                     val error = ((target - phase) % 1.0 + 1.5) % 1.0 - 0.5
@@ -465,13 +464,6 @@ private fun MixSheen(height: Dp, color: Color) {
         ),
         label = "mixSheenPhase",
     )
-    val colorStops = remember(color) {
-        arrayOf(
-            0f to Color.Transparent,
-            0.5f to color,
-            1f to Color.Transparent,
-        )
-    }
     Canvas(
         Modifier
             .fillMaxWidth()
@@ -481,7 +473,11 @@ private fun MixSheen(height: Dp, color: Color) {
         val x = phase * size.width
         drawRoundRect(
             brush = Brush.horizontalGradient(
-                colorStops = colorStops,
+                colorStops = arrayOf(
+                    0f to Color.Transparent,
+                    0.5f to color,
+                    1f to Color.Transparent,
+                ),
                 startX = x,
                 endX = x + band,
             ),
@@ -491,56 +487,5 @@ private fun MixSheen(height: Dp, color: Color) {
             // crossed the rounded ends.
             cornerRadius = CornerRadius(size.height / 2f),
         )
-    }
-}
-
-private class FeatherBrushCache {
-    private var lastFrom = Float.NaN
-    private var lastTo = Float.NaN
-    private var lastFeather = Float.NaN
-    private var lastColor = Color.Unspecified
-    private var lastAlpha = Float.NaN
-    private var cached: Brush? = null
-
-    fun get(
-        from: Float,
-        to: Float,
-        featherFraction: Float,
-        color: Color,
-        alpha: Float,
-    ): Brush {
-        val existing = cached
-        if (existing != null &&
-            from == lastFrom &&
-            to == lastTo &&
-            featherFraction == lastFeather &&
-            color == lastColor &&
-            alpha == lastAlpha
-        ) {
-            return existing
-        }
-        val count = WINDOW_FEATHER_STEPS + 1
-        val stops = Array(count * 2) { i ->
-            if (i < count) {
-                val t = i / WINDOW_FEATHER_STEPS.toFloat()
-                (featherFraction * t) to color.copy(alpha = alpha * t * t * (3f - 2f * t))
-            } else {
-                val rev = (count * 2 - 1) - i
-                val t = rev / WINDOW_FEATHER_STEPS.toFloat()
-                (1f - featherFraction * t) to color.copy(alpha = alpha * t * t * (3f - 2f * t))
-            }
-        }
-        return Brush.horizontalGradient(
-            colorStops = stops,
-            startX = from,
-            endX = to,
-        ).also {
-            lastFrom = from
-            lastTo = to
-            lastFeather = featherFraction
-            lastColor = color
-            lastAlpha = alpha
-            cached = it
-        }
     }
 }

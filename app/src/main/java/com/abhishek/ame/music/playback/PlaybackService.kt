@@ -311,12 +311,7 @@ class PlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
     private val searchResults = ConcurrentHashMap<String, List<Song>>()
     private val searchBrowseResults = ConcurrentHashMap<String, List<BrowseItem>>()
-    private val songCache: MutableMap<String, Song> = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<String, Song>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Song>?): Boolean =
-                size > 2_000
-        },
-    )
+    private val songCache = ConcurrentHashMap<String, Song>()
 
     /**
      * [YtMusicRepository.home] cached briefly for Android Auto's browse tree.
@@ -1391,18 +1386,14 @@ class PlaybackService : MediaLibraryService() {
                 mediaIdIn(dataSpec.uri)?.let { id -> runBlocking(about) { DirectSourceGate.awaitOpen(id) } }
                 val directYouTube =
                     dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1"
-                val stream = try {
-                    runBlocking(about) {
-                        withTimeout(RESOLVE_TIMEOUT_MS) {
-                            if (directYouTube) {
-                                SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))
-                            } else {
-                                SourceResolver.resolve(dataSpec.uri)
-                            }
+                val stream = runBlocking(about) {
+                    withTimeout(RESOLVE_TIMEOUT_MS) {
+                        if (directYouTube) {
+                            SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))
+                        } else {
+                            SourceResolver.resolve(dataSpec.uri)
                         }
                     }
-                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    throw java.io.IOException("Source resolution timed out for ${dataSpec.uri}", e)
                 } ?: throw java.io.IOException(
                     if (directYouTube) {
                         "No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter("n")}"
@@ -6827,9 +6818,8 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        val rawMime = inputFormat.sampleMimeType
-        val sourceEncoding = if (rawMime != null && rawMime != "audio/raw") {
-            rawMime
+        val sourceEncoding = if (inputFormat.sampleMimeType != null && inputFormat.sampleMimeType != "audio/raw") {
+            inputFormat.sampleMimeType!!
         } else {
             format.sampleMimeType ?: "audio/raw"
         }
@@ -7721,10 +7711,10 @@ class PlaybackService : MediaLibraryService() {
                 runCatching { rpc.closeRPC() }
             }
         }
+        scope.cancel()
         QueueShuffle.isCrossfadeTransitioning = null
         crossfade?.release()
         crossfade = null
-        scope.cancel()
         mediaSession?.release()
         mediaSession = null
         player?.removeListener(playbackListener)
@@ -9032,29 +9022,33 @@ class PlaybackService : MediaLibraryService() {
                         local.forEach { songCache[it.videoId] = it }
                         resolved.addAll(local.map { it.toMediaItem() })
                     }
+                    songCache.containsKey(id) -> {
+                        resolved.add(songCache[id]!!.toMediaItem())
+                    }
+                    item.localConfiguration != null -> {
+                        resolved.add(item)
+                    }
+                    item.requestMetadata.mediaUri != null -> {
+                        val uri = item.requestMetadata.mediaUri!!
+                        val videoId = uri.getQueryParameter("v") ?: uri.lastPathSegment.orEmpty()
+                        if (videoId.isNotEmpty() && !videoId.startsWith("http")) {
+                            val cached = songCache[videoId]
+                            if (cached != null) {
+                                resolved.add(cached.toMediaItem())
+                            } else {
+                                resolved.add(Song(videoId = videoId, title = item.mediaMetadata.title?.toString() ?: "Track", artist = item.mediaMetadata.artist?.toString() ?: "Artist", thumbnailUrl = null).toMediaItem())
+                            }
+                        } else {
+                            resolved.add(item.buildUpon().setUri(uri).build())
+                        }
+                    }
                     else -> {
                         val cached = songCache[id]
-                        val mediaUri = item.requestMetadata.mediaUri
-                        when {
-                            cached != null -> resolved.add(cached.toMediaItem())
-                            item.localConfiguration != null -> resolved.add(item)
-                            mediaUri != null -> {
-                                val videoId = mediaUri.getQueryParameter("v") ?: mediaUri.lastPathSegment.orEmpty()
-                                if (videoId.isNotEmpty() && !videoId.startsWith("http")) {
-                                    val cachedByVideoId = songCache[videoId]
-                                    if (cachedByVideoId != null) {
-                                        resolved.add(cachedByVideoId.toMediaItem())
-                                    } else {
-                                        resolved.add(Song(videoId = videoId, title = item.mediaMetadata.title?.toString() ?: "Track", artist = item.mediaMetadata.artist?.toString() ?: "Artist", thumbnailUrl = null).toMediaItem())
-                                    }
-                                } else {
-                                    resolved.add(item.buildUpon().setUri(mediaUri).build())
-                                }
-                            }
-                            else -> {
-                                val song = item.toSong()
-                                resolved.add(song.toMediaItem())
-                            }
+                        if (cached != null) {
+                            resolved.add(cached.toMediaItem())
+                        } else {
+                            val song = item.toSong()
+                            resolved.add(song.toMediaItem())
                         }
                     }
                 }

@@ -12,7 +12,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
 
 /**
@@ -143,7 +142,7 @@ class ModuleManager {
                         TrackLog.d(TAG, "  Parsed ${modules.size} modules")
                         modules
                     }
-                }.onCancellation().onSuccess {
+                }.onSuccess {
                     indexCache[sourceUrl] = CachedIndex(it, System.currentTimeMillis())
                 }.onFailure {
                     TrackLog.e(TAG, "  ✗ fetchIndex FAILED for ${redactModuleUrl(sourceUrl)}: ${it.message}", it)
@@ -231,7 +230,7 @@ class ModuleManager {
             loadedModules[module.id] = loaded
             TrackLog.d(TAG, "  ✓ Loaded module ${module.id}: ${jsCode.length} chars, baseUrl=${redactModuleUrl(baseUrl)}")
             loaded
-        }.onCancellation().onFailure {
+        }.onFailure {
             TrackLog.e(TAG, "  ✗ loadModule FAILED for ${module.id}: ${it.message}", it)
         }
     }
@@ -266,7 +265,7 @@ class ModuleManager {
             val result = QuickJsExecutor.callExport(
                 moduleId = loaded.module.id,
                 functionName = "searchTracks",
-                args = listOf(JsonPrimitive(query).toString(), limit.toString(), contextArg),
+                args = listOf("\"$query\"", limit.toString(), contextArg),
             ).getOrThrow()
             json.decodeFromString<ModuleSearchResponse>(result).also {
                 TrackLog.d(TAG, "  ✓ Parsed ${it.tracks.size} tracks (total=${it.total})")
@@ -312,7 +311,7 @@ class ModuleManager {
             val result = QuickJsExecutor.callExport(
                 moduleId = loaded.module.id,
                 functionName = "getTrackStreamUrl",
-                args = listOf(JsonPrimitive(trackId).toString(), JsonPrimitive(quality).toString(), contextArg),
+                args = listOf("\"$trackId\"", "\"$quality\"", contextArg),
             ).getOrThrow()
             json.decodeFromString<ModuleStreamResponse>(result).also {
                 TrackLog.d(TAG, "  ✓ streamUrl=${it.streamUrl?.take(100) ?: "<none>"} quality=${it.track?.audioQuality}")

@@ -94,9 +94,7 @@ Java_com_abhishek_ame_music_playback_loopmix_LoopMixRenderer_nativeFirstFrame(JN
 JNIEXPORT void JNICALL
 Java_com_abhishek_ame_music_playback_loopmix_LoopMixRenderer_nativeRender(
     JNIEnv* env, jclass, jlong handle, jlong frame, jfloatArray interleaved, jint offsetFrames, jint frames) {
-  if (handle == 0 || interleaved == nullptr || offsetFrames < 0 || frames <= 0) return;
-  const jsize len = env->GetArrayLength(interleaved);
-  if (static_cast<int64_t>(offsetFrames) + frames > len / 2) return;
+  if (handle == 0 || frames <= 0) return;
   // Critical access: no copy of the block, and render() itself never calls back into Java.
   auto* samples = static_cast<jfloat*>(env->GetPrimitiveArrayCritical(interleaved, nullptr));
   if (samples == nullptr) return;

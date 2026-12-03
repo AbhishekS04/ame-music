@@ -349,62 +349,17 @@ object MediaTagger {
             // Both live under the app's own data directory, so this is a rename
             // within one filesystem and the file is never half-replaced.
             if (temp.renameTo(target)) return
-
-            // Different filesystem (e.g. cacheDir -> Music/Ame on API 26-28):
-            // stage on the target filesystem first, then swap atomically so an
-            // I/O error during copy never leaves a 0-byte destination file.
-            val parent = target.parentFile
-            if (parent != null) {
-                val staged = File(parent, ".${target.name}.tmp-${System.nanoTime()}")
-                try {
-                    temp.inputStream().use { source ->
-                        staged.outputStream().use { sink -> source.copyTo(sink, COPY_BUFFER) }
-                    }
-                    if (!staged.renameTo(target)) {
-                        val backup = if (target.exists()) File(parent, ".${target.name}.bak-${System.nanoTime()}") else null
-                        if (backup != null && !target.renameTo(backup)) {
-                            error("could not stage replacement for $target")
-                        }
-                        if (!staged.renameTo(target)) {
-                            backup?.renameTo(target)
-                            error("could not move $staged to $target")
-                        }
-                        backup?.delete()
-                    }
-                    temp.delete()
-                    return
-                } catch (t: Throwable) {
-                    staged.delete()
-                    throw t
-                }
-            }
         }
-        val backup = File(context.cacheDir, "tagging-bak-${System.nanoTime()}")
-        val hasBackup = runCatching {
-            openInput(context, uri)?.use { existing ->
-                backup.outputStream().use { existing.copyTo(it, COPY_BUFFER) }
-                true
-            } ?: false
-        }.getOrDefault(false)
-        try {
-            temp.inputStream().use { source ->
-                val sink = context.contentResolver.openOutputStream(uri, "wt")
+        temp.inputStream().use { source ->
+            val sink = if (uri.scheme == "file") {
+                File(requireNotNull(uri.path)).outputStream()
+            } else {
+                context.contentResolver.openOutputStream(uri, "wt")
                     ?: error("could not open $uri for writing")
-                sink.use { source.copyTo(it, COPY_BUFFER) }
             }
-            temp.delete()
-        } catch (t: Throwable) {
-            if (hasBackup) {
-                runCatching {
-                    backup.inputStream().use { orig ->
-                        context.contentResolver.openOutputStream(uri, "wt")?.use { orig.copyTo(it, COPY_BUFFER) }
-                    }
-                }
-            }
-            throw t
-        } finally {
-            backup.delete()
+            sink.use { source.copyTo(it, COPY_BUFFER) }
         }
+        temp.delete()
     }
 
     /** At most [max] bytes from the front of [uri], or null if it can't be read. */

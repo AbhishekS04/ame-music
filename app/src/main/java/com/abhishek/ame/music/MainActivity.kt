@@ -1080,9 +1080,9 @@ private fun AmeApp(
         }
     }
     LaunchedEffect(localMusicFolderUri, filterNonMusicAudio) {
-        val open = topDetail?.browseId ?: return@LaunchedEffect
+        val open = topDetail?.browseId
         if (open == "local:all" || LocalGroups.folderOf(open) == "local:all") {
-            viewModel.reloadLocalDetail(open)
+            viewModel.reloadLocalDetail(open!!)
         }
     }
     LaunchedEffect(webdavUrl) {
@@ -2203,22 +2203,29 @@ private fun AmeApp(
     // 29 on, where MediaStore grants an app its own rows; notifications are
     // only asked for from API 33. So the branches below are mutually exclusive
     // by SDK level, and nothing here can stack two dialogs on each other.
-    var downloadPendingBatches by remember { mutableStateOf<List<Pair<List<Song>, DownloadTarget?>>>(emptyList()) }
+    var downloadPending by remember { mutableStateOf<List<Song>>(emptyList()) }
+    /**
+     * What the pending batch was asked for as, held alongside it for the same
+     * reason: the storage-permission dialog is a round trip through another
+     * process, and the release has to survive it or a whole album granted
+     * permission arrives as forty loose tracks.
+     */
+    var downloadPendingFrom by remember { mutableStateOf<DownloadTarget?>(null) }
     val notifyPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Refusing costs the progress notification, not the download. */ }
     val storagePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        val batches = downloadPendingBatches
-        downloadPendingBatches = emptyList()
+        val songs = downloadPending
+        val from = downloadPendingFrom
+        downloadPending = emptyList()
+        downloadPendingFrom = null
         when {
-            batches.isEmpty() -> Unit
+            songs.isEmpty() -> Unit
             granted -> {
-                batches.forEach { (songs, from) ->
-                    songs.forEach { Downloads.enqueue(context, it, from?.title) }
-                    if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
-                }
+                songs.forEach { Downloads.enqueue(context, it, from?.title) }
+                if (from != null) Downloads.markRequested(from.id, songs.map { it.videoId })
             }
             // The one case where refusing is fatal: below API 29 there is no
             // other way to reach the Music folder.
@@ -2344,7 +2351,8 @@ private fun AmeApp(
             }
 
             if (needsStorage) {
-                downloadPendingBatches = downloadPendingBatches + (songs to from)
+                downloadPending = songs
+                downloadPendingFrom = from
                 storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             } else {
                 songs.forEach { Downloads.enqueue(context, it, from?.title) }
@@ -3412,7 +3420,7 @@ private fun AmeApp(
                                 onTopPickClick = openTopPick,
                                 onMoodClick = playMood,
                                 onMoodsShowAll = { navigator.push(AppRoute.Moods) },
-                                artworkMotion = artworkMotion && !isPreview && selectedTab == TAB_HOME,
+                                artworkMotion = artworkMotion,
                                 onTopPickLongPress = { pick ->
                                     pick.browseId?.let { browseId ->
                                         onShelfLongPress(
@@ -4446,9 +4454,8 @@ private fun AmeApp(
             val menuIsAudioVersion = if (AppSettings.musicFirst.value) {
                 !isExplicitVideo
             } else {
-                val optimistic = optimisticVersionSong
-                if (optimistic != null) {
-                    !optimistic.isVideo
+                if (optimisticVersionSong != null) {
+                    !optimisticVersionSong!!.isVideo
                 } else {
                     !song.isVideo && convertedVideoId != song.videoId
                 }
@@ -5800,8 +5807,6 @@ private fun AmeApp(
                                 .onFailure { e ->
                                     lastfmError = e.message ?: context.getString(R.string.login_failed)
                                 }
-                        } catch (e: CancellationException) {
-                            throw e
                         } catch (e: Exception) {
                             lastfmError = e.message ?: context.getString(R.string.login_failed)
                         } finally {

@@ -402,33 +402,6 @@ fun SettingsScreen(
     var showListenBrainzTokenDialog by remember { mutableStateOf(false) }
     var showLastfmLoginDialog by remember { mutableStateOf(false) }
     val scrobbleScope = rememberCoroutineScope()
-    val syncStatus by com.abhishek.ame.music.data.stats.UserDataSync.status.collectAsStateWithLifecycle()
-    var syncStatusMessage by remember { mutableStateOf<String?>(null) }
-    val syncFolderPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { treeUri ->
-        if (treeUri != null) {
-            com.abhishek.ame.music.data.stats.UserDataSync.setSafFolder(context, treeUri)
-        }
-    }
-    val allFilesAccessLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) {
-        if (com.abhishek.ame.music.data.stats.UserDataSync.hasAccess(context)) {
-            com.abhishek.ame.music.data.stats.UserDataSync.onAccessGranted(context)
-        } else {
-            com.abhishek.ame.music.data.stats.UserDataSync.refreshStatus()
-        }
-    }
-    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            com.abhishek.ame.music.data.stats.UserDataSync.onAccessGranted(context)
-        } else {
-            com.abhishek.ame.music.data.stats.UserDataSync.refreshStatus()
-        }
-    }
 
     val version = remember(context) {
         runCatching {
@@ -1444,87 +1417,6 @@ fun SettingsScreen(
                     onClick = { confirmImport = true },
                 )
             }
-            val autoSyncTitle = "Auto-sync shared user data"
-            row(autoSyncTitle, "backup", "sync", "folder", "beta", "stable") {
-                SettingsRow(
-                    icon = SfIcons.Folder,
-                    title = autoSyncTitle,
-                    subtitle = if (syncStatus.hasAccess) {
-                        "Keeping settings, history & playlists in ${syncStatus.folderLabel}"
-                    } else {
-                        "Keep user data in Documents/Ame across stable, beta & dev"
-                    },
-                    trailing = {
-                        IosSwitch(
-                            checked = syncStatus.enabled,
-                            onCheckedChange = com.abhishek.ame.music.data.stats.UserDataSync::setEnabled,
-                        )
-                    },
-                    onClick = {
-                        com.abhishek.ame.music.data.stats.UserDataSync.setEnabled(!syncStatus.enabled)
-                    },
-                )
-            }
-            if (!syncStatus.hasAccess) {
-                row("Grant Documents/Ame folder access", "backup", "sync", "permission") {
-                    SettingsRow(
-                        icon = SfIcons.Folder,
-                        title = "Grant Documents/Ame folder access",
-                        subtitle = "Allows automatic sync across stable, beta & dev installs",
-                        onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                val intent = Intent(
-                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                    Uri.parse("package:${context.packageName}"),
-                                )
-                                runCatching { allFilesAccessLauncher.launch(intent) }.onFailure {
-                                    allFilesAccessLauncher.launch(
-                                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
-                                    )
-                                }
-                            } else {
-                                legacyWritePermissionLauncher.launch(
-                                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                                )
-                            }
-                        },
-                    )
-                }
-                row("Choose sync folder", "backup", "sync", "folder") {
-                    SettingsRow(
-                        icon = SfIcons.Folder,
-                        title = "Choose sync folder",
-                        subtitle = "Pick a folder manually without All Files Access",
-                        onClick = { syncFolderPicker.launch(null) },
-                    )
-                }
-            } else {
-                row("Sync user data now", "backup", "sync", "folder") {
-                    val detail = syncStatusMessage
-                        ?: syncStatus.error
-                        ?: syncStatus.lastRestoredFrom?.let { "Restored from $it" }
-                        ?: if (syncStatus.lastSyncedAt > 0L) {
-                            "Synced to ${syncStatus.folderLabel}"
-                        } else {
-                            "Tap to sync with ${syncStatus.folderLabel}"
-                        }
-                    SettingsRow(
-                        icon = SfIcons.CloudDone,
-                        title = "Sync user data now",
-                        subtitle = detail,
-                        onClick = {
-                            backupScope.launch {
-                                syncStatusMessage = com.abhishek.ame.music.data.stats.UserDataSync
-                                    .syncNow()
-                                    .fold(
-                                        onSuccess = { it },
-                                        onFailure = { it.message ?: "Sync failed" },
-                                    )
-                            }
-                        },
-                    )
-                }
-            }
         }
 
         // No footer: it only restated the stop-on-close row's own subtitle,
@@ -1963,9 +1855,9 @@ fun SettingsScreen(
             title = { Text(stringResource(R.string.lastfm_login)) },
             text = {
                 Column {
-                    lastfmError?.let { errorText ->
+                    if (lastfmError != null) {
                         Text(
-                            text = errorText,
+                            text = lastfmError!!,
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(bottom = 8.dp),
@@ -2010,8 +1902,6 @@ fun SettingsScreen(
                                     .onFailure { e ->
                                         lastfmError = e.message ?: context.getString(R.string.login_failed)
                                     }
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                throw e
                             } catch (e: Exception) {
                                 lastfmError = e.message ?: context.getString(R.string.login_failed)
                             } finally {

@@ -1,6 +1,5 @@
 import java.util.Properties
 import java.io.FileInputStream
-import org.gradle.kotlin.dsl.support.serviceOf
 
 plugins {
     id("com.android.application")
@@ -303,11 +302,9 @@ dependencies {
 val newPipeExtractorStripped = tasks.register<org.gradle.api.tasks.bundling.Jar>(
     "stripNewPipeExtractorUtils"
 ) {
-    val ops = project.serviceOf<org.gradle.api.file.ArchiveOperations>()
-    val rawElements = newPipeExtractorRaw.elements
     archiveFileName.set("NewPipeExtractor-v0.26.3-noutils.jar")
     destinationDirectory.set(layout.buildDirectory.dir("stripped-libs"))
-    from(rawElements.map { files -> files.map { ops.zipTree(it.asFile) } }) {
+    from(provider { newPipeExtractorRaw.map { zipTree(it) } }) {
         // The class itself, plus any nested or synthetic siblings the upstream
         // compiler emitted alongside it, so nothing from the jar's Utils survives.
         exclude("org/schabi/newpipe/extractor/utils/Utils.class")
@@ -522,20 +519,14 @@ tasks.matching { it.name == "installDevDebug" }.configureEach { finalizedBy(veri
  * Drop the phone-app Kotlin file wherever tv/src/main/java carries one at the
  * same path, so the two never both reach the compiler as the same class.
  */
-class PhoneOverrideExcludeSpec(
-    private val phoneJava: File,
-    private val replacedByTv: Set<String>,
-) : org.gradle.api.specs.Spec<FileTreeElement>, java.io.Serializable {
-    override fun isSatisfiedBy(el: FileTreeElement): Boolean =
-        el.file.startsWith(phoneJava) && el.relativePath.pathString in replacedByTv
-}
 val phoneJava = file("../app/src/main/java")
 val tvJava = file("src/main/java")
 val replacedByTv: Set<String> = fileTree(tvJava) { include("**/*.kt") }.files
     .map { it.relativeTo(tvJava).invariantSeparatorsPath }
     .filter { File(phoneJava, it).isFile }
     .toSet()
-val phoneOverrideExcludeSpec = PhoneOverrideExcludeSpec(phoneJava, replacedByTv)
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    exclude(phoneOverrideExcludeSpec)
+    exclude { el ->
+        el.file.startsWith(phoneJava) && el.relativePath.pathString in replacedByTv
+    }
 }

@@ -794,7 +794,7 @@ class CrossfadeController(
         loopSession?.let {
             it.outPort.disarm()
             it.inPort.disarm()
-            it.renderer.close()
+            closeLater(it.renderer)
         }
         loopSession = null
         endEase(clickless = false)

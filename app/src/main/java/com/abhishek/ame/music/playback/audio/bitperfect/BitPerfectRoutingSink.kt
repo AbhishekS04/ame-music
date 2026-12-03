@@ -208,12 +208,9 @@ internal class BitPerfectRoutingSink(
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) =
         both { it.setOutputStreamOffsetUs(outputStreamOffsetUs) }
     override fun setVolume(volume: Float) = both { it.setVolume(volume) }
-    override fun setOffloadMode(offloadMode: Int) {
-        if (android.os.Build.VERSION.SDK_INT >= 29) normal.setOffloadMode(offloadMode)
-    }
-    override fun setOffloadDelayPadding(delayInFrames: Int, paddingInFrames: Int) {
-        if (android.os.Build.VERSION.SDK_INT >= 29) normal.setOffloadDelayPadding(delayInFrames, paddingInFrames)
-    }
+    override fun setOffloadMode(offloadMode: Int) = normal.setOffloadMode(offloadMode)
+    override fun setOffloadDelayPadding(delayInFrames: Int, paddingInFrames: Int) =
+        normal.setOffloadDelayPadding(delayInFrames, paddingInFrames)
     override fun setAudioOutputProvider(audioOutputProvider: AudioOutputProvider) =
         normal.setAudioOutputProvider(audioOutputProvider)
     override fun enableTunnelingV21() = normal.enableTunnelingV21()

@@ -68,20 +68,19 @@ class DiscordRPC(
         activityName: String = "",
         audioQuality: String? = null,
     ) = runCatching {
-        val safeSpeed = playbackSpeed.takeIf { it.isFinite() && it > 0.01f } ?: 1.0f
         val currentTime = System.currentTimeMillis()
 
-        val adjustedPlaybackTime = (currentPlaybackTimeMillis / safeSpeed).toLong()
+        val adjustedPlaybackTime = (currentPlaybackTimeMillis / playbackSpeed).toLong()
         val calculatedStartTime = currentTime - adjustedPlaybackTime
 
-        val songTitleWithRate = if (safeSpeed != 1.0f) {
-            "${song.title} [${String.format(Locale.ROOT, "%.2fx", safeSpeed)}]"
+        val songTitleWithRate = if (playbackSpeed != 1.0f) {
+            "${song.title} [${String.format(Locale.ROOT, "%.2fx", playbackSpeed)}]"
         } else {
             song.title
         }
 
         val remainingDuration = durationMillis - currentPlaybackTimeMillis
-        val adjustedRemainingDuration = (remainingDuration / safeSpeed).toLong()
+        val adjustedRemainingDuration = (remainingDuration / playbackSpeed).toLong()
 
         val buttonsList = mutableListOf<Pair<String, String>>()
         if (button1Visible) {
@@ -138,8 +137,6 @@ class DiscordRPC(
             applicationId = DiscordApplication.ID,
             status = status,
         )
-    }.onFailure {
-        if (it is kotlinx.coroutines.CancellationException) throw it
     }
 
     /**

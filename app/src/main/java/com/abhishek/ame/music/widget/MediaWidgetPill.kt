@@ -49,17 +49,7 @@ class MediaWidgetPill : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, ids: IntArray) {
-        for (id in ids) {
-            lastBody.remove(id)
-            renderGen.remove(id)
-        }
-    }
-
-    override fun onDisabled(context: Context) {
-        lastDisc = null
-        lastBody.clear()
-        renderGen.clear()
-        MediaWidgetArt.clear()
+        for (id in ids) lastBody.remove(id)
     }
 
     private fun renderAsync(context: Context, ids: IntArray) {
@@ -79,8 +69,7 @@ class MediaWidgetPill : AppWidgetProvider() {
         /** Redraws every placed 4×1 widget. Called from [MediaWidget.refresh]. */
         internal fun refresh(context: Context) {
             val app = context.applicationContext
-            refreshJob?.cancel()
-            refreshJob = scope.launch {
+            scope.launch {
                 val manager = runCatching { AppWidgetManager.getInstance(app) }.getOrNull() ?: return@launch
                 val ids = runCatching {
                     manager.getAppWidgetIds(ComponentName(app, MediaWidgetPill::class.java))
@@ -104,13 +93,10 @@ class MediaWidgetPill : AppWidgetProvider() {
             val discPx = resources.getDimensionPixelSize(R.dimen.widget_pill_art)
             val heightPx = resources.getDimensionPixelSize(R.dimen.widget_pill_height)
             for (id in ids) {
-                val gen = genSeq.incrementAndGet()
-                renderGen[id] = gen
                 val widthPx = widthPx(context, manager, id)
                 val cachedDisc = key?.let { MediaWidgetArt.peekCircle(it, discPx) }
                 val cachedBody = key?.let { MediaWidgetArt.peekPill(it, widthPx, heightPx) }
                 if (cachedDisc == null || cachedBody == null) {
-                    if (renderGen[id] != gen) continue
                     // With what this widget last drew, not with nothing: a
                     // RemoteViews replaces the whole tree. See MediaWidget.render.
                     manager.push(id, views(context, snapshot, cachedDisc ?: lastDisc, cachedBody ?: lastBody[id]))
@@ -121,7 +107,6 @@ class MediaWidgetPill : AppWidgetProvider() {
                     }
                     disc to (cachedBody ?: MediaWidgetArt.pill(context, snapshot.artworkUrl, widthPx, heightPx, key))
                 } ?: continue
-                if (renderGen[id] != gen) continue
                 val (disc, body) = drawn
                 // A track with no cover, or one that failed, shows the
                 // placeholder disc rather than the previous track's picture.
@@ -258,10 +243,6 @@ class MediaWidgetPill : AppWidgetProvider() {
         )
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        @Volatile
-        private var refreshJob: kotlinx.coroutines.Job? = null
-        private val genSeq = java.util.concurrent.atomic.AtomicLong(0)
-        private val renderGen = ConcurrentHashMap<Int, Long>()
 
         /** The disc all instances currently show. @see render */
         @Volatile
@@ -274,7 +255,7 @@ class MediaWidgetPill : AppWidgetProvider() {
         private const val FALLBACK_WIDTH_DP = 250
 
         /** Bounds the bitmap parcelled to the host on a tablet-wide instance. */
-        private const val MAX_WIDTH_PX = 900
+        private const val MAX_WIDTH_PX = 1_600
 
         private const val RENDER_TIMEOUT_MS = 8_000L
 

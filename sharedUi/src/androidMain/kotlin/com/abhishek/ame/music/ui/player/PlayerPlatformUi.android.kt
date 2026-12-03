@@ -58,12 +58,11 @@ internal actual fun appLanguageTag(): String {
  */
 @Composable
 actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
-    val currentOnBack = androidx.compose.runtime.rememberUpdatedState(onBack)
-    BackHandler(enabled = enabled, onBack = { currentOnBack.value() })
+    BackHandler(enabled = enabled, onBack = onBack)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val view = LocalView.current
         DisposableEffect(view, enabled) {
-            val callback = if (enabled) OverlayBack.register(view) { currentOnBack.value() } else null
+            val callback = if (enabled) OverlayBack.register(view, onBack) else null
             onDispose { OverlayBack.unregister(view, callback) }
         }
     }

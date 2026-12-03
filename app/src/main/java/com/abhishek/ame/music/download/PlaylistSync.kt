@@ -167,7 +167,6 @@ object PlaylistSync {
         // already running.
         if (approved) running.lock() else if (!running.tryLock()) return
         try {
-            Downloads.awaitLoaded()
             if (!storageWritable(context)) return
             var whole = true
             Downloads.collections.value.keys.forEach { id ->

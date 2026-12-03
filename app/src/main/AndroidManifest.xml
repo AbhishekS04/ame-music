@@ -58,21 +58,12 @@
     -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
-
-    <!--
-      Optional: lets Ame keep user data (settings, listening history, playlists)
-      in a shared Documents/Ame folder across stable, beta, and dev installs.
-    -->
-    <uses-permission
-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
+        android:maxSdkVersion="28" />
 
     <application
         android:name=".AmeApplication"
         android:allowBackup="true"
         android:appCategory="audio"
-        android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="true"
         android:dataExtractionRules="@xml/data_extraction_rules"

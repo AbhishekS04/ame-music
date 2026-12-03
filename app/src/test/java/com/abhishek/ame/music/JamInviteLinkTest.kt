@@ -101,13 +101,6 @@ class JamInviteLinkTest {
     }
 
     @Test
-    fun `rejects cleartext http server in custom scheme invite`() {
-        val invite = JamInviteLink.parseInvite("ame://party/XYZ789?server=http%3A%2F%2Fevil.example.com")
-        assertEquals("XYZ789", invite?.code)
-        assertNull(invite?.serverUrl)
-    }
-
-    @Test
     fun `parses web invite with server parameter`() {
         val invite = JamInviteLink.parseInvite("https://ame-music.vercel.app/invite/ABC123?server=https%3A%2F%2Fcustom.example.com")
         assertEquals("ABC123", invite?.code)

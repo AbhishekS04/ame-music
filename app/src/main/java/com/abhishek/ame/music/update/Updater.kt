@@ -20,7 +20,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
  * Manages GitHub Releases update checking, APK downloading, and silent
@@ -30,11 +29,12 @@ class Updater(context: Context) {
 
     private val app = context.applicationContext
     private val json = Json { ignoreUnknownKeys = true }
-    private val client = sharedClient
+    private val client = OkHttpClient()
 
     /** The last whole percent handed to the notification; throttles notification redraws. */
     private var lastReported = -1
 
+    private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
 
     data class Release(
@@ -46,6 +46,7 @@ class Updater(context: Context) {
 
     enum class UpdateChannel { STABLE, BETA }
 
+    private val _channelReleases = MutableStateFlow<Map<UpdateChannel, Release>>(emptyMap())
     val channelReleases: StateFlow<Map<UpdateChannel, Release>> = _channelReleases.asStateFlow()
 
     sealed interface State {
@@ -74,15 +75,12 @@ class Updater(context: Context) {
         installedVersionName: String = BuildConfig.VERSION_NAME,
     ) {
         _state.value = State.Checking
-        val result = try {
-            withContext(Dispatchers.IO) { fetchRelease(channel) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            android.util.Log.w(TAG, "check failed: $e")
-            _state.value = State.Failed(e.message ?: "network")
-            return
-        }
+        val result = runCatching { withContext(Dispatchers.IO) { fetchRelease(channel) } }
+            .getOrElse {
+                android.util.Log.w(TAG, "check failed: $it")
+                _state.value = State.Failed(it.message ?: "network")
+                return
+            }
 
         if (result != null) {
             _channelReleases.value += (channel to result)
@@ -186,31 +184,24 @@ class Updater(context: Context) {
         _state.value = State.Downloading(null)
         onProgress(null)
 
-        val apk = try {
+        val apk = runCatching {
             withContext(Dispatchers.IO) { download(update, onProgress) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            android.util.Log.w(TAG, "download failed: $e")
-            _state.value = State.Failed(e.message ?: "download")
+        }.getOrElse {
+            android.util.Log.w(TAG, "download failed: $it")
+            _state.value = State.Failed(it.message ?: "download")
             return
         }
 
-        try {
-            withContext(Dispatchers.IO) { commit(apk) }
-            _state.value = State.Installing
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            apk.delete()
-            throw e
-        } catch (e: Throwable) {
-            android.util.Log.w(TAG, "install failed: $e")
-            apk.delete()
-            _state.value = State.Failed(e.message ?: "install")
-        }
+        runCatching { withContext(Dispatchers.IO) { commit(apk) } }
+            .onSuccess { _state.value = State.Installing }
+            .onFailure {
+                android.util.Log.w(TAG, "install failed: $it")
+                apk.delete()
+                _state.value = State.Failed(it.message ?: "install")
+            }
     }
 
     private fun download(update: State.Available, onProgress: (Float?) -> Unit): File {
-        require(update.url.startsWith("https://", ignoreCase = true)) { "Refusing non-HTTPS update URL" }
         val target = File(app.cacheDir, "update.apk")
         target.delete()
         lastReported = -1
@@ -252,27 +243,19 @@ class Updater(context: Context) {
             PackageInstaller.SessionParams.MODE_FULL_INSTALL,
         )
         val sessionId = installer.createSession(params)
-        var committed = false
-        try {
-            installer.openSession(sessionId).use { session ->
-                session.openWrite("update_stream", 0, apk.length()).use { output ->
-                    apk.inputStream().use { it.copyTo(output) }
-                    session.fsync(output)
-                }
-                session.commit(
-                    PendingIntent.getBroadcast(
-                        app,
-                        0,
-                        Intent(app, InstallReceiver::class.java).setPackage(app.packageName),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-                    ).intentSender,
-                )
-                committed = true
+        installer.openSession(sessionId).use { session ->
+            session.openWrite("update_stream", 0, apk.length()).use { output ->
+                apk.inputStream().use { it.copyTo(output) }
+                session.fsync(output)
             }
-        } finally {
-            if (!committed) {
-                runCatching { installer.abandonSession(sessionId) }
-            }
+            session.commit(
+                PendingIntent.getBroadcast(
+                    app,
+                    0,
+                    Intent(app, InstallReceiver::class.java).setPackage(app.packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                ).intentSender,
+            )
         }
         apk.delete()
     }
@@ -292,15 +275,6 @@ class Updater(context: Context) {
 
     companion object {
         private const val TAG = "Updater"
-        private val sharedClient by lazy {
-            com.abhishek.ame.music.data.Http.client.newBuilder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .callTimeout(10, TimeUnit.MINUTES)
-                .build()
-        }
-        private val _state = MutableStateFlow<State>(State.Idle)
-        private val _channelReleases = MutableStateFlow<Map<UpdateChannel, Release>>(emptyMap())
 
         const val REPO = "AbhishekS04/ame-music"
 

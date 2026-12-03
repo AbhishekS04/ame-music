@@ -148,35 +148,9 @@ object Downloads {
      */
     private val running = LinkedHashMap<String, Job?>()
 
-    private val loadLock = Any()
-    @Volatile
-    private var loaded = false
-    @Volatile
-    private var loadDeferred: kotlinx.coroutines.CompletableDeferred<Unit>? = null
-
     fun init(context: Context) {
-        prefs = context.applicationContext.getSharedPreferences("ame_settings", Context.MODE_PRIVATE)
-        loaded = false
-        val done = kotlinx.coroutines.CompletableDeferred<Unit>()
-        loadDeferred = done
+        prefs = context.getSharedPreferences("ame_settings", Context.MODE_PRIVATE)
         CoroutineScope(Dispatchers.IO).launch {
-            try {
-                ensureLoaded()
-            } finally {
-                done.complete(Unit)
-            }
-        }
-    }
-
-    internal suspend fun awaitLoaded() {
-        loadDeferred?.await()
-        ensureLoaded()
-    }
-
-    private fun ensureLoaded() {
-        if (loaded || !::prefs.isInitialized) return
-        synchronized(loadLock) {
-            if (loaded) return
             _saved.value = runCatching {
                 json.decodeFromString(serializer, prefs.getString(KEY_SAVED, null) ?: "{}")
             }.getOrDefault(emptyMap())
@@ -186,7 +160,6 @@ object Downloads {
             _collections.value = runCatching {
                 json.decodeFromString(collectionSerializer, prefs.getString(KEY_SAVED_COLLECTIONS, null) ?: "{}")
             }.getOrDefault(emptyMap())
-            loaded = true
         }
     }
 
@@ -664,7 +637,6 @@ object Downloads {
     }
 
     private fun recordCollections(update: (Map<String, SavedCollection>) -> Map<String, SavedCollection>) {
-        ensureLoaded()
         synchronized(collectionLock) {
             val map = update(_collections.value)
             _collections.value = map
@@ -765,7 +737,6 @@ object Downloads {
         saved: (Map<String, String>) -> Map<String, String>,
         meta: (Map<String, SavedSongMetadata>) -> Map<String, SavedSongMetadata>,
     ) {
-        ensureLoaded()
         val savedMap = _saved.updateAndGet(saved)
         val metaMap = _savedMetadata.updateAndGet(meta)
         if (!::prefs.isInitialized) return
@@ -781,7 +752,6 @@ object Downloads {
 
     /** Returns all downloaded songs whose files still exist on disk. */
     suspend fun getDownloadedSongs(context: Context): List<Song> = withContext(Dispatchers.IO) {
-        awaitLoaded()
         val metaMap = _savedMetadata.value
         val result = mutableListOf<Song>()
         val seenUris = mutableSetOf<String>()

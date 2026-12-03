@@ -104,46 +104,32 @@ object SourceRegistry {
      * state — a module whose index has already been fetched — keeps it across
      * tracks instead of re-probing on every resolve.
      */
-    @Volatile
     private var instances: Map<String, MusicSource> = emptyMap()
 
-    @Volatile
-    private var initStarted = false
-    private val initReady = java.util.concurrent.CountDownLatch(1)
-
-    private fun awaitInit() {
-        if (initStarted) initReady.await()
-    }
-
     fun init(context: Context) {
-        initStarted = true
-        try {
-            // Same repair and degradation as AuthStore; see EncryptedPrefs.
-            prefs = EncryptedPrefs.open(context, "ame_sources", "ame_sources_plain")
+        // Same repair and degradation as AuthStore; see EncryptedPrefs.
+        prefs = EncryptedPrefs.open(context, "ame_sources", "ame_sources_plain")
 
-            val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
-            val jioDefaultOffDone = prefs.getBoolean(KEY_JIOSAAVN_DEFAULT_OFF_V2, false)
-            val retiredAddonsRemoved = prefs.getBoolean(KEY_RETIRED_DEFAULT_ADDONS_REMOVED, false)
-            val after = sourcesForInit(
-                stored,
-                forceJioSaavnOff = !jioDefaultOffDone,
-                removeRetiredAddons = !retiredAddonsRemoved,
-            )
+        val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
+        val jioDefaultOffDone = prefs.getBoolean(KEY_JIOSAAVN_DEFAULT_OFF_V2, false)
+        val retiredAddonsRemoved = prefs.getBoolean(KEY_RETIRED_DEFAULT_ADDONS_REMOVED, false)
+        val after = sourcesForInit(
+            stored,
+            forceJioSaavnOff = !jioDefaultOffDone,
+            removeRetiredAddons = !retiredAddonsRemoved,
+        )
 
-            // Publish state and the migration markers in one preferences edit. If a
-            // process dies after recording a marker but before recording the change
-            // it describes, the next launch would otherwise believe the migration
-            // had already happened and silently restore the old state.
-            publish(after, persist = false)
-            if (after != stored || !jioDefaultOffDone || !retiredAddonsRemoved) {
-                prefs.edit()
-                    .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), after))
-                    .putBoolean(KEY_JIOSAAVN_DEFAULT_OFF_V2, true)
-                    .putBoolean(KEY_RETIRED_DEFAULT_ADDONS_REMOVED, true)
-                    .apply()
-            }
-        } finally {
-            initReady.countDown()
+        // Publish state and the migration markers in one preferences edit. If a
+        // process dies after recording a marker but before recording the change
+        // it describes, the next launch would otherwise believe the migration
+        // had already happened and silently restore the old state.
+        publish(after, persist = false)
+        if (after != stored || !jioDefaultOffDone || !retiredAddonsRemoved) {
+            prefs.edit()
+                .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), after))
+                .putBoolean(KEY_JIOSAAVN_DEFAULT_OFF_V2, true)
+                .putBoolean(KEY_RETIRED_DEFAULT_ADDONS_REMOVED, true)
+                .apply()
         }
     }
 
@@ -246,16 +232,14 @@ object SourceRegistry {
      * stream is budgeted further by [activeForPlayback]; downloads deliberately
      * apply no connection-quality ceiling — see [SourceResolver.forDownload].
      */
-    fun active(): List<MusicSource> {
-        awaitInit()
-        return enabledConfigs(configs.value)
+    fun active(): List<MusicSource> =
+        enabledConfigs(configs.value)
             // Not in the walk at all while it would be refused anyway: an addon
             // that asked for a lossless output costs nothing — not even a timed
             // out search — while there isn't one. See [SourceConfig.checkValidLossless].
             .filterNot { it.awaitsLosslessOutput }
             .sortedBy { it.kind.rank }
             .mapNotNull { instances[it.id] }
-    }
 
     /**
      * [active], minus the addons whose manifest said `allowDownloads: 0`. A
@@ -353,15 +337,9 @@ object SourceRegistry {
         return ceiling.permits(kind)
     }
 
-    fun instance(configId: String): MusicSource? {
-        awaitInit()
-        return instances[configId]
-    }
+    fun instance(configId: String): MusicSource? = instances[configId]
 
-    fun config(configId: String): SourceConfig? {
-        awaitInit()
-        return configs.value.firstOrNull { it.id == configId }
-    }
+    fun config(configId: String): SourceConfig? = configs.value.firstOrNull { it.id == configId }
 
     /**
      * Drops completed addon track answers for an explicit quality retry.

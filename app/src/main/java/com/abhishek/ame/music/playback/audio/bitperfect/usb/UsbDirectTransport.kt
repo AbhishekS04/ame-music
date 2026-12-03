@@ -66,7 +66,7 @@ internal object UsbDirectNative {
  */
 internal class UsbDirectTransport private constructor(
     private val connection: UsbDeviceConnection,
-    @Volatile private var handle: Long,
+    private var handle: Long,
     val usbDeviceId: Int,
     override val deviceName: String,
     private val format: UsbDescriptors.OutputFormat,
@@ -84,12 +84,9 @@ internal class UsbDirectTransport private constructor(
 
     @Volatile private var failure: String? = null
     private var lastFrames = 0L
-    private val lifecycleLock = Any()
 
     private val control = UsbControl { input, request, value, index, data ->
-        val h = handle
-        if (h == 0L) throw IllegalStateException("USB transport closed")
-        val reply = UsbDirectNative.control(h, input, request, value, index, data)
+        val reply = UsbDirectNative.control(handle, input, request, value, index, data)
         if (input) reply.copyInto(data)
     }
 
@@ -98,10 +95,7 @@ internal class UsbDirectTransport private constructor(
     /** Called off the playback thread; the native worker serializes it with streaming. */
     fun setVolume(db: Double): UsbVolume.Snapshot {
         val volume = volumeControl ?: throw IllegalStateException("USB hardware volume unavailable")
-        return synchronized(lifecycleLock) {
-            if (handle == 0L) throw IllegalStateException("USB transport closed")
-            synchronized(volume) { volume.set(control, db) }
-        }
+        return synchronized(volume) { volume.set(control, db) }
     }
 
     fun markDetached() {
@@ -133,21 +127,17 @@ internal class UsbDirectTransport private constructor(
     }
 
     override fun release() {
-        synchronized(lifecycleLock) {
-            val h = handle
-            if (h == 0L) return
-            // Leave the DAC at the volume it had before this stream lowered it;
-            // the next owner, Android's driver or another app, expects that level.
-            // Pointless once it is unplugged, and a closed handle cannot be asked.
-            if (failure == null) {
-                volumeControl?.let { volume -> runCatching { synchronized(volume) { volume.restore(control) } } }
-            }
-            // The worker joins (cancelling and acknowledging every transfer, then
-            // releasing the interfaces) before Android closes the descriptor.
-            handle = 0
-            UsbDirectNative.close(h)
-            runCatching { connection.close() }
+        // Leave the DAC at the volume it had before this stream lowered it;
+        // the next owner, Android's driver or another app, expects that level.
+        // Pointless once it is unplugged, and a closed handle cannot be asked.
+        if (handle != 0L && failure == null) {
+            volumeControl?.let { volume -> runCatching { synchronized(volume) { volume.restore(control) } } }
         }
+        // The worker joins (cancelling and acknowledging every transfer, then
+        // releasing the interfaces) before Android closes the descriptor.
+        if (handle != 0L) UsbDirectNative.close(handle)
+        handle = 0
+        runCatching { connection.close() }
     }
 
     private inline fun <T> call(block: () -> T): T {
@@ -182,8 +172,6 @@ internal class UsbDirectTransport private constructor(
                 handle = try {
                     UsbDirectNative.open(connection.fileDescriptor, UsbDirectNative.encode(plans))
                 } catch (error: IllegalStateException) {
-                    throw BitPerfectTransportException("unsupported", error)
-                } catch (error: UnsatisfiedLinkError) {
                     throw BitPerfectTransportException("unsupported", error)
                 }
                 val plan = plans[UsbDirectNative.chosen(handle)]

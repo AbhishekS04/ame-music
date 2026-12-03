@@ -169,7 +169,7 @@ object DownloadStore {
             arrayOf(MediaStore.MediaColumns._ID),
             "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
                 "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-            arrayOf(name, "${Environment.DIRECTORY_MUSIC}/$FOLDER/%"),
+            arrayOf(name, "%$FOLDER%"),
             null,
         )?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
