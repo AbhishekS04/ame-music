@@ -162,7 +162,11 @@ class WebDavTest {
     fun authorizesOnlyConfiguredHost() {
         WebDavAuth.update("https://cloud.example.com/music", "user", "pass")
         assertTrue(WebDavAuth.shouldAuthorize("cloud.example.com"))
+        assertTrue(WebDavAuth.shouldAuthorize("cloud.example.com", "https", 443))
+        assertFalse(WebDavAuth.shouldAuthorize("cloud.example.com", "http", 80))
+        assertFalse(WebDavAuth.shouldAuthorize("cloud.example.com", "https", 8443))
         assertFalse(WebDavAuth.shouldAuthorize("other.example.com"))
+        assertNull(WebDavCoilAuth.authHeaderFor("http://cloud.example.com/Music/Album/cover.jpg"))
         assertNotNull(WebDavAuth.authHeader)
         WebDavAuth.update("", "", "")
         assertFalse(WebDavAuth.shouldAuthorize("cloud.example.com"))

@@ -880,7 +880,9 @@ suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
             if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
         }
         val contextEntries = songsWithIds.filter { it.queueTier == QueueTier.CONTEXT }
-        val canonicalIndexMap = contextEntries.mapIndexed { idx, s -> s.queueEntryId!! to idx }.toMap()
+        val canonicalIndexMap = contextEntries.mapIndexedNotNull { idx, s ->
+            s.queueEntryId?.let { it to idx }
+        }.toMap()
 
         val queue = if (shuffled) {
             QueueShuffle.startingOrder(songsWithIds, startIndex.coerceIn(songsWithIds.indices))

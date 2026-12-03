@@ -572,13 +572,11 @@ private fun ColumnScope.Minutes(summary: ReplaySummary, headline: List<HeadlineR
                 grouped(summary.totalPlays.toLong()),
             ))
             // Replace period+comma with just a comma
-            if (summary.peakHour != null) {
+            summary.peakHour?.let { hour ->
                 append(", mostly around ")
-                append(formatHour(context, summary.peakHour!!))
+                append(formatHour(context, hour))
                 append(".")
-            } else {
-                append(".")
-            }
+            } ?: append(".")
         },
         style = MaterialTheme.typography.bodyLarge,
         color = Color.White.copy(alpha = 0.62f),

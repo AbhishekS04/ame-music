@@ -173,11 +173,22 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
         // PlaybackService because the Replay page reads it from the UI side and
         // both live in this process — one owner, one directory.
         ListeningStats.init(this)
+        com.abhishek.ame.music.data.stats.UserDataSync.init(this)
+        androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onStop(owner: androidx.lifecycle.LifecycleOwner) {
+                    com.abhishek.ame.music.data.stats.UserDataSync.flushIfDirty()
+                }
+            },
+        )
         // After AppSettings, whose switch decides whether half of it runs.
         ArtistFacts.init(this)
         // One cache directory can only be opened once per process, and
         // PlaybackService shares this one — so it's opened here, not there.
-        AudioCache.init(this)
+        // Opened off the main thread so SimpleCache's SQLite open and directory
+        // scan never block cold start; playback callers wait on [AudioCache]'s
+        // readiness latch if they arrive first.
+        thread(name = "audiocache-init") { AudioCache.init(this) }
         // The offscreen WebView that mints a Spotify access token from the
         // listener's own session cookie needs a Context, and nothing in the
         // suspend call chain that reaches it (a track's canvas lookup) has
@@ -203,7 +214,8 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
         initLastfm()
         // The public "apps open right now" count; see Presence.
         com.abhishek.ame.music.data.presence.AndroidPresence.install(this)
-        backgroundInit.join()
+        // backgroundInit runs asynchronously; SourceRegistry, CanvasCache, and
+        // AudioCache gate their own callers via readiness latches.
     }
 
     /**
@@ -215,7 +227,7 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
      * identifying agent. Anything else falls through to Coil's own fetchers.
      */
     private val coilHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        com.abhishek.ame.music.data.Http.client.newBuilder()
             .addInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()
@@ -256,8 +268,10 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
                 add(OkHttpNetworkFetcherFactory(callFactory = { coilHttpClient }))
             }
             .memoryCache {
+                val isLowRam = (getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager)
+                    ?.isLowRamDevice == true
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.20)
+                    .maxSizePercent(context, if (isLowRam) 0.10 else 0.15)
                     .build()
             }
             .diskCache {

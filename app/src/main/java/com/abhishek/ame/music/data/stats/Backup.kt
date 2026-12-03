@@ -5,6 +5,8 @@ import android.net.Uri
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.SearchHistory
+import com.abhishek.ame.music.data.spotify.LocalPlaylistStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -62,21 +64,13 @@ object Backup {
      */
     suspend fun exportTo(context: Context, target: Uri): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            val buckets = ListeningStats.exportAll()
-            val file = BackupFile(
-                versionName = BuildConfig.VERSION_NAME,
-                exportedAt = Instant.now().toString(),
-                settings = AppSettings.exportPrefs().mapNotNull { (key, value) ->
-                    PrefValue.of(value)?.let { key to it }
-                }.toMap(),
-                listening = buckets,
-            )
-            val text = json.encodeToString(BackupFile.serializer(), file)
+            val file = buildBackupFile(context.packageName)
+            val text = encodeBackup(file)
             context.contentResolver.openOutputStream(target, "wt")
                 ?.use { it.write(text.toByteArray()) }
                 ?: error("Couldn't open that file for writing")
-            buckets.size
-        }
+            file.listening.size
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     /**
@@ -90,27 +84,75 @@ object Backup {
     suspend fun importFrom(context: Context, source: Uri): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
             val text = context.contentResolver.openInputStream(source)
-                ?.use { it.readBytes().decodeToString() }
+                ?.use { readBoundedUtf8(it, MAX_BACKUP_BYTES) }
                 ?: error("Couldn't open that file")
-            val file = runCatching { json.decodeFromString(BackupFile.serializer(), text) }
-                .getOrElse { error("That doesn't look like a Ame backup") }
-            require(file.app == APP_TAG) { "That backup is from another app" }
-            require(file.version <= SCHEMA_VERSION) {
-                "That backup was written by a newer version of Ame"
-            }
+            val file = decodeBackup(text)
+            applyBackupFile(file)
+        }.onFailure { if (it is CancellationException) throw it }
+    }
 
-            ListeningStats.importAll(file.listening)
-            AppSettings.importPrefs(file.settings.mapValues { it.value.decoded() })
-            // Shares AppSettings' preference file, so it has already been
-            // overwritten by the line above — it just doesn't know yet.
-            SearchHistory.reload()
-            Summary(
-                months = file.listening.size,
-                settings = file.settings.size,
-                from = file.versionName,
-                at = file.exportedAt,
-            )
+    internal suspend fun buildBackupFile(
+        writerPackage: String = "",
+        updatedAt: Long = System.currentTimeMillis(),
+    ): BackupFile {
+        val buckets = ListeningStats.exportAll()
+        return BackupFile(
+            versionName = BuildConfig.VERSION_NAME,
+            exportedAt = Instant.now().toString(),
+            updatedAt = updatedAt,
+            writerPackage = writerPackage,
+            settings = AppSettings.exportPrefs().mapNotNull { (key, value) ->
+                PrefValue.of(value)?.let { key to it }
+            }.toMap(),
+            listening = buckets,
+            localPlaylists = LocalPlaylistStore.exportRaw(),
+        )
+    }
+
+    internal fun encodeBackup(file: BackupFile): String =
+        json.encodeToString(BackupFile.serializer(), file)
+
+    internal fun decodeBackup(text: String): BackupFile {
+        val file = runCatching { json.decodeFromString(BackupFile.serializer(), text) }
+            .getOrElse { error("That doesn't look like a Ame backup") }
+        require(file.app == APP_TAG) { "That backup is from another app" }
+        require(file.version <= SCHEMA_VERSION) {
+            "That backup was written by a newer version of Ame"
         }
+        return file
+    }
+
+    internal fun applyBackupFile(file: BackupFile): Summary {
+        ListeningStats.importAll(file.listening)
+        AppSettings.importPrefs(file.settings.mapValues { it.value.decoded() })
+        // Shares AppSettings' preference file, so it has already been
+        // overwritten by the line above — it just doesn't know yet.
+        SearchHistory.reload()
+        file.localPlaylists?.let { LocalPlaylistStore.importRaw(it) }
+        return Summary(
+            months = file.listening.size,
+            settings = file.settings.size,
+            from = file.versionName,
+            at = file.exportedAt,
+        )
+    }
+
+    internal const val MAX_BACKUP_BYTES = 20 * 1024 * 1024
+
+    internal fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                error("Backup file is too large (max ${maxBytes / (1024 * 1024)} MB)")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray().decodeToString()
     }
 
     /** What an import turned out to contain, for the line shown afterwards. */
@@ -137,8 +179,11 @@ object Backup {
         /** Which build wrote it — for the reader, not for any logic here. */
         val versionName: String = "",
         val exportedAt: String = "",
+        val updatedAt: Long = 0L,
+        val writerPackage: String = "",
         val settings: Map<String, PrefValue> = emptyMap(),
         val listening: List<StoredBucket> = emptyList(),
+        val localPlaylists: String? = null,
     )
 
     /** One preference, with the type it has to be restored as. */

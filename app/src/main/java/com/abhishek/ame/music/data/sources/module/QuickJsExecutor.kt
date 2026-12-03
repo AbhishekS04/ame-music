@@ -7,10 +7,13 @@ import com.dokar.quickjs.binding.AsyncFunctionBinding
 import com.dokar.quickjs.binding.FunctionBinding
 import com.dokar.quickjs.binding.define
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -81,6 +84,8 @@ internal object QuickJsExecutor {
      * enough that a three-module index is nine VMs and not thirty.
      */
     private const val ENGINES_PER_MODULE = 3
+    private const val INIT_TIMEOUT_MS = 20_000L
+    private const val CALL_TIMEOUT_MS = 35_000L
 
     /**
      * One module's interpreters, and the source to make more from.
@@ -96,6 +101,9 @@ internal object QuickJsExecutor {
         var started = 0
         /** Engines actually made, for closing them on unload. Guarded by [lock]. */
         val made = mutableListOf<QuickJs>()
+        /** Guarded by [engineLock]: active callers inside [callOn] and retirement flag. */
+        var inFlight = 0
+        var retired = false
     }
 
     /** Whether [moduleId] still has a live pool, i.e. hasn't been evicted. */
@@ -103,7 +111,7 @@ internal object QuickJsExecutor {
         synchronized(engineLock) { pools.containsKey(moduleId) }
 
     private val syncHttpClient by lazy {
-        OkHttpClient.Builder()
+        com.abhishek.ame.music.data.Http.client.newBuilder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
@@ -126,7 +134,10 @@ internal object QuickJsExecutor {
                 while (pools.size >= MAX_MODULES) {
                     val lruId = pools.keys.firstOrNull() ?: break
                     TrackLog.d(TAG, "  Evicting LRU module engine: $lruId")
-                    pools.remove(lruId)?.let { addAll(it.made) }
+                    pools.remove(lruId)?.let { pool ->
+                        pool.retired = true
+                        if (pool.inFlight == 0) addAll(pool.made)
+                    }
                 }
             }
         }
@@ -155,42 +166,44 @@ internal object QuickJsExecutor {
         val qjs = QuickJs.create(Dispatchers.Default)
         qjs.maxStackSize = 512 * 1024L
         try {
-            bindConsole(qjs)
-            bindAsyncFetch(qjs, fetchBase)
+            withTimeout(INIT_TIMEOUT_MS) {
+                bindConsole(qjs)
+                bindAsyncFetch(qjs, fetchBase)
 
-            qjs.evaluate<String>(POLYFILLS)
-            val cleanCode = preprocessModuleCode(jsCode)
+                qjs.evaluate<String>(POLYFILLS)
+                val cleanCode = preprocessModuleCode(jsCode)
 
-            qjs.evaluate<String>(
-                """
-                var __spine_iife_error = null;
-                var __spine_mod = (function() {
-                    try {
-                        var module = { exports: {} };
-                        var exports = module.exports;
-                        var self = {};
-                        $cleanCode
-                        if (module.exports && (module.exports.searchTracks || module.exports.getTrackStreamUrl)) {
-                            return module.exports;
+                qjs.evaluate<String>(
+                    """
+                    var __spine_iife_error = null;
+                    var __spine_mod = (function() {
+                        try {
+                            var module = { exports: {} };
+                            var exports = module.exports;
+                            var self = {};
+                            $cleanCode
+                            if (module.exports && (module.exports.searchTracks || module.exports.getTrackStreamUrl)) {
+                                return module.exports;
+                            }
+                            return {};
+                        } catch(e) {
+                            __spine_iife_error = e && e.message ? e.message : String(e);
+                            return {};
                         }
-                        return {};
-                    } catch(e) {
-                        __spine_iife_error = e && e.message ? e.message : String(e);
-                        return {};
-                    }
-                })();
-                'ok'
-                """.trimIndent()
-            )
+                    })();
+                    'ok'
+                    """.trimIndent()
+                )
 
-            val iifeError = qjs.evaluate<String>("__spine_iife_error || 'none'")
-            if (iifeError != "none") throw IllegalStateException("Module init error: $iifeError")
+                val iifeError = qjs.evaluate<String>("__spine_iife_error || 'none'")
+                if (iifeError != "none") throw IllegalStateException("Module init error: $iifeError")
 
-            val keys = qjs.evaluate<String>("Object.keys(__spine_mod).join(', ')")
-            TrackLog.d(TAG, "  Module exports: [$keys]")
+                val keys = qjs.evaluate<String>("Object.keys(__spine_mod).join(', ')")
+                TrackLog.d(TAG, "  Module exports: [$keys]")
+            }
             return qjs
         } catch (e: Throwable) {
-            qjs.close()
+            runCatching { qjs.close() }
             throw e
         }
     }
@@ -229,25 +242,34 @@ internal object QuickJsExecutor {
     // ── Call ─────────────────────────────────────────────────────────────
 
     suspend fun callExport(moduleId: String, functionName: String, args: List<String>): Result<String> {
-        val pool = synchronized(engineLock) { pools[moduleId] }
-            ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
+        val pool = synchronized(engineLock) {
+            pools[moduleId]?.takeIf { !it.retired }?.also { it.inFlight++ }
+        } ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
 
         TrackLog.d(TAG, "QuickJsExecutor.callExport($moduleId, $functionName) args=$args")
-        return withContext(Dispatchers.Default) {
-            val qjs = try {
-                acquire(moduleId, pool)
-            } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                return@withContext Result.failure(e)
+        return try {
+            withContext(Dispatchers.Default) {
+                val qjs = try {
+                    acquire(moduleId, pool)
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    return@withContext Result.failure(e)
+                }
+                try {
+                    callOn(qjs, moduleId, functionName, args)
+                } finally {
+                    // Back into circulation on every path, including a throw: an
+                    // engine that is never returned is a slot the pool can never
+                    // hand out again, and three of those would deadlock the module.
+                    pool.free.trySend(qjs)
+                }
             }
-            try {
-                callOn(qjs, moduleId, functionName, args)
-            } finally {
-                // Back into circulation on every path, including a throw: an
-                // engine that is never returned is a slot the pool can never
-                // hand out again, and three of those would deadlock the module.
-                pool.free.trySend(qjs)
+        } finally {
+            val closeNow = synchronized(engineLock) {
+                pool.inFlight--
+                if (pool.retired && pool.inFlight == 0) pool.made.toList() else emptyList()
             }
+            closeNow.forEach { runCatching { it.close() } }
         }
     }
 
@@ -259,39 +281,43 @@ internal object QuickJsExecutor {
     ): Result<String> =
         run {
             runCatching {
-                val hasFn = qjs.evaluate<String>("typeof __spine_mod['$functionName']")
-                if (hasFn != "function") {
-                    throw IllegalStateException("$functionName is not a function on module $moduleId")
+                withTimeout(CALL_TIMEOUT_MS) {
+                    val quotedFn = JsonPrimitive(functionName).toString()
+                    val hasFn = qjs.evaluate<String>("typeof __spine_mod[$quotedFn]")
+                    if (hasFn != "function") {
+                        throw IllegalStateException("$functionName is not a function on module $moduleId")
+                    }
+
+                    val argsStr = args.joinToString(",")
+
+                    // evaluate() converts a Promise via toString() instead of awaiting it.
+                    // Workaround: store the resolved JSON in a global var inside the async
+                    // IIFE, then read it in a second evaluate() call.
+                    qjs.evaluate<String>(
+                        """
+                        var __spine_resolved_json = undefined;
+                        (async function() {
+                            var __fn = __spine_mod[$quotedFn];
+                            if (!__fn) {
+                                __spine_resolved_json = JSON.stringify({ error: $quotedFn + ' not found' });
+                                return;
+                            }
+                            try {
+                                var r = await __fn($argsStr);
+                                __spine_resolved_json = typeof r === 'string' ? r : JSON.stringify(r);
+                            } catch(e) {
+                                __spine_resolved_json = JSON.stringify({ error: e && e.message ? e.message : String(e) });
+                            }
+                        })();
+                        """.trimIndent()
+                    )
+
+                    val rawResult = qjs.evaluate<String>("__spine_resolved_json")
+                    TrackLog.d(TAG, "  callExport result (${rawResult.length} chars): ${rawResult.take(500)}")
+                    rawResult
                 }
-
-                val argsStr = args.joinToString(",")
-
-                // evaluate() converts a Promise via toString() instead of awaiting it.
-                // Workaround: store the resolved JSON in a global var inside the async
-                // IIFE, then read it in a second evaluate() call.
-                qjs.evaluate<String>(
-                    """
-                    var __spine_resolved_json = undefined;
-                    (async function() {
-                        var __fn = __spine_mod['$functionName'];
-                        if (!__fn) {
-                            __spine_resolved_json = JSON.stringify({ error: '$functionName not found' });
-                            return;
-                        }
-                        try {
-                            var r = await __fn($argsStr);
-                            __spine_resolved_json = typeof r === 'string' ? r : JSON.stringify(r);
-                        } catch(e) {
-                            __spine_resolved_json = JSON.stringify({ error: e && e.message ? e.message : String(e) });
-                        }
-                    })();
-                    """.trimIndent()
-                )
-
-                val rawResult = qjs.evaluate<String>("__spine_resolved_json")
-                TrackLog.d(TAG, "  callExport result (${rawResult.length} chars): ${rawResult.take(500)}")
-                rawResult
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException && it !is TimeoutCancellationException) throw it
                 TrackLog.e(TAG, "  ✗ callExport FAILED for $moduleId.$functionName: ${it.message}", it)
             }
         }
@@ -299,14 +325,22 @@ internal object QuickJsExecutor {
     // ── Unload ───────────────────────────────────────────────────────────
 
     fun unload(moduleId: String) {
-        val closing = synchronized(engineLock) { pools.remove(moduleId) }?.made.orEmpty()
+        val closing = synchronized(engineLock) {
+            pools.remove(moduleId)?.let { pool ->
+                pool.retired = true
+                if (pool.inFlight == 0) pool.made.toList() else emptyList()
+            }.orEmpty()
+        }
         closing.forEach { runCatching { it.close() } }
         TrackLog.d(TAG, "QuickJsExecutor.unload($moduleId)")
     }
 
     fun unloadAll() {
         val all = synchronized(engineLock) {
-            val values = pools.values.flatMap { it.made }
+            val values = pools.values.flatMap { pool ->
+                pool.retired = true
+                if (pool.inFlight == 0) pool.made.toList() else emptyList()
+            }
             pools.clear()
             values
         }

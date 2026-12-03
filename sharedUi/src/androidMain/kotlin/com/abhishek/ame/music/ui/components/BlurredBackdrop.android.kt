@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
+import coil3.request.allowHardware
 import coil3.request.transformations
 import coil3.size.Size
 import coil3.transform.Transformation
@@ -14,10 +15,14 @@ actual fun rememberBlurredBackdrop(url: String?): Any? {
     val context = LocalPlatformContext.current
     // Remembered: a freshly built request never equals the last one, and Coil
     // would cancel and restart the load on every recomposition.
+    // Decoded at 128px in software so BackdropBlur never copies a full-res
+    // hardware texture just to shrink it to 48px wide.
     return remember(url, context) {
         url ?: return@remember null
         ImageRequest.Builder(context)
             .data(url)
+            .size(128)
+            .allowHardware(false)
             .transformations(BackdropBlur)
             .build()
     }
@@ -45,23 +50,38 @@ private object BackdropBlur : Transformation() {
     override suspend fun transform(input: Bitmap, size: Size): Bitmap {
         val top = (input.height * (1f - STRIP)).toInt().coerceIn(0, input.height - 1)
         val height = ((input.height - top) * WIDTH / input.width.toFloat()).toInt().coerceAtLeast(4)
-        val software = if (input.config == Bitmap.Config.HARDWARE) input.copy(Bitmap.Config.ARGB_8888, false) else input
+        val copiedSoftware = if (input.config == Bitmap.Config.HARDWARE) {
+            input.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            null
+        }
+        val software = copiedSoftware ?: input
         val strip = Bitmap.createBitmap(software, 0, top, software.width, software.height - top)
         val small = Bitmap.createScaledBitmap(strip, WIDTH, height, true)
+        if (strip !== small) strip.recycle()
+        copiedSoftware?.recycle()
         val pixels = IntArray(WIDTH * height)
         small.getPixels(pixels, 0, WIDTH, 0, 0, WIDTH, height)
+        small.recycle()
+        val lineScratch = IntArray(maxOf(WIDTH, height))
         repeat(PASSES) {
-            boxBlur(pixels, WIDTH, height, RADIUS, horizontal = true)
-            boxBlur(pixels, WIDTH, height, RADIUS, horizontal = false)
+            boxBlur(pixels, WIDTH, height, RADIUS, horizontal = true, line = lineScratch)
+            boxBlur(pixels, WIDTH, height, RADIUS, horizontal = false, line = lineScratch)
         }
         return Bitmap.createBitmap(pixels, WIDTH, height, Bitmap.Config.ARGB_8888)
     }
 
     /** One pass of a running-sum box blur along rows or columns, edges clamped. */
-    private fun boxBlur(pixels: IntArray, width: Int, height: Int, radius: Int, horizontal: Boolean) {
+    private fun boxBlur(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        radius: Int,
+        horizontal: Boolean,
+        line: IntArray,
+    ) {
         val lines = if (horizontal) height else width
         val length = if (horizontal) width else height
-        val line = IntArray(length)
         val window = radius * 2 + 1
         for (l in 0 until lines) {
             fun at(i: Int) = if (horizontal) l * width + i else i * width + l

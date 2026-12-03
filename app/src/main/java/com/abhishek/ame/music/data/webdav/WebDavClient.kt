@@ -1,6 +1,7 @@
 package com.abhishek.ame.music.data.webdav
 
 import com.abhishek.ame.music.data.Http
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
@@ -59,7 +60,7 @@ object WebDavClient {
                         throw WebDavException("Server answered ${response.code}")
                     }
                 }
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     /**
@@ -102,7 +103,7 @@ object WebDavClient {
                 }
             }
             Listing(foundAudio.values.toList(), foundImages.values.toList())
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     suspend fun listAudioFiles(
@@ -148,7 +149,7 @@ object WebDavClient {
                         else -> throw WebDavException("Exists check failed with ${response.code}")
                     }
                 }
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     sealed interface PutResult {
@@ -192,7 +193,7 @@ object WebDavClient {
                     else -> throw WebDavException("Upload failed with ${response.code}")
                 }
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     /**
@@ -210,7 +211,7 @@ object WebDavClient {
                         throw WebDavException("Could not create folder (${response.code})")
                     }
                 }
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     private fun propfind(dirUrl: String, username: String, password: String): Result<List<Entry>> {
@@ -235,7 +236,14 @@ object WebDavClient {
     fun parseMultistatus(xml: String, dirUrl: String): List<Entry> {
         if (xml.isBlank()) return emptyList()
         val doc = runCatching {
-            val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isExpandEntityReferences = false
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            }
             factory.newDocumentBuilder().parse(xml.byteInputStream(Charsets.UTF_8))
         }.getOrNull() ?: return emptyList()
         val responses = doc.getElementsByTagNameNS("*", "response")

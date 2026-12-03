@@ -317,8 +317,8 @@ internal class BitPerfectAudioSink(private val outputs: BitPerfectOutputs) : Aud
 
     private fun closeTransport() {
         val active = transport ?: return
-        runCatching { active.release() }
         outputs.release(this)
+        runCatching { active.release() }
         outputs.publishIdle()
         transport = null
         current = null

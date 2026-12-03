@@ -917,6 +917,13 @@ object AppSettings {
         )
         readAll()
         watchConnection(context)
+        prefs.registerOnSharedPreferenceChangeListener(syncPrefListener)
+    }
+
+    private val syncPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key != null && key !in SECRETS && key !in DEVICE_LOCAL) {
+            com.abhishek.ame.music.data.stats.UserDataSync.scheduleExport()
+        }
     }
 
     /**

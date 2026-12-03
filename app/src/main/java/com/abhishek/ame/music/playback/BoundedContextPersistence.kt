@@ -195,8 +195,12 @@ object BoundedContextPersistence {
 
         val anchoredEntries = state.entries.drop(state.currentIndex + 1)
             .asSequence()
-            .filter { it.canonicalIndex != null && it.cycleId != null }
-            .associateBy { it.canonicalIndex!! to it.cycleId!! }
+            .mapNotNull { entry ->
+                val c = entry.canonicalIndex
+                val y = entry.cycleId
+                if (c != null && y != null) (c to y) to entry else null
+            }
+            .toMap()
         val upcoming = runCatching {
             BoundedQueuePlanner.physicalUpcoming(
                 window = restoredWindow,
@@ -207,7 +211,7 @@ object BoundedContextPersistence {
             )
         }.getOrNull() ?: return null
         val usedIds = (history + current + userTail + autoplayTail)
-            .mapTo(HashSet()) { it.song.queueEntryId!! }
+            .mapNotNullTo(HashSet()) { it.song.queueEntryId }
         val retainedAnchors = (history + current)
             .mapNotNull { entry ->
                 val canonicalIndex = entry.canonicalIndex

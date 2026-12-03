@@ -142,7 +142,9 @@ public final class FfmpegAudioDecoder
       channelCount = ffmpegGetChannelCount(nativeContext);
       sampleRate = ffmpegGetSampleRate(nativeContext);
       if (sampleRate == 0 && "alac".equals(codecName)) {
-        checkNotNull(extraData);
+        if (extraData == null || extraData.length < 4) {
+          return new FfmpegDecoderException("Missing ALAC sample rate in extraData");
+        }
         // ALAC decoder did not set the sample rate in earlier versions of FFmpeg. See
         // https://trac.ffmpeg.org/ticket/6096.
         ParsableByteArray parsableExtraData = new ParsableByteArray(extraData);
@@ -195,14 +197,17 @@ public final class FfmpegAudioDecoder
    */
   @Nullable
   private static byte[] getExtraData(String mimeType, List<byte[]> initializationData) {
+    if (initializationData == null) {
+      return null;
+    }
     switch (mimeType) {
       case MimeTypes.AUDIO_AAC:
       case MimeTypes.AUDIO_OPUS:
-        return initializationData.get(0);
+        return initializationData.isEmpty() ? null : initializationData.get(0);
       case MimeTypes.AUDIO_ALAC:
-        return getAlacExtraData(initializationData);
+        return initializationData.isEmpty() ? null : getAlacExtraData(initializationData);
       case MimeTypes.AUDIO_VORBIS:
-        return getVorbisExtraData(initializationData);
+        return initializationData.size() < 2 ? null : getVorbisExtraData(initializationData);
       case MimeTypes.AUDIO_FLAC:
         return getFlacExtraData(initializationData);
       default:

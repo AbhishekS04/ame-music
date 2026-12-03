@@ -504,7 +504,12 @@ public:
 };
 
 void report(JNIEnv *env, const std::exception &error) {
-    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
+    if (env->ExceptionCheck()) return;
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls != nullptr) {
+        env->ThrowNew(cls, error.what());
+        env->DeleteLocalRef(cls);
+    }
 }
 
 std::mutex handlesMutex;
