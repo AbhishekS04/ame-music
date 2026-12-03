@@ -765,6 +765,7 @@
     <string name="lyrics_share_description">The lines you picked, laid out on a card with the cover.</string>
     <string name="lyrics_share_story">Make it a story</string>
     <string name="lyrics_share_story_revert">Back to the card</string>
+    <string name="listening_age">Listening age</string>
     <string name="listening_shape">Your listening pattern</string>
     <string name="member_since">Member since</string>
     <string name="member_since_value">Member since %1$s</string>
@@ -779,6 +780,8 @@
     <string name="not_enough_this_week">Play a few more songs this week to unlock your Replay.</string>
     <string name="pinned">Pinned</string>
     <string name="replay_across">Across </string>
+    <string name="replay_age_end">.</string>
+    <string name="replay_age_start">Your music taste puts your listening age at </string>
     <string name="replay_album_end"> held your attention.</string>
     <string name="replay_album_focus">One album</string>
     <string name="replay_album_start">This time, </string>

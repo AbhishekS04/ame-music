@@ -138,6 +138,7 @@ private fun drawCard(
             drawLeaderboard(canvas, context, type, summary.albumRows(CARD_ROWS), covers, top, false)
         ReplayStoryPage.GENRES -> drawBigList(canvas, context, type, summary.genreRows(CARD_ROWS), top)
         ReplayStoryPage.HABITS -> drawHabits(canvas, context, type, summary, top)
+        ReplayStoryPage.AGE -> drawListeningAge(canvas, type, summary, top)
         ReplayStoryPage.SUMMARY -> drawRecap(canvas, context, type, summary, top)
     }
 }
@@ -239,6 +240,35 @@ private fun drawHabits(canvas: Canvas, context: Context, type: Fonts, summary: R
     }
 }
 
+private fun drawListeningAge(canvas: Canvas, type: Fonts, summary: ReplaySummary, top: Float) {
+    val profile = summary.listeningAge ?: return
+    canvas.drawText(profile.age.toString(), MARGIN, top + 280f, type.heading(220f, Color.WHITE))
+    canvas.drawText(
+        ellipsised(profile.archetype, type.heading(56f, 0xF0FFFFFF.toInt()), CONTENT_W),
+        MARGIN,
+        top + 370f,
+        type.heading(56f, 0xF0FFFFFF.toInt()),
+    )
+    canvas.drawText(
+        ellipsised(profile.summaryLine, type.body(38f, 0xB0FFFFFF.toInt()), CONTENT_W),
+        MARGIN,
+        top + 432f,
+        type.body(38f, 0xB0FFFFFF.toInt()),
+    )
+    var y = top + 620f
+    profile.reasons.take(3).forEach { reason ->
+        canvas.drawText(reason.label, MARGIN, y, type.body(38f, 0xA0FFFFFF.toInt()))
+        val v = type.heading(48f, Color.WHITE)
+        canvas.drawText(
+            ellipsised(reason.value, v, CONTENT_W - 280f),
+            MARGIN + 280f,
+            y,
+            v,
+        )
+        y += 126f
+    }
+}
+
 private fun drawRecap(canvas: Canvas, context: Context, type: Fonts, summary: ReplaySummary, top: Float) {
     var y = top + 40f
     fun line(label: String, value: String) {
@@ -252,6 +282,12 @@ private fun drawRecap(canvas: Canvas, context: Context, type: Fonts, summary: Re
     summary.artists.firstOrNull()?.let { line(context.getString(R.string.top_artist), it.title) }
     summary.albums.firstOrNull()?.let { line(context.getString(R.string.top_album), it.title) }
     summary.genres.firstOrNull()?.let { line(context.getString(R.string.top_genre), it.title) }
+    summary.listeningAge?.let { age ->
+        line(
+            context.getString(R.string.listening_age),
+            "${age.age} · ${age.archetype}",
+        )
+    }
 }
 
 /** The scatter of covers the opening cards are built around. */

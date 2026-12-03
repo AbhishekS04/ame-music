@@ -1479,4 +1479,7 @@
     <string name="crash_report_message">В прошлый раз Ame неожиданно закрылось. Поделиться локальным отчётом с разработчиком? Он содержит версию приложения, версию Android, модель устройства, трассировку стека и последние журналы. Ничего не отправляется автоматически.</string>
     <string name="crash_report_settings_subtitle">Поделиться последним локальным журналом сбоя с разработчиком</string>
     <string name="crash_report_none">Отчёт о сбое недоступен</string>
+    <string name="listening_age">Музыкальный возраст</string>
+    <string name="replay_age_start">Ваш музыкальный вкус соответствует возрасту </string>
+    <string name="replay_age_end">.</string>
 </resources>

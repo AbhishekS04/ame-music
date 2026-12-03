@@ -366,10 +366,12 @@ import com.abhishek.ame.music.ui.screens.MoodGenrePlaylistsScreen
 import com.abhishek.ame.music.ui.screens.SearchScreen
 import com.abhishek.ame.music.data.settings.SongSort
 import com.abhishek.ame.music.ui.onboarding.OnboardingScreen
+import com.abhishek.ame.music.ui.replay.LocalReplayAudioEngine
 import com.abhishek.ame.music.ui.replay.ReplayScreen
 import com.abhishek.ame.music.ui.replay.cards
 import com.abhishek.ame.music.ui.replay.ReplayShareSheet
 import com.abhishek.ame.music.ui.replay.ReplayStories
+import com.abhishek.ame.music.ui.replay.ReplayStoryAudioEngine
 import com.abhishek.ame.music.ui.replay.ReplayStoryPage
 import com.abhishek.ame.music.ui.replay.rememberReplayState
 import com.abhishek.ame.music.ui.theme.AmeTheme
@@ -851,6 +853,14 @@ private fun AmeApp(
     SystemBarIcons(
         dark = !darkTheme && !showNowPlaying && route != AppRoute.Replay && replayStory == null && !onboardingVisible,
     )
+
+    val replayAudioNeeded = route == AppRoute.Replay || replayStory != null
+    val replayAudioEngine = remember(context, replayAudioNeeded) {
+        if (replayAudioNeeded) ReplayStoryAudioEngine(context) else null
+    }
+    DisposableEffect(replayAudioEngine) {
+        onDispose { replayAudioEngine?.release() }
+    }
 
     val homeState by viewModel.home.collectAsStateWithLifecycle()
     val homeLoadingMore by viewModel.homeLoadingMore.collectAsStateWithLifecycle()
@@ -2488,7 +2498,8 @@ private fun AmeApp(
     val replayOpen = route == AppRoute.Replay || replayStory != null || showReplayShare ||
         (selectedTab == TAB_LIBRARY && detail == null && route == null)
     val (replay, setReplayPeriod) = rememberReplayState(replayOpen)
-    val replayCards = remember(replay.summary) {
+    val ageScratched by com.abhishek.ame.music.data.stats.ListeningAgeStore.scratched.collectAsStateWithLifecycle()
+    val replayCards = remember(replay.summary, ageScratched) {
         replay.summary?.takeUnless { it.isEmpty }?.cards(context).orEmpty()
     }
 
@@ -2981,33 +2992,35 @@ private fun AmeApp(
                                 contentPadding = listPadding,
                             )
                         } else if (pageRoute == AppRoute.Replay) {
-                            ReplayScreen(
-                                state = replay,
-                                holder = account?.name.orEmpty(),
-                                onPeriodChange = setReplayPeriod,
-                                onOpenStory = { replayStory = it },
-                                // A track tapped on a chart is one the user already
-                                // knows they like, so it starts a station off itself
-                                // rather than queueing the chart it was on — the
-                                // same reading [playRadio] makes of a search hit.
-                                onPlaySong = { song ->
-                                    playRadio(song, QueueSource(replayLabel, PlaybackSourceType.REPLAY))
-                                },
-                                // Pushed over Replay, so back returns to it.
-                                onOpenArtist = { id, name ->
-                                    openByName(id, name, null, BrowseType.ARTIST)
-                                },
-                                onOpenAlbum = { id, title, artist, art ->
-                                    openByName(id, title, artist, BrowseType.ALBUM, art)
-                                },
-                                onShare = {
-                                    replaySharePage = null
-                                    showReplayShare = true
-                                },
-                                contentPadding = listPadding,
-                                listState = replayListState,
-                                landingPage = replayLandingPage,
-                            )
+                            CompositionLocalProvider(LocalReplayAudioEngine provides replayAudioEngine) {
+                                ReplayScreen(
+                                    state = replay,
+                                    holder = account?.name.orEmpty(),
+                                    onPeriodChange = setReplayPeriod,
+                                    onOpenStory = { replayStory = it },
+                                    // A track tapped on a chart is one the user already
+                                    // knows they like, so it starts a station off itself
+                                    // rather than queueing the chart it was on — the
+                                    // same reading [playRadio] makes of a search hit.
+                                    onPlaySong = { song ->
+                                        playRadio(song, QueueSource(replayLabel, PlaybackSourceType.REPLAY))
+                                    },
+                                    // Pushed over Replay, so back returns to it.
+                                    onOpenArtist = { id, name ->
+                                        openByName(id, name, null, BrowseType.ARTIST)
+                                    },
+                                    onOpenAlbum = { id, title, artist, art ->
+                                        openByName(id, title, artist, BrowseType.ALBUM, art)
+                                    },
+                                    onShare = {
+                                        replaySharePage = null
+                                        showReplayShare = true
+                                    },
+                                    contentPadding = listPadding,
+                                    listState = replayListState,
+                                    landingPage = replayLandingPage,
+                                )
+                            }
                         } else if (pageRoute == AppRoute.Spotify) {
                             SpotifyLibraryScreen(
                                 onOpenPlaylist = { playlist ->
@@ -5072,16 +5085,25 @@ private fun AmeApp(
         // instead of over it.
         replayStory?.let { start ->
             replay.summary?.takeUnless { it.isEmpty }?.let { summary ->
-                ReplayStories(
-                    summary = summary,
-                    start = start,
-                    onClose = { replayStory = null },
-                    onShare = { card ->
-                        replaySharePage = card
-                        showReplayShare = true
-                    },
-                    paused = showReplayShare,
-                )
+                val suppressStoryAudio = partyState.inParty || CastController.state.value.casting
+                CompositionLocalProvider(LocalReplayAudioEngine provides replayAudioEngine) {
+                    ReplayStories(
+                        summary = summary,
+                        start = start,
+                        onClose = { replayStory = null },
+                        onShare = { card ->
+                            replaySharePage = card
+                            showReplayShare = true
+                        },
+                        suppressAudio = suppressStoryAudio,
+                        onPauseMainPlayer = {
+                            if (!ListenTogether.state.value.inParty && !CastController.state.value.casting) {
+                                controller?.pause()
+                            }
+                        },
+                        paused = showReplayShare,
+                    )
+                }
             }
         }
 

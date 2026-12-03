@@ -1430,4 +1430,7 @@
     <string name="crash_report_message">Ame ปิดลงโดยไม่คาดคิดครั้งล่าสุด แชร์รายงานในเครื่องกับนักพัฒนาไหม รายงานมีเวอร์ชันแอป เวอร์ชัน Android รุ่นอุปกรณ์ สแต็กเทรซ และบันทึกล่าสุด ไม่มีการส่งข้อมูลใดโดยอัตโนมัติ</string>
     <string name="crash_report_settings_subtitle">แชร์บันทึกการขัดข้องในเครื่องล่าสุดกับนักพัฒนา</string>
     <string name="crash_report_none">ไม่มีรายงานการขัดข้อง</string>
+    <string name="listening_age">อายุการฟัง</string>
+    <string name="replay_age_start">รสนิยมทางดนตรีของคุณบ่งบอกอายุการฟังที่ </string>
+    <string name="replay_age_end"></string>
 </resources>

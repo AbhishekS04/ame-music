@@ -605,7 +605,7 @@ private val DIRECT_FILE_URI_EXTENSIONS = setOf(
     "dsf", "dff",
 )
 
-private fun resolvePlaybackUri(uriString: String, localPath: String?): String {
+internal fun resolvePlaybackUri(uriString: String, localPath: String?): String {
     if (localPath.isNullOrBlank() || !uriString.startsWith("content://")) return uriString
     val ext = localPath.substringAfterLast('.', "").lowercase(Locale.ROOT)
     if (ext !in DIRECT_FILE_URI_EXTENSIONS) return uriString
@@ -865,7 +865,11 @@ fun mediaIdIn(uri: Uri): String? = if (uri.authority == "source") {
  * starts. Built off the main thread and handed to the player back on it, which
  * is where Media3 requires the call to be made.
  */
-suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
+suspend fun MediaController.playSongs(
+    songs: List<Song>,
+    startIndex: Int,
+    startPositionMs: Long = 0L,
+) {
     if (songs.isEmpty()) return
     sendCustomCommand(
         SessionCommand(ACTION_CLEAR_BOUNDED_CONTEXT, Bundle.EMPTY),
@@ -902,7 +906,7 @@ suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
 
         mediaItems
     }
-    setMediaItems(items, queueStartIndex(startIndex, items.size, shuffled), 0L)
+    setMediaItems(items, queueStartIndex(startIndex, items.size, shuffled), startPositionMs.coerceAtLeast(0L))
     prepare()
     play()
 }

@@ -1,5 +1,9 @@
 package com.abhishek.ame.music.ui.replay
 
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.shadow
+import com.abhishek.ame.music.data.stats.ListeningAgeStore
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -29,13 +33,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -49,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import com.abhishek.ame.music.ui.rememberIsForeground
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -114,6 +123,17 @@ fun ReplayScreen(
 ) {
     val context = LocalContext.current
     val summary = state.summary
+    val sharedAudioEngine = LocalReplayAudioEngine.current
+    val isForeground = rememberIsForeground()
+    LaunchedEffect(summary, isForeground, sharedAudioEngine) {
+        if (summary != null && !summary.isEmpty && isForeground) {
+            if (sharedAudioEngine != null) {
+                sharedAudioEngine.prewarmForScreen(summary.soundtrackChapters())
+            } else {
+                prewarmReplayAudioChapters(summary)
+            }
+        }
+    }
     val leadArtwork = summary?.songs?.firstOrNull()?.song?.thumbnailUrl
     val palette = rememberArtworkColors(leadArtwork)
     val topSongs = stringResource(R.string.top_songs)
@@ -130,16 +150,28 @@ fun ReplayScreen(
     // this page composes it again, and landing a second time threw away
     // wherever it had been scrolled to. Saveable, so it outlives that trip —
     // the page's state is kept while it is on the back stack.
-    var landed by rememberSaveable(landingPage, state.period) { mutableStateOf(false) }
-    LaunchedEffect(landingPage, state.period, summary == null) {
-        if (landed) return@LaunchedEffect
+    var landed by rememberSaveable(landingPage) { mutableStateOf(false) }
+    LaunchedEffect(landingPage, summary == null) {
+        if (landed || summary == null) return@LaunchedEffect
         val target = when {
-            landingPage == ReplayStoryPage.INTRO || landingPage == ReplayStoryPage.MINUTES -> 0
-            summary == null || summary.isEmpty -> 0
+            landingPage == ReplayStoryPage.INTRO ||
+                landingPage == ReplayStoryPage.MINUTES ||
+                landingPage == ReplayStoryPage.AGE -> 0
+            summary.isEmpty -> 0
             else -> replayChartIndex(summary, landingPage)
         }
         listState.scrollToItem(target)
-        if (summary != null) landed = true
+        landed = true
+    }
+
+    // Switching Weekly / Monthly / Yearly / Lifetime should keep the header in view
+    // instead of letting LazyColumn's key anchor jump down the list when rows change.
+    var lastSettledPeriod by rememberSaveable { mutableStateOf(state.period) }
+    LaunchedEffect(state.period, summary?.period) {
+        if (state.period != lastSettledPeriod && summary?.period == state.period) {
+            lastSettledPeriod = state.period
+            listState.scrollToItem(0)
+        }
     }
 
     Box(modifier.fillMaxSize()) {
@@ -168,11 +200,14 @@ fun ReplayScreen(
 
         val textColor = if (dark) Color.White else Color.Black
         val textVariant = if (dark) Color.White.copy(alpha = 0.55f) else Color.Black.copy(alpha = 0.55f)
+        val ageScratched by ListeningAgeStore.scratched.collectAsState()
+        var isScratchingAgeCard by remember { mutableStateOf(false) }
 
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding,
+            userScrollEnabled = !isScratchingAgeCard,
         ) {
             item("heading") { Heading(state, onPeriodChange, dark) }
 
@@ -185,11 +220,19 @@ fun ReplayScreen(
                 summary == null || summary.isEmpty -> item("empty") { EmptyReplay(state.period, dark) }
                 else -> {
                     item("cards") {
+                        val cards = remember(summary, ageScratched) { summary.cards(context) }
                         ReplayCardRow(
-                            cards = summary.cards(context),
+                            cards = cards,
                             holder = holder,
                             memberSince = state.memberSince,
                             onCardClick = onOpenStory,
+                            ageSummary = summary,
+                            isAgeScratched = ageScratched,
+                            focusAgeCard = landingPage == ReplayStoryPage.AGE,
+                            dark = dark,
+                            userScrollEnabled = !isScratchingAgeCard,
+                            onAgeScratched = { ListeningAgeStore.markScratched() },
+                            onScratchActiveChange = { isScratchingAgeCard = it },
                         )
                     }
                     item("open") {
@@ -277,7 +320,8 @@ private fun Heading(state: ReplayState, onPeriodChange: (ReplayPeriod) -> Unit, 
             color = textColor,
         )
         Text(
-            text = state.summary?.localizedLabel(context) ?: state.period.localizedChip(context),
+            text = state.summary?.takeIf { it.period == state.period }?.localizedLabel(context)
+                ?: state.period.localizedChip(context),
             style = MaterialTheme.typography.titleMedium,
             color = textColor.copy(alpha = 0.6f),
         )
@@ -354,16 +398,36 @@ internal fun ReplayCardRow(
     onCardClick: (ReplayStoryPage) -> Unit,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(horizontal = PAGE_GUTTER + 4.dp),
+    ageSummary: ReplaySummary? = null,
+    isAgeScratched: Boolean = false,
+    focusAgeCard: Boolean = false,
+    dark: Boolean = true,
+    userScrollEnabled: Boolean = true,
+    onAgeScratched: () -> Unit = {},
+    onScratchActiveChange: (Boolean) -> Unit = {},
 ) {
     val rowState = rememberLazyListState()
+    val carouselCards = if (ageSummary != null) {
+        cards.filterNot { it.page == ReplayStoryPage.AGE }
+    } else {
+        cards
+    }
+    var ageFocusedOnce by rememberSaveable(focusAgeCard) { mutableStateOf(false) }
+    LaunchedEffect(focusAgeCard, ageSummary != null) {
+        if (focusAgeCard && ageSummary != null && !ageSummary.isEmpty && !ageFocusedOnce) {
+            ageFocusedOnce = true
+            rowState.scrollToItem(carouselCards.size)
+        }
+    }
     LazyRow(
         modifier = modifier,
         state = rowState,
         contentPadding = contentPadding,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         flingBehavior = rememberSnapFlingBehavior(lazyListState = rowState),
+        userScrollEnabled = userScrollEnabled,
     ) {
-        items(cards, key = { it.label }) { card ->
+        items(carouselCards, key = { it.label }) { card ->
             ReplayCreditCard(
                 label = card.label,
                 value = card.value,
@@ -375,6 +439,20 @@ internal fun ReplayCardRow(
                 modifier = Modifier.width(300.dp),
             )
         }
+        if (ageSummary != null && !ageSummary.isEmpty) {
+            item("age-scratch-card") {
+                AgeScratchWalletCard(
+                    summary = ageSummary,
+                    isScratched = isAgeScratched,
+                    holder = holder,
+                    memberSince = memberSince,
+                    dark = dark,
+                    onScratched = onAgeScratched,
+                    onScratchActiveChange = onScratchActiveChange,
+                    onClick = { onCardClick(ReplayStoryPage.AGE) },
+                )
+            }
+        }
     }
 }
 
@@ -385,12 +463,16 @@ internal fun ReplayCardRow(
 private fun replayChartIndex(summary: ReplaySummary, page: ReplayStoryPage): Int {
     val songs = summary.songRows(CHART_LENGTH)
     val artists = summary.artistRows(CHART_LENGTH)
+    val albums = summary.albumRows(CHART_LENGTH)
+    val genres = summary.genreRows(CHART_LENGTH)
     fun span(rows: List<ReplayRow>): Int = if (rows.isEmpty()) 0 else rows.size + 2
+    val genresPending = if (genres.isEmpty() && ArtistFacts.genresAvailable) 1 else 0
 
     return when (page) {
         ReplayStoryPage.SONGS -> 3
         ReplayStoryPage.ARTISTS -> 3 + span(songs)
         ReplayStoryPage.ALBUMS -> 3 + span(songs) + span(artists)
+        ReplayStoryPage.AGE -> 0
         else -> 0
     }
 }
@@ -525,7 +607,97 @@ private fun ReplayChartRow(row: ReplayRow, circular: Boolean, dark: Boolean, onC
     }
 }
 
-// ── Tail ────────────────────────────────────────────────────────────────────
+// ── Wallet Age Scratch Card ───────────────────────────────────────────────────
+
+private const val WALLET_CARD_RATIO = 1.586f
+private val WalletCardShape = RoundedCornerShape(20.dp)
+
+@Composable
+private fun AgeScratchWalletCard(
+    summary: ReplaySummary,
+    isScratched: Boolean,
+    holder: String,
+    memberSince: String?,
+    dark: Boolean,
+    onScratched: () -> Unit,
+    onScratchActiveChange: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val age = summary.listeningAge
+    val unlocked = age != null
+    val periodKey = ListeningAgeStore.periodKey(summary)
+    val scratchState = rememberScratchCardState(
+        key = Triple(periodKey, unlocked, isScratched),
+        initiallyRevealed = unlocked && isScratched,
+    )
+
+    val foilColor = if (dark) Color(0xFF9EA6B5) else Color(0xFFC4C9D2)
+    val foilInk = if (foilColor.luminance() < 0.45f) Color.White else Color.Black
+    val artworkUrl = summary.artists.firstOrNull()?.artworkUrl ?: summary.songs.firstOrNull()?.song?.thumbnailUrl
+
+    ScratchCard(
+        state = scratchState,
+        enabled = unlocked && !isScratched,
+        foilColor = foilColor,
+        label = if (unlocked) "Scratch to reveal" else null,
+        brushSize = 42.dp,
+        threshold = 0.45f,
+        shape = WalletCardShape,
+        cornerRadius = 20.dp,
+        maxTiltDegrees = 6f,
+        scrollSafeAxis = ScratchScrollAxis.NONE,
+        onScratchActiveChange = onScratchActiveChange,
+        onReveal = onScratched,
+        modifier = Modifier
+            .width(300.dp)
+            .aspectRatio(WALLET_CARD_RATIO)
+            .shadow(16.dp, WalletCardShape, clip = false),
+        foilOverlay = if (!unlocked) {
+            {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(foilInk.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = foilInk.copy(alpha = 0.88f),
+                            modifier = Modifier.size(26.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            null
+        },
+    ) {
+        if (age != null) {
+            ReplayCreditCard(
+                label = stringResource(R.string.listening_age),
+                value = age.age.toString(),
+                detail = "${age.archetype} · ${age.rhythmLabel}",
+                artworkUrl = artworkUrl,
+                holder = holder,
+                memberSince = memberSince,
+                onClick = { if (scratchState.isRevealed) onClick() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF1A1C22)),
+            )
+        }
+    }
+}
 
 @Composable
 private fun Habits(summary: ReplaySummary, dark: Boolean) {

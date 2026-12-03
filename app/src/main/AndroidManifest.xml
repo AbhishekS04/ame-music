@@ -63,6 +63,7 @@
     <application
         android:name=".AmeApplication"
         android:allowBackup="true"
+        android:hasFragileUserData="true"
         android:appCategory="audio"
         android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="true"

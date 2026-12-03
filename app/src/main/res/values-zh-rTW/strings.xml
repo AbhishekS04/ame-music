@@ -1424,4 +1424,7 @@
     <string name="crash_report_message">上次 Ame 意外關閉。要與開發者分享本機報告嗎？報告包含應用程式版本、Android 版本、裝置型號、堆疊追蹤和近期日誌。不會自動傳送任何內容。</string>
     <string name="crash_report_settings_subtitle">與開發者分享最近的當機日誌</string>
     <string name="crash_report_none">沒有可用的當機報告</string>
+    <string name="listening_age">收聽年齡</string>
+    <string name="replay_age_start">根據你的音樂品味，你的收聽年齡為 </string>
+    <string name="replay_age_end">。</string>
 </resources>

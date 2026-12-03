@@ -45,6 +45,7 @@ import java.io.InterruptedIOException
 class ChunkedDataSource(
     private val upstream: DataSource,
     private val chunkBytes: Long,
+    private val reportRefusal: Boolean = true,
 ) : DataSource {
 
     private var baseSpec: DataSpec? = null
@@ -145,7 +146,7 @@ class ChunkedDataSource(
      * isn't from a client it models, costs nothing here.
      */
     private fun report(spec: DataSpec, e: Exception) {
-        if (e is HttpDataSource.InvalidResponseCodeException) {
+        if (reportRefusal && e is HttpDataSource.InvalidResponseCodeException) {
             StreamResolver.onPlaybackRefused(spec.uri.toString(), e.responseCode)
         }
     }
@@ -204,8 +205,9 @@ class ChunkedDataSource(
     class Factory(
         private val upstream: DataSource.Factory,
         private val chunkBytes: Long,
+        private val reportRefusal: Boolean = true,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            ChunkedDataSource(upstream.createDataSource(), chunkBytes)
+            ChunkedDataSource(upstream.createDataSource(), chunkBytes, reportRefusal)
     }
 }

@@ -1424,4 +1424,7 @@
     <string name="crash_report_message">上次 Ame 意外关闭。要与开发者分享本地报告吗？报告包含应用版本、Android 版本、设备型号、堆栈跟踪和近期日志。不会自动发送任何内容。</string>
     <string name="crash_report_settings_subtitle">与开发者分享最近的本地崩溃日志</string>
     <string name="crash_report_none">没有可用的崩溃报告</string>
+    <string name="listening_age">收听年龄</string>
+    <string name="replay_age_start">根据你的音乐品味，你的收听年龄为 </string>
+    <string name="replay_age_end">。</string>
 </resources>

@@ -1447,4 +1447,7 @@
     <string name="crash_report_message">Ame wurde letztes Mal unerwartet geschlossen. Einen lokalen Bericht mit dem Entwickler teilen? Er enthält App-Version, Android-Version, Gerätemodell, Stacktrace und aktuelle Protokolle. Es wird nichts automatisch gesendet.</string>
     <string name="crash_report_settings_subtitle">Letztes lokales Absturzprotokoll mit dem Entwickler teilen</string>
     <string name="crash_report_none">Kein Absturzbericht verfügbar</string>
+    <string name="listening_age">Höralter</string>
+    <string name="replay_age_start">Dein Musikgeschmack ergibt ein Höralter von </string>
+    <string name="replay_age_end">.</string>
 </resources>

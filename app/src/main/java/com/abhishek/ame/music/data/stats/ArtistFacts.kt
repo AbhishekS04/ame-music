@@ -6,6 +6,8 @@ import android.util.Log
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.Http
 import com.abhishek.ame.music.data.YtMusicRepository
+import com.abhishek.ame.music.data.innertube.Innertube
+import com.abhishek.ame.music.data.innertube.InnertubeParser
 import com.abhishek.ame.music.data.model.SearchFilter
 import com.abhishek.ame.music.data.model.SearchResult
 import com.abhishek.ame.music.data.settings.AppSettings
@@ -81,10 +83,20 @@ object ArtistFacts {
     /** artist (lowercased) → what is known about them. */
     private val known = ConcurrentHashMap<String, StoredArtist>()
 
+    /** album browseId → release year (or miss timestamp). */
+    private val albumYears = ConcurrentHashMap<String, StoredAlbumYear>()
+
+    /** YouTube videoId → resolved album browseId (when track history lacked one). */
+    private val trackAlbums = ConcurrentHashMap<String, String>()
+
     /** Names already queued this session, so a track on repeat asks once. */
     private val queued = ConcurrentHashMap.newKeySet<String>()
+    private val albumQueued = ConcurrentHashMap.newKeySet<String>()
+    private val trackQueued = ConcurrentHashMap.newKeySet<String>()
 
     private val requests = Channel<String>(Channel.UNLIMITED)
+    private val albumRequests = Channel<String>(Channel.UNLIMITED)
+    private val trackRequests = Channel<String>(Channel.UNLIMITED)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -105,7 +117,9 @@ object ArtistFacts {
         file = File(context.filesDir, FILE_NAME)
         scope.launch {
             load()
-            worker()
+            launch { worker() }
+            launch { albumWorker() }
+            launch { trackWorker() }
         }
         // Writes are on a timer rather than one per answer. The cache holds
         // every artist ever played, so rewriting it after each lookup meant a
@@ -142,6 +156,48 @@ object ArtistFacts {
 
     /** The artist's page, so a chart row opens it without searching first. */
     fun browseIdFor(artist: String): String? = known[key(artist)]?.browseId
+
+    /** Cached release year for an album browse id (or via cached track→album mapping). */
+    fun albumYearFor(albumId: String?, videoId: String? = null): Int? {
+        val directId = albumId?.trim()?.takeIf { it.isNotEmpty() }
+        if (directId != null) {
+            albumYears[directId]?.year?.let { return it }
+        }
+        val vid = videoId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val mappedId = trackAlbums[vid] ?: return null
+        return albumYears[mappedId]?.year
+    }
+
+    /** Queues a YouTube track id to discover its album id + release year when [albumId] is missing. */
+    fun noticedTrack(videoId: String?, albumId: String?) {
+        if (!ready) return
+        val directId = albumId?.trim()?.takeIf { it.isNotEmpty() }
+        if (directId != null) {
+            noticedAlbum(directId)
+            return
+        }
+        val vid = videoId?.trim()?.takeIf { it.length == 11 } ?: return
+        val mapped = trackAlbums[vid]
+        if (mapped != null) {
+            if (mapped.isNotEmpty()) noticedAlbum(mapped)
+            return
+        }
+        if (!trackQueued.add(vid)) return
+        trackRequests.trySend(vid)
+    }
+
+    /** Queues an album browse id for background release-year lookup when missing or expired. */
+    fun noticedAlbum(albumId: String?) {
+        if (!ready) return
+        val id = albumId?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_NAME_LENGTH } ?: return
+        if (!id.startsWith("MPRE", ignoreCase = true) && !id.startsWith("OLAK", ignoreCase = true)) return
+        val entry = albumYears[id]
+        val retryExpired = entry != null && entry.year == null &&
+            System.currentTimeMillis() - entry.fetchedAt > TimeUnit.DAYS.toMillis(RETRY_DAYS)
+        if (entry != null && !retryExpired) return
+        if (!albumQueued.add(id)) return
+        albumRequests.trySend(id)
+    }
 
     /**
      * An artist was played. Looks them up if anything about them is missing.
@@ -198,6 +254,43 @@ object ArtistFacts {
             _revision.value++
             delay(REQUEST_SPACING_MS)
         }
+    }
+
+    private suspend fun albumWorker() {
+        for (albumId in albumRequests) {
+            runCatching { fetchAlbumYear(albumId) }
+                .onFailure { Log.w(TAG, "Album year lookup failed for $albumId", it) }
+            _revision.value++
+            delay(ALBUM_REQUEST_SPACING_MS)
+        }
+    }
+
+    private suspend fun trackWorker() {
+        for (videoId in trackRequests) {
+            runCatching {
+                val albumId = YtMusicRepository.trackLinks(videoId).getOrNull()?.albumId
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                trackAlbums[videoId] = albumId.orEmpty()
+                dirty = true
+                if (albumId != null && albumYears[albumId]?.year == null) {
+                    fetchAlbumYear(albumId)
+                }
+            }.onFailure { Log.w(TAG, "Track album lookup failed for $videoId", it) }
+            _revision.value++
+            delay(ALBUM_REQUEST_SPACING_MS)
+        }
+    }
+
+    private suspend fun fetchAlbumYear(albumId: String) {
+        val header = InnertubeParser.parseBrowseHeader(Innertube.browse(albumId))
+        val year = header?.subtitle
+            ?.split('•')
+            ?.map { it.trim() }
+            ?.firstNotNullOfOrNull { token ->
+                YEAR_PATTERN.find(token)?.value?.toIntOrNull()
+            }
+        albumYears[albumId] = StoredAlbumYear(year = year, fetchedAt = System.currentTimeMillis())
+        dirty = true
     }
 
     /**
@@ -285,6 +378,8 @@ object ArtistFacts {
             json.decodeFromString(Stored.serializer(), file.readText())
         }.onSuccess { stored ->
             stored.artists.forEach { known[it.key] = it }
+            stored.albumYears.forEach { (id, entry) -> albumYears[id] = entry }
+            stored.trackAlbums.forEach { (vid, aid) -> trackAlbums[vid] = aid }
         }.onFailure {
             Log.w(TAG, "Discarding unreadable artist cache", it)
             file.delete()
@@ -299,13 +394,31 @@ object ArtistFacts {
                 artists = known.values
                     .sortedByDescending { maxOf(it.cardAt, it.genresAt) }
                     .take(MAX_ARTISTS),
+                albumYears = albumYears.entries
+                    .sortedByDescending { it.value.fetchedAt }
+                    .take(MAX_ALBUM_YEARS)
+                    .associate { it.key to it.value },
+                trackAlbums = trackAlbums.entries
+                    .take(MAX_ALBUM_YEARS)
+                    .associate { it.key to it.value },
             )
             file.writeText(json.encodeToString(Stored.serializer(), stored))
         }.onFailure { Log.w(TAG, "Could not write artist cache", it) }
     }
 
     @Serializable
-    private data class Stored(val version: Int = 2, val artists: List<StoredArtist> = emptyList())
+    private data class Stored(
+        val version: Int = 2,
+        val artists: List<StoredArtist> = emptyList(),
+        val albumYears: Map<String, StoredAlbumYear> = emptyMap(),
+        val trackAlbums: Map<String, String> = emptyMap(),
+    )
+
+    @Serializable
+    data class StoredAlbumYear(
+        val year: Int? = null,
+        val fetchedAt: Long = 0L,
+    )
 
     @Serializable
     data class StoredArtist(
@@ -323,9 +436,12 @@ object ArtistFacts {
     private const val MAX_NAME_LENGTH = 120
     private const val MAX_GENRES_PER_ARTIST = 2
     private const val MAX_ARTISTS = 4_000
+    private const val MAX_ALBUM_YEARS = 2_000
     private const val REQUEST_SPACING_MS = 1_500L
+    private const val ALBUM_REQUEST_SPACING_MS = 350L
     private const val SAVE_INTERVAL_MS = 5_000L
     private const val RETRY_DAYS = 14L
+    private val YEAR_PATTERN = Regex("""\b(?:19|20)\d{2}\b""")
 
     /**
      * Genres whose display name isn't just their words capitalised.

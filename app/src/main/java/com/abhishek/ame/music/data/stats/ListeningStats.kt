@@ -2,6 +2,7 @@ package com.abhishek.ame.music.data.stats
 
 import android.content.Context
 import android.util.Log
+import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.model.Song
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -443,6 +444,7 @@ object ListeningStats {
      */
     fun importAll(buckets: List<StoredBucket>) {
         if (!ready) return
+        ListeningAgeStore.clearAll()
         synchronized(lock) {
             open = null
             dirty = false
@@ -716,6 +718,16 @@ object ListeningStats {
                 .filter { it.artworkUrl == null || it.browseId == null }
                 .forEach { ArtistFacts.noticed(it.title) }
 
+            rankedAlbums.take(ALBUMS_TO_RESOLVE).forEach { album ->
+                val id = album.browseId ?: return@forEach
+                if (ArtistFacts.albumYearFor(id) == null) ArtistFacts.noticedAlbum(id)
+            }
+            rankedSongs.take(ALBUMS_TO_RESOLVE).forEach { ranked ->
+                if (ArtistFacts.albumYearFor(ranked.song.albumId, ranked.song.videoId) == null) {
+                    ArtistFacts.noticedTrack(ranked.song.videoId, ranked.song.albumId)
+                }
+            }
+
             val rankedGenres = genreMs.entries
                 .sortedByDescending { it.value }
                 .map {
@@ -730,7 +742,7 @@ object ListeningStats {
                 }
 
             val busiest = days.entries.maxByOrNull { it.value }
-            return ReplaySummary(
+            val summary = ReplaySummary(
                 period = period,
                 label = period.label(today),
                 totalMs = rankedSongs.sumOf { it.ms },
@@ -746,6 +758,20 @@ object ListeningStats {
                 distinctArtists = rankedArtists.size,
                 distinctAlbums = rankedAlbums.size,
                 since = earliest,
+            )
+            val resolvedAge = ListeningAge.resolve(summary, ArtistFacts::albumYearFor)
+                ?: if (BuildConfig.FLAVOR == "dev" && !summary.isEmpty) {
+                    ListeningAge.devPreview(summary, ArtistFacts::albumYearFor)
+                } else {
+                    null
+                }
+            return summary.copy(
+                listeningAge = resolvedAge,
+                listeningAgeProgress = if (resolvedAge == null) {
+                    ListeningAge.progress(summary, ArtistFacts::albumYearFor)
+                } else {
+                    null
+                },
             )
         }
     }
@@ -823,6 +849,7 @@ object ListeningStats {
 
     /** How far down the artist chart a page opening will send lookups for. */
     private const val ARTISTS_TO_RESOLVE = 15
+    private const val ALBUMS_TO_RESOLVE = 25
 
     /** Three years, which is longer than "all time" means to most people. */
     private const val KEEP_MONTHS = 36
@@ -1062,6 +1089,8 @@ data class ReplaySummary(
     val distinctAlbums: Int,
     /** The earliest month with anything in it, `YYYY-MM`. */
     val since: String?,
+    val listeningAge: ListeningAgeProfile? = null,
+    val listeningAgeProgress: ListeningAgeProgress? = null,
 ) {
     val minutes: Long get() = totalMs / 60_000
     val hours: Long get() = totalMs / 3_600_000

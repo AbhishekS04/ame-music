@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import com.abhishek.ame.music.data.stats.ArtistFacts
+import com.abhishek.ame.music.data.stats.ListeningAgeStore
 import com.abhishek.ame.music.data.stats.ListeningStats
 import com.abhishek.ame.music.data.stats.ReplayPeriod
 import com.abhishek.ame.music.data.stats.ReplaySummary
@@ -60,6 +61,7 @@ class ReplayState(
 @Composable
 fun rememberReplayState(active: Boolean): Pair<ReplayState, (ReplayPeriod) -> Unit> {
     var period by rememberSaveable { mutableStateOf(ReplayPeriod.THIS_YEAR) }
+    val periodCache = remember { mutableMapOf<ReplayPeriod, ReplaySummary>() }
     var summary by remember { mutableStateOf<ReplaySummary?>(null) }
     var loading by remember { mutableStateOf(true) }
     var memberSince by remember { mutableStateOf<String?>(null) }
@@ -75,11 +77,14 @@ fun rememberReplayState(active: Boolean): Pair<ReplayState, (ReplayPeriod) -> Un
     }
     LaunchedEffect(period, active) {
         if (!active) return@LaunchedEffect
+        periodCache[period]?.let { cached -> summary = cached }
         // Only the first read shows a spinner. Switching period must not blank
         // the charts for the beat it takes to merge the files — that reads as
         // the page breaking rather than as it answering a different question.
         loading = summary == null
-        summary = ListeningStats.summary(period)
+        val fresh = ListeningStats.summary(period)
+        periodCache[period] = fresh
+        summary = fresh
         loading = false
 
         // Artist pictures and pages arrive after the page has been built — see
@@ -93,7 +98,9 @@ fun rememberReplayState(active: Boolean): Pair<ReplayState, (ReplayPeriod) -> Un
         // gets as far as a rebuild.
         ArtistFacts.revision.drop(1).collectLatest {
             delay(SETTLE_MILLIS)
-            summary = ListeningStats.summary(period)
+            val updated = ListeningStats.summary(period)
+            periodCache[period] = updated
+            summary = updated
         }
     }
     return ReplayState(period, summary, loading, memberSince) to
@@ -174,6 +181,11 @@ fun ReplaySummary.storyHeadline(context: Context, page: ReplayStoryPage): List<H
         context.replayCount(distinctArtists, R.plurals.replay_artist_count) to true,
         "." to false,
     )
+    ReplayStoryPage.AGE -> runs(
+        context.getString(R.string.replay_age_start) to false,
+        (listeningAge?.age?.toString() ?: "—") to true,
+        context.getString(R.string.replay_age_end) to false,
+    )
     ReplayStoryPage.SUMMARY -> runs(
         context.getString(R.string.replay_summary_start) to false,
         " " to false,
@@ -251,13 +263,14 @@ fun storyHue(page: ReplayStoryPage): Float = when (page) {
     ReplayStoryPage.ARTISTS -> 145f
     ReplayStoryPage.ALBUMS -> 195f
     ReplayStoryPage.GENRES -> 240f
-    ReplayStoryPage.HABITS -> 285f
-    ReplayStoryPage.SUMMARY -> 325f
+    ReplayStoryPage.HABITS -> 270f
+    ReplayStoryPage.AGE -> 305f
+    ReplayStoryPage.SUMMARY -> 335f
 }
 
 /** Which page of the story view something opens onto. */
 enum class ReplayStoryPage {
-    INTRO, MINUTES, ARTISTS, SONGS, ALBUMS, GENRES, HABITS, SUMMARY;
+    INTRO, MINUTES, ARTISTS, SONGS, ALBUMS, GENRES, HABITS, AGE, SUMMARY;
 
     companion object {
         val ordered: List<ReplayStoryPage> = entries
@@ -412,7 +425,7 @@ fun ReplaySummary.cards(context: Context): List<ReplayHeroCard> = buildList {
             detail = "${context.replayCount(totalPlays, R.plurals.replay_play_count)} · " +
                 localizedLabel(context),
             artworkUrl = songs.firstOrNull()?.song?.thumbnailUrl,
-            page = ReplayStoryPage.MINUTES,
+            page = ReplayStoryPage.INTRO,
         ),
     )
     songs.firstOrNull()?.let {
@@ -446,6 +459,17 @@ fun ReplaySummary.cards(context: Context): List<ReplayHeroCard> = buildList {
                 detail = listOfNotNull(it.subtitle, formatListening(context, it.ms)).joinToString(" · "),
                 artworkUrl = it.artworkUrl,
                 page = ReplayStoryPage.ALBUMS,
+            ),
+        )
+    }
+    listeningAge?.takeIf { ListeningAgeStore.isScratched() }?.let { age ->
+        add(
+            ReplayHeroCard(
+                label = context.getString(R.string.listening_age),
+                value = age.age.toString(),
+                detail = "${age.archetype} · ${age.rhythmLabel}",
+                artworkUrl = artists.firstOrNull()?.artworkUrl ?: songs.firstOrNull()?.song?.thumbnailUrl,
+                page = ReplayStoryPage.AGE,
             ),
         )
     }

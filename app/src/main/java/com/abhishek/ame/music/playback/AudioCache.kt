@@ -1219,6 +1219,43 @@ object AudioCache {
     }
 
     /**
+     * Returns the full byte length of [videoId]'s plain YouTube cache entry when
+     * completely cached on disk (never an `#alt` addon copy), or `null` otherwise.
+     */
+    fun completeYouTubeLength(videoId: String): Long? {
+        if (!::cache.isInitialized || videoId.isBlank()) return null
+        val len = ContentMetadata.getContentLength(cache.getContentMetadata(videoId))
+        if (len <= 0L) return null
+        return if (cache.isCached(videoId, 0, len)) len else null
+    }
+
+    /**
+     * Strictly read-only [CacheDataSource.Factory] for isolated previews (Replay Stories).
+     * Never writes spans, never takes cache write locks, and only hits disk when the caller
+     * provides a verified YouTube cache key via [keyResolver].
+     */
+    fun readOnlyPreviewCacheFactory(
+        upstream: DataSource.Factory,
+        keyResolver: (DataSpec) -> String?,
+    ): DataSource.Factory {
+        if (!::cache.isInitialized) return upstream
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setCacheWriteDataSinkFactory(null)
+            .setCacheKeyFactory { spec -> keyResolver(spec) ?: spec.uri.toString() }
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    /** Whether [videoId]'s plain YouTube cache entry has the same `clen` and cached bytes. */
+    fun hasMatchingYouTubePrefix(videoId: String, expectedClen: Long?): Boolean {
+        if (!::cache.isInitialized || videoId.isBlank() || expectedClen == null || expectedClen <= 0L) return false
+        val len = ContentMetadata.getContentLength(cache.getContentMetadata(videoId))
+        if (len != expectedClen) return false
+        return cache.getCachedLength(videoId, 0, len) > 0L
+    }
+
+    /**
      * Direct Source Stream's half of [heldByYouTube]: a track whose entry holds
      * YouTube's Opus from an earlier play — one made before the setting was
      * on, or one that started on YouTube and swapped up mid-song — goes to the

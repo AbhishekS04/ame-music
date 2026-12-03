@@ -159,9 +159,11 @@ object ListeningRecorder {
             scope.launch {
                 YtMusicRepository.trackLinks(song.videoId).getOrNull()?.let {
                     extras[song.videoId] = it
+                    ArtistFacts.noticedAlbum(it.albumId)
                 }
             }
         }
+        ArtistFacts.noticedTrack(song.videoId, song.albumId)
         return song
     }
 

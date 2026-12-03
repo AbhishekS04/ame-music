@@ -1364,4 +1364,7 @@
     <string name="crash_report_message">Ame đã đóng đột ngột lần trước. Chia sẻ báo cáo cục bộ với nhà phát triển? Báo cáo gồm phiên bản ứng dụng, phiên bản Android, kiểu thiết bị, dấu vết ngăn xếp và nhật ký gần đây. Không có gì được gửi tự động.</string>
     <string name="crash_report_settings_subtitle">Chia sẻ nhật ký sự cố cục bộ gần nhất với nhà phát triển</string>
     <string name="crash_report_none">Không có báo cáo sự cố</string>
+    <string name="listening_age">Tuổi nghe nhạc</string>
+    <string name="replay_age_start">Gu âm nhạc của bạn cho thấy tuổi nghe nhạc là </string>
+    <string name="replay_age_end">.</string>
 </resources>

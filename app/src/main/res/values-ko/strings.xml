@@ -1297,4 +1297,7 @@
     <string name="crash_report_message">지난번에 Ame가 예기치 않게 종료되었습니다. 로컬 보고서를 개발자와 공유할까요? 앱 버전, Android 버전, 기기 모델, 스택 트레이스 및 최근 로그가 포함됩니다. 자동으로 전송되는 것은 없습니다.</string>
     <string name="crash_report_settings_subtitle">마지막 로컬 충돌 로그를 개발자와 공유</string>
     <string name="crash_report_none">사용 가능한 충돌 보고서가 없습니다</string>
+    <string name="listening_age">감상 연령</string>
+    <string name="replay_age_start">음악 취향으로 분석한 감상 연령은 </string>
+    <string name="replay_age_end">세입니다.</string>
 </resources>

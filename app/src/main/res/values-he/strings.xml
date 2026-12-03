@@ -1452,4 +1452,7 @@
     <string name="crash_report_message">Ame נסגרה באופן בלתי צפוי בפעם האחרונה. לשתף דוח מקומי עם המפתח? הוא כולל את גרסת האפליקציה, גרסת Android, דגם המכשיר, עקבות מחסנית ויומנים אחרונים. שום דבר לא נשלח אוטומטית.</string>
     <string name="crash_report_settings_subtitle">שתף את יומן הקריסה המקומי האחרון עם המפתח</string>
     <string name="crash_report_none">אין דוח קריסה זמין</string>
+    <string name="listening_age">גיל האזנה</string>
+    <string name="replay_age_start">הטעם המוזיקלי שלך ממקם את גיל ההאזנה שלך על </string>
+    <string name="replay_age_end">.</string>
 </resources>

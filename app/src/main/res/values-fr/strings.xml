@@ -1448,4 +1448,7 @@
     <string name="crash_report_message">Ame s’est fermé de façon inattendue la dernière fois. Partager un rapport local avec le développeur ? Il contient la version de l’application, la version d’Android, le modèle de l’appareil, la trace de pile et les journaux récents. Rien n’est envoyé automatiquement.</string>
     <string name="crash_report_settings_subtitle">Partager le dernier journal de plantage local avec le développeur</string>
     <string name="crash_report_none">Aucun rapport de plantage disponible</string>
+    <string name="listening_age">Âge musical</string>
+    <string name="replay_age_start">Vos goûts musicaux estiment votre âge d\'écoute à </string>
+    <string name="replay_age_end">.</string>
 </resources>

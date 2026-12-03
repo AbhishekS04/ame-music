@@ -30,8 +30,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,10 +42,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -71,13 +76,30 @@ import com.abhishek.ame.music.R
 import com.abhishek.ame.music.data.model.CARD_ART_PX
 import com.abhishek.ame.music.data.model.HEADER_ART_PX
 import com.abhishek.ame.music.data.model.ROW_ART_PX
+import com.abhishek.ame.music.data.model.Song
 import com.abhishek.ame.music.data.model.artworkAt
+import com.abhishek.ame.music.data.model.durationMillis
+import com.abhishek.ame.music.data.model.isUnresolvedSpotify
+import com.abhishek.ame.music.data.stats.ArtistFacts
+import com.abhishek.ame.music.data.stats.ListeningAgeStore
 import com.abhishek.ame.music.data.stats.ReplaySummary
+import com.abhishek.ame.music.data.innertube.StreamResolver
+import com.abhishek.ame.music.data.sources.SourceRegistry
+import com.abhishek.ame.music.download.Downloads
+import com.abhishek.ame.music.playback.smart.TrackAnalysis
+import com.abhishek.ame.music.ui.rememberIsForeground
+import kotlin.math.abs
 import com.abhishek.ame.music.ui.player.MeshGradientBackground
 import com.abhishek.ame.music.ui.player.MeshPalette
 import com.abhishek.ame.music.ui.player.rememberArtworkColors
 import com.abhishek.ame.music.ui.theme.AccentRed
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal val LocalReplayAudioEngine = staticCompositionLocalOf<ReplayStoryAudioEngine?> { null }
 
 /**
  * The Replay as a run of full-screen cards you tap through.
@@ -115,14 +137,8 @@ fun ReplayStories(
     onClose: () -> Unit,
     /** Shares the card that was on screen when the button was pressed. */
     onShare: (ReplayStoryPage) -> Unit,
-    /**
-     * Holds the clock while something is up in front of the story.
-     *
-     * The share sheet is the case: it covers the lower half of the card, takes a
-     * second to draw its picture, and behind it the story was still counting
-     * down — so by the time anyone had chosen an app, the card they were sending
-     * was two cards further on than the one on screen.
-     */
+    suppressAudio: Boolean = false,
+    onPauseMainPlayer: () -> Unit = {},
     paused: Boolean = false,
 ) {
     // A category with nothing in it has no card: an empty page in the middle of
@@ -132,6 +148,7 @@ fun ReplayStories(
             when (page) {
                 ReplayStoryPage.ALBUMS -> summary.albums.isNotEmpty()
                 ReplayStoryPage.GENRES -> summary.genres.isNotEmpty()
+                ReplayStoryPage.AGE -> summary.listeningAge != null && ListeningAgeStore.isScratched()
                 else -> true
             }
         }
@@ -183,12 +200,22 @@ fun ReplayStories(
         goTo(currentPage + if (forward) 1 else -1, animate = false)
     }
 
-    LaunchedEffect(current) { progress.snapTo(0f) }
+    var timerPage by remember { mutableIntStateOf(-1) }
+    var wasPausedForOverlay by remember { mutableStateOf(paused) }
     LaunchedEffect(current, held, paused) {
+        if (timerPage != current) {
+            timerPage = current
+            progress.snapTo(0f)
+        } else if (wasPausedForOverlay && !paused && current == pages.lastIndex && progress.value > 0.85f) {
+            // Give the listener a brief landing buffer when returning from the Share sheet on the final card.
+            progress.snapTo(0.85f)
+        }
+        wasPausedForOverlay = paused
         if (held || paused) return@LaunchedEffect
         // On the final slide: animate progress to 1f then close the replay.
         if (current == pages.lastIndex) {
-            progress.animateTo(1f, tween(PAGE_MILLIS.toInt(), easing = LinearEasing))
+            val remaining = ((1f - progress.value) * PAGE_MILLIS).toInt().coerceAtLeast(0)
+            progress.animateTo(1f, tween(remaining, easing = LinearEasing))
             scope.launch { onClose() }
             return@LaunchedEffect
         }
@@ -206,9 +233,74 @@ fun ReplayStories(
         goTo(current + 1, animate = true)
     }
 
-
+    val context = LocalContext.current
+    val isForeground = rememberIsForeground()
     val page = pages.getOrElse(current) { ReplayStoryPage.INTRO }
     val artwork = summary.storyArtwork(page)
+    val activeTrack = remember(summary, page) { summary.soundtrackFor(page) }
+    val nextChapterTrack = remember(summary, pages, current, activeTrack?.videoId) {
+        ((current + 1)..pages.lastIndex)
+            .asSequence()
+            .mapNotNull { summary.soundtrackFor(pages[it]) }
+            .firstOrNull { it.videoId != activeTrack?.videoId }
+    }
+    var audioMuted by remember { mutableStateOf(false) }
+    var audioHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(held) {
+        if (held) {
+            delay(140)
+            audioHeld = true
+        } else {
+            audioHeld = false
+        }
+    }
+
+    val sharedEngine = LocalReplayAudioEngine.current
+    val audioEngine = remember(context, sharedEngine) {
+        sharedEngine ?: ReplayStoryAudioEngine(context) { audioMuted = true }
+    }
+    DisposableEffect(audioEngine, sharedEngine) {
+        audioEngine.setOnNoisyOrFocusLoss { audioMuted = true }
+        onDispose {
+            if (sharedEngine != null) {
+                audioEngine.stopPlayback()
+                audioEngine.setOnNoisyOrFocusLoss {}
+            } else {
+                audioEngine.release()
+            }
+        }
+    }
+
+    LaunchedEffect(summary, suppressAudio) {
+        if (!suppressAudio) {
+            prewarmReplayAudioChapters(summary)
+        }
+    }
+
+    LaunchedEffect(suppressAudio, onPauseMainPlayer) {
+        if (!suppressAudio) {
+            onPauseMainPlayer()
+        }
+    }
+
+    val shouldPlayAudio = isForeground && !paused && !audioHeld && !audioMuted && !suppressAudio
+    LaunchedEffect(
+        activeTrack?.videoId,
+        nextChapterTrack?.videoId,
+        shouldPlayAudio,
+        audioHeld,
+        isForeground,
+        paused,
+    ) {
+        audioEngine.sync(
+            song = activeTrack,
+            nextChapterSong = nextChapterTrack,
+            shouldPlay = shouldPlayAudio,
+            keepFocusWhileHeld = audioHeld,
+            releaseInactiveOnBackground = !isForeground || paused,
+        )
+    }
+
     // Rotated per card, so the backdrop is visibly a different colour on every
     // one — see [storyHue].
     val palette = rememberArtworkColors(artwork).rotated(storyHue(page))
@@ -233,9 +325,15 @@ fun ReplayStories(
                 summary = summary,
                 current = current,
                 progress = progress,
+                hasAudio = activeTrack != null && !suppressAudio,
+                audioMuted = audioMuted,
+                onToggleMute = { audioMuted = !audioMuted },
                 onHold = { held = it },
                 onStep = ::step,
-                onClose = onClose,
+                onClose = {
+                    if (sharedEngine != null) audioEngine.stopPlayback() else audioEngine.release()
+                    onClose()
+                },
                 onShare = onShare,
                 palette = palette,
                 artwork = artwork,
@@ -282,6 +380,9 @@ private fun Stage(
     summary: ReplaySummary,
     current: Int,
     progress: Animatable<Float, *>,
+    hasAudio: Boolean,
+    audioMuted: Boolean,
+    onToggleMute: () -> Unit,
     onHold: (Boolean) -> Unit,
     onStep: (Boolean) -> Unit,
     onClose: () -> Unit,
@@ -349,6 +450,9 @@ private fun Stage(
             count = pages.size,
             current = current,
             progress = progress.value,
+            hasAudio = hasAudio,
+            audioMuted = audioMuted,
+            onToggleMute = onToggleMute,
             onClose = onClose,
         )
     }
@@ -368,10 +472,33 @@ private fun StoryChrome(
     count: Int,
     current: Int,
     progress: Float,
+    hasAudio: Boolean,
+    audioMuted: Boolean,
+    onToggleMute: () -> Unit,
     onClose: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.End) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (hasAudio) {
+                Icon(
+                    imageVector = if (audioMuted) {
+                        Icons.AutoMirrored.Rounded.VolumeOff
+                    } else {
+                        Icons.AutoMirrored.Rounded.VolumeUp
+                    },
+                    contentDescription = if (audioMuted) "Unmute soundtrack" else "Mute soundtrack",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleMute)
+                        .padding(5.dp),
+                )
+            }
             Icon(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = stringResource(R.string.close_replay),
@@ -470,6 +597,7 @@ private fun StoryPage(
                         Leaderboard(headline, summary.albumRows(STORY_ROWS), circular = false)
                     ReplayStoryPage.GENRES -> Genres(summary, headline)
                     ReplayStoryPage.HABITS -> Habits(summary, headline)
+                    ReplayStoryPage.AGE -> ListeningAgeSlide(summary, headline)
                     ReplayStoryPage.SUMMARY -> Recap(summary, headline)
                 }
             }
@@ -733,6 +861,279 @@ private fun ColumnScope.Habits(summary: ReplaySummary, headline: List<HeadlineRu
 }
 
 @Composable
+private fun ColumnScope.ListeningAgeSlide(summary: ReplaySummary, headline: List<HeadlineRun>) {
+    val profile = summary.listeningAge ?: return
+    Headline(headline)
+    Spacer(Modifier.weight(0.45f))
+    Text(
+        text = stringResource(R.string.listening_age).uppercase(),
+        style = MaterialTheme.typography.labelMedium,
+        letterSpacing = 1.8.sp,
+        fontWeight = FontWeight.W700,
+        color = Color.White.copy(alpha = 0.62f),
+    )
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = profile.age.toString(),
+        style = MaterialTheme.typography.displayLarge,
+        fontSize = 86.sp,
+        lineHeight = 86.sp,
+        fontWeight = FontWeight.W800,
+        color = Color.White,
+    )
+    Spacer(Modifier.height(8.dp))
+    Text(
+        text = profile.archetype,
+        style = MaterialTheme.typography.headlineSmall,
+        fontWeight = FontWeight.W800,
+        color = Color.White.copy(alpha = 0.94f),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.height(4.dp))
+    Text(
+        text = profile.summaryLine,
+        style = MaterialTheme.typography.bodyMedium,
+        color = Color.White.copy(alpha = 0.68f),
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.weight(0.55f))
+    if (profile.reasons.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            profile.reasons.take(3).forEach { reason ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = reason.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.65f),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = reason.value,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.W700,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+}
+
+/**
+ * Picks a personal Replay soundtrack grouped into consecutive 2–3 slide chapters
+ * so songs flow naturally across paired slides instead of restarting per card:
+ *
+ * - `INTRO`, `MINUTES`: #1 Top Song
+ * - `ARTISTS`, `SONGS`: Top Artist's signature cut (or #2 Top Song)
+ * - `ALBUMS`, `GENRES`: Top Album's cut (or #3 Top Song)
+ * - `HABITS`, `AGE`, `SUMMARY`: Era-matched peak song from Listening Age (or #4 / Top Song)
+ */
+internal fun ReplaySummary.soundtrackFor(page: ReplayStoryPage): Song? {
+    val playable = songs.map { it.song }.filter { it.isReplayAudioEligible() }
+    if (playable.isEmpty()) return null
+    val topSong = playable.first()
+
+    val topArtist = artists.firstOrNull()?.title
+    val byArtist = if (topArtist != null) {
+        playable.filter { it.artist.equals(topArtist, ignoreCase = true) }
+    } else {
+        emptyList()
+    }
+    val chapterTwoSong = byArtist.firstOrNull { it.videoId != topSong.videoId }
+        ?: playable.firstOrNull { it.videoId != topSong.videoId }
+        ?: topSong
+
+    val topAlbum = albums.firstOrNull()
+    val byAlbum = if (topAlbum != null) {
+        playable.filter { song ->
+            (topAlbum.browseId != null && song.albumId == topAlbum.browseId) ||
+                song.albumName.equals(topAlbum.title, ignoreCase = true)
+        }
+    } else {
+        emptyList()
+    }
+    val chapterThreeSong = byAlbum.firstOrNull {
+        it.videoId != topSong.videoId && it.videoId != chapterTwoSong.videoId
+    }
+        ?: playable.firstOrNull { it.videoId != topSong.videoId && it.videoId != chapterTwoSong.videoId }
+        ?: byAlbum.firstOrNull()
+        ?: chapterTwoSong
+
+    val chapterFourSong = run {
+        val used = setOf(topSong.videoId, chapterTwoSong.videoId, chapterThreeSong.videoId)
+        val profile = listeningAge
+        if (profile != null) {
+            val inEra = playable.firstOrNull { song ->
+                song.videoId !in used && ArtistFacts.albumYearFor(song.albumId, song.videoId)
+                    ?.let { year -> year in profile.eraStartYear..profile.eraEndYear } == true
+            } ?: playable.firstOrNull { song ->
+                ArtistFacts.albumYearFor(song.albumId, song.videoId)
+                    ?.let { year -> year in profile.eraStartYear..profile.eraEndYear } == true
+            }
+            if (inEra != null) return@run inEra
+        }
+        playable.firstOrNull { it.videoId !in used } ?: topSong
+    }
+
+    return when (page) {
+        ReplayStoryPage.INTRO,
+        ReplayStoryPage.MINUTES -> topSong
+
+        ReplayStoryPage.ARTISTS,
+        ReplayStoryPage.SONGS -> chapterTwoSong
+
+        ReplayStoryPage.ALBUMS,
+        ReplayStoryPage.GENRES -> chapterThreeSong
+
+        ReplayStoryPage.HABITS,
+        ReplayStoryPage.AGE,
+        ReplayStoryPage.SUMMARY -> chapterFourSong
+    }
+}
+
+/** Distinct chapter soundtrack songs for a Replay summary (up to 4). */
+internal fun ReplaySummary.soundtrackChapters(): List<Song> = listOfNotNull(
+    soundtrackFor(ReplayStoryPage.INTRO),
+    soundtrackFor(ReplayStoryPage.ARTISTS),
+    soundtrackFor(ReplayStoryPage.ALBUMS),
+    soundtrackFor(ReplayStoryPage.HABITS),
+).distinctBy { it.videoId }
+
+/** Pre-resolves chapter YouTube stream URLs in parallel so Replay audio starts without delay. */
+internal suspend fun prewarmReplayAudioChapters(summary: ReplaySummary) {
+    val chapters = summary.soundtrackChapters().filter { song ->
+        song.localUri.isNullOrBlank() && Downloads.saved.value[song.videoId] == null
+    }
+    if (chapters.isEmpty()) return
+    withContext(Dispatchers.IO) {
+        coroutineScope {
+            chapters.forEach { song ->
+                launch {
+                    runCatching { StreamResolver.resolveFastYouTubePreview(song.videoId) }
+                }
+            }
+        }
+    }
+}
+
+private fun Song.isReplayAudioEligible(): Boolean {
+    if (isUnresolvedSpotify) return false
+    if (SourceRegistry.parseTrackKey(videoId) != null) return false
+    val local = localUri
+    if (!local.isNullOrBlank()) {
+        return local.startsWith("content://") || local.startsWith("file://")
+    }
+    return videoId.isNotBlank() && !videoId.contains("://") && !videoId.startsWith("local:")
+}
+
+/**
+ * Estimates the popular chorus/hook entry timestamp when track duration is known; returns
+ * `0L` when duration is unknown so [ReplayStoryAudioEngine] safely waits for `STATE_READY`
+ * container duration while muted instead of risking seeking past EOF on short tracks.
+ */
+internal fun replayHighlightStartMs(song: Song): Long {
+    val durationMs = song.durationMillis()
+    if (durationMs <= 0L) return 0L
+    return computeHookMsFromDuration(durationMs)
+}
+
+/**
+ * Picks the exact chorus/hook entry timestamp from [TrackAnalysis] when audio analysis
+ * exists (matching Spotify Wrapped's high-energy + vocal peak detection + beat snapping),
+ * falling back cleanly to [fallbackMs].
+ */
+internal fun findAcousticHookMs(analysis: TrackAnalysis, fallbackMs: Long): Long {
+    val dur = analysis.duration
+    if (analysis.status != TrackAnalysis.STATUS_READY || dur <= 15.0) return fallbackMs
+
+    val bodyStart = maxOf(12.0, analysis.introEndTime)
+    val bodyEnd = minOf(
+        dur * 0.74,
+        analysis.outroStartTime.takeIf { it > bodyStart + 10.0 } ?: (dur * 0.80),
+    )
+    if (bodyEnd <= bodyStart + 4.0) {
+        val introDrop = analysis.introEndTime
+        return if (introDrop in 8.0..(dur * 0.60)) (introDrop * 1000.0).toLong() else fallbackMs
+    }
+
+    val curve = analysis.energyCurve
+    if (curve.size >= 16) {
+        val hasVocals = analysis.vocalActivityMask.size == curve.size
+        val windowSec = 14.0
+        var bestScore = -1.0
+        var bestTime = -1.0
+
+        for (i in curve.indices) {
+            val startT = curve[i].time
+            if (startT < bodyStart || startT > bodyEnd - 8.0) continue
+            val endT = minOf(startT + windowSec, bodyEnd)
+            var sum = 0.0
+            var count = 0
+            for (j in i until curve.size) {
+                if (curve[j].time > endT) break
+                val vocal = if (hasVocals) analysis.vocalActivityMask[j] else 0.0
+                sum += curve[j].energy + vocal * 0.35
+                count++
+            }
+            if (count > 0) {
+                val avg = sum / count.toDouble()
+                if (avg > bestScore) {
+                    bestScore = avg
+                    bestTime = startT
+                }
+            }
+        }
+
+        if (bestTime > 0.0) {
+            val snapped = snapHookToPhraseOrDownbeat(bestTime, analysis, bodyStart - 2.0, bodyEnd)
+            return (snapped * 1000.0).toLong().coerceAtLeast(0L)
+        }
+    }
+
+    val introEnd = analysis.introEndTime
+    if (introEnd in 8.0..(dur * 0.60)) {
+        val snapped = snapHookToPhraseOrDownbeat(introEnd, analysis, 6.0, dur * 0.65)
+        return (snapped * 1000.0).toLong().coerceAtLeast(0L)
+    }
+
+    return fallbackMs
+}
+
+private fun snapHookToPhraseOrDownbeat(
+    targetSec: Double,
+    analysis: TrackAnalysis,
+    minSec: Double,
+    maxSec: Double,
+): Double {
+    val phrase = analysis.phraseBoundaries
+        .filter { it in minSec..maxSec }
+        .minByOrNull { abs(it - targetSec) }
+    if (phrase != null && abs(phrase - targetSec) <= 3.0) {
+        return phrase
+    }
+    val downbeat = analysis.downbeats
+        .filter { it in minSec..maxSec }
+        .minByOrNull { abs(it - targetSec) }
+    if (downbeat != null && abs(downbeat - targetSec) <= 2.0) {
+        return downbeat
+    }
+    return targetSec
+}
+
+@Composable
 private fun BigStat(value: String, label: String) {
     Column(Modifier.padding(bottom = 22.dp)) {
         Text(
@@ -758,6 +1159,12 @@ private fun ColumnScope.Recap(summary: ReplaySummary, headline: List<HeadlineRun
     summary.artists.firstOrNull()?.let { RecapLine(stringResource(R.string.top_artist), it.title) }
     summary.albums.firstOrNull()?.let { RecapLine(stringResource(R.string.top_album), it.title) }
     summary.genres.firstOrNull()?.let { RecapLine(stringResource(R.string.top_genre), it.title) }
+    summary.listeningAge?.let { age ->
+        RecapLine(
+            stringResource(R.string.listening_age),
+            "${age.age} · ${age.archetype}",
+        )
+    }
     Spacer(Modifier.weight(1f))
     Text(
         text = stringResource(R.string.tap_share_for_picture),
@@ -919,7 +1326,7 @@ private const val STORY_ROWS = 5
 private const val STORY_ASPECT = 9f / 16f
 
 /** How long a card holds before moving on, unless a finger is on the screen. */
-private const val PAGE_MILLIS = 14_000f
+private const val PAGE_MILLIS = 15_000f
 
 /** The share of the width that means "back" — the left edge, as everywhere else. */
 private const val BACK_ZONE = 0.32f

@@ -1386,4 +1386,7 @@
     <string name="crash_report_message">Ame si è chiusa inaspettatamente l’ultima volta. Condividere un rapporto locale con lo sviluppatore? Include la versione dell’app, la versione di Android, il modello del dispositivo, lo stack trace e i log recenti. Nulla viene inviato automaticamente.</string>
     <string name="crash_report_settings_subtitle">Condividi l’ultimo log di arresto anomalo locale con lo sviluppatore</string>
     <string name="crash_report_none">Nessun rapporto di arresto anomalo disponibile</string>
+    <string name="listening_age">Età musicale</string>
+    <string name="replay_age_start">I tuoi gusti musicali stimano la tua età d\'ascolto a </string>
+    <string name="replay_age_end">.</string>
 </resources>

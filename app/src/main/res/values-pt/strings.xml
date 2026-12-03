@@ -1452,4 +1452,7 @@
     <string name="crash_report_message">O Ame foi fechado inesperadamente da última vez. Compartilhar um relatório local com o desenvolvedor? Ele inclui a versão do app, a versão do Android, o modelo do dispositivo, a pilha de chamadas e os registros recentes. Nada é enviado automaticamente.</string>
     <string name="crash_report_settings_subtitle">Compartilhar o último registro local de falha com o desenvolvedor</string>
     <string name="crash_report_none">Nenhum relatório de falha disponível</string>
+    <string name="listening_age">Idade musical</string>
+    <string name="replay_age_start">Seu gosto musical coloca sua idade de escuta em </string>
+    <string name="replay_age_end">.</string>
 </resources>

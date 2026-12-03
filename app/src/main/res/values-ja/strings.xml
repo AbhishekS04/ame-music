@@ -1425,4 +1425,7 @@
     <string name="crash_report_message">前回 Ame が予期せず終了しました。ローカルレポートを開発者と共有しますか？アプリのバージョン、Android のバージョン、デバイスのモデル、スタックトレース、最近のログが含まれます。自動では何も送信されません。</string>
     <string name="crash_report_settings_subtitle">最後のローカルクラッシュログを開発者と共有</string>
     <string name="crash_report_none">クラッシュレポートはありません</string>
+    <string name="listening_age">リスニング年齢</string>
+    <string name="replay_age_start">あなたの音楽の好みから見たリスニング年齢は </string>
+    <string name="replay_age_end"> です。</string>
 </resources>

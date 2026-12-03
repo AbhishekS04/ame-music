@@ -281,6 +281,52 @@ object StreamResolver {
         return stream.url
     }
 
+    /**
+     * Cancellable, fast YouTube-only stream resolver for isolated UI previews
+     * (Replay Stories). Never enters the NewPipe scrape mutex and never mutates
+     * NerdStats, loudness, or unplayable caches.
+     *
+     * By default skips the multi-second byte-range [probe] so previews start in
+     * ~0.4-0.7s instead of ~2.8s; callers can pass `verifyProbe = true` if a
+     * direct URL fails during ExoPlayer open.
+     */
+    suspend fun resolveFastYouTubePreview(
+        videoId: String,
+        verifyProbe: Boolean = false,
+    ): String? {
+        init
+        if (!verifyProbe) {
+            recent[videoId]
+                ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
+                ?.let { return it.url }
+        }
+        if (unplayableReason(videoId) != null) return null
+        val url = try {
+            if (!verifyProbe) {
+                InnerTubeXResolver.extract(
+                    videoId = videoId,
+                    maxKbps = maxKbps(),
+                    requireM4a = false,
+                    uploaded = UploadedTracks.contains(videoId),
+                )?.url
+            } else {
+                innerTubeXStreamAllowingUploads(videoId)?.url
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (isLiveUrl(url)) return null
+        remember(videoId, url)
+        return url
+    }
+
+    /** Evicts a cached preview URL if ExoPlayer hit an HTTP refusal opening it. */
+    fun invalidateFastPreviewUrl(videoId: String, url: String) {
+        recent.remove(videoId, recent[videoId]?.takeIf { it.url == url })
+    }
+
     /** Per-track loudness, read once and kept for as long as the process runs. */
     private val loudness = ConcurrentHashMap<String, Double>()
 
