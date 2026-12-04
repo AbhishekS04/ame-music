@@ -19,6 +19,7 @@ import com.abhishek.ame.music.data.Http
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.DriveAutoSyncFrequency
 import com.abhishek.ame.music.data.stats.Backup
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
@@ -30,6 +31,7 @@ import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,6 +120,7 @@ object GoogleDriveBackupManager {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val syncMutex = Mutex()
+    private val authMutex = Mutex()
     private val tokenLock = Any()
 
     @Volatile
@@ -195,20 +198,54 @@ object GoogleDriveBackupManager {
         }
     }
 
+    private fun clearDeviceToken(context: Context, token: String?) {
+        invalidateCachedToken()
+        if (token.isNullOrBlank()) return
+        runCatching { GoogleAuthUtil.clearToken(context, token) }
+    }
+
+    private fun revokeRemoteToken(token: String) {
+        runCatching {
+            val body = ("token=" + URLEncoder.encode(token, Charsets.UTF_8.name()))
+                .toRequestBody("application/x-www-form-urlencoded".toMediaType())
+            val request = Request.Builder().url(REVOKE_URL).post(body).build()
+            Http.client.newBuilder()
+                .callTimeout(5, TimeUnit.SECONDS)
+                .build()
+                .newCall(request)
+                .execute()
+                .close()
+        }
+    }
+
     suspend fun authorize(
         context: Context,
         forceRefresh: Boolean = false,
         interactivePicker: Boolean = false,
-    ): DriveAuthOutcome = withContext(Dispatchers.IO) {
+    ): DriveAuthOutcome = authMutex.withLock {
+        withContext(Dispatchers.IO) {
+            authorizeUnlocked(
+                context = context,
+                forceRefresh = forceRefresh,
+                interactivePicker = interactivePicker,
+            )
+        }
+    }
+
+    private suspend fun authorizeUnlocked(
+        context: Context,
+        forceRefresh: Boolean,
+        interactivePicker: Boolean,
+    ): DriveAuthOutcome {
         if (!isPlayServicesAvailable(context)) {
-            return@withContext DriveAuthOutcome.Error(
+            return DriveAuthOutcome.Error(
                 "Google Play Services is required to sign in to Google Drive.",
             )
         }
         val savedEmail = if (interactivePicker) null else AppSettings.driveAccountEmail.value
         if (!forceRefresh && !interactivePicker) {
             validCachedToken(savedEmail)?.let { existing ->
-                return@withContext DriveAuthOutcome.Authorized(
+                return DriveAuthOutcome.Authorized(
                     accessToken = existing,
                     profile = savedEmail?.let {
                         DriveAccountProfile(
@@ -220,31 +257,73 @@ object GoogleDriveBackupManager {
                 )
             }
         }
-        runCatching {
-            val result = Identity.getAuthorizationClient(context)
-                .authorize(authRequest(savedEmail))
-                .awaitResult()
-            if (result.hasResolution()) {
-                val pendingIntent = result.pendingIntent
-                    ?: return@withContext DriveAuthOutcome.Error("Google sign-in prompt could not be opened.")
-                return@withContext DriveAuthOutcome.NeedsConsent(pendingIntent)
+        if (forceRefresh) {
+            invalidateCachedToken()
+        }
+        return runCatching {
+            // Try up to twice: if Play Services returns a locally cached token that was revoked
+            // (e.g. after signOut), clear it from Play Services and re-authorize so GMS hits
+            // Google's backend and triggers account picker / consent cleanly.
+            var result: AuthorizationResult? = null
+            var token: String? = null
+            var userInfo: UserInfoFetchResult? = null
+            for (attempt in 0..1) {
+                val res = Identity.getAuthorizationClient(context)
+                    .authorize(authRequest(savedEmail))
+                    .awaitResult()
+                if (res.hasResolution()) {
+                    val pendingIntent = res.pendingIntent
+                        ?: return DriveAuthOutcome.Error("Google sign-in prompt could not be opened.")
+                    return DriveAuthOutcome.NeedsConsent(pendingIntent)
+                }
+                val candidate = res.accessToken
+                    ?: return DriveAuthOutcome.Error("Google did not return a Drive access token.")
+                val status = fetchUserProfileStatus(candidate)
+                if (status is UserInfoFetchResult.Unauthorized) {
+                    clearDeviceToken(context, candidate)
+                    if (attempt == 1) {
+                        return DriveAuthOutcome.Error(
+                            "Google Drive authorization expired or was revoked. Please sign in again.",
+                        )
+                    }
+                    continue
+                }
+                result = res
+                token = candidate
+                userInfo = status
+                break
             }
-            val token = result.accessToken
-                ?: return@withContext DriveAuthOutcome.Error("Google did not return a Drive access token.")
-            val googleAccount = result.toGoogleSignInAccount()
-            val profile = fetchUserProfile(token) ?: googleAccount?.let { acc ->
+
+            val activeResult = result
+                ?: return DriveAuthOutcome.Error("Google did not return a Drive access token.")
+            val activeToken = token
+                ?: return DriveAuthOutcome.Error("Google did not return a Drive access token.")
+            val googleAccount = activeResult.toGoogleSignInAccount()
+            val profile = when (userInfo) {
+                is UserInfoFetchResult.Success -> userInfo.profile
+                else -> null
+            } ?: googleAccount?.let { acc ->
                 DriveAccountProfile(
                     email = acc.email,
                     name = acc.displayName,
                     photoUrl = acc.photoUrl?.toString(),
                 )
             }
-            val resolvedEmail = profile?.email ?: savedEmail
-            cacheToken(token, resolvedEmail)
-            if (profile != null && (!profile.email.isNullOrBlank() || !profile.name.isNullOrBlank())) {
-                AppSettings.setDriveAccount(profile.email, profile.name, profile.photoUrl)
+
+            val resolvedEmail = profile?.email?.takeIf { it.isNotBlank() }
+                ?: savedEmail?.takeIf { it.isNotBlank() }
+            val fallbackName = profile?.name?.takeIf { it.isNotBlank() }
+
+            if (resolvedEmail == null && fallbackName == null) {
+                val errMsg = (userInfo as? UserInfoFetchResult.Error)?.message
+                    ?: "Could not verify your Google account. Check your connection and try again."
+                return DriveAuthOutcome.Error(errMsg)
             }
-            DriveAuthOutcome.Authorized(token, profile)
+
+            val accountToPersist = resolvedEmail ?: fallbackName!!
+            cacheToken(activeToken, resolvedEmail)
+            AppSettings.setDriveAccount(accountToPersist, profile?.name, profile?.photoUrl)
+            DriveAuthOutcome.Authorized(activeToken, profile)
         }.getOrElse { error ->
             DriveAuthOutcome.Error(friendlyAuthError(error))
         }
@@ -254,76 +333,87 @@ object GoogleDriveBackupManager {
         context: Context,
         resultCode: Int,
         data: Intent?,
-    ): Result<DriveSignInSummary> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (resultCode != Activity.RESULT_OK || data == null) {
-                error("Google sign-in was cancelled")
-            }
-            val authResult: AuthorizationResult = Identity.getAuthorizationClient(context)
-                .getAuthorizationResultFromIntent(data)
-            val token = authResult.accessToken ?: error("Google did not return a Drive access token")
-            val googleAccount = authResult.toGoogleSignInAccount()
-            val fetched = fetchUserProfile(token)
-            val profile = DriveAccountProfile(
-                email = fetched?.email ?: googleAccount?.email,
-                name = fetched?.name ?: googleAccount?.displayName,
-                photoUrl = fetched?.photoUrl ?: googleAccount?.photoUrl?.toString(),
-            )
-            val emailToSave = profile.email ?: AppSettings.driveAccountEmail.value ?: "Google Account"
-            cacheToken(token, profile.email)
-            AppSettings.setDriveAccount(emailToSave, profile.name, profile.photoUrl)
-            GoogleDriveSyncManager.reschedule(context)
-
-            // Immediately inspect Drive using the same token so restored/fresh devices
-            // see whether a backup already exists without asking for permissions again.
-            _checkingBackups.value = true
-            _backupsError.value = null
-            val backupsResult = runCatching { queryDeviceBackups(token) }
-            _checkingBackups.value = false
-            val backups = backupsResult.getOrNull() ?: emptyList()
-            val listErr = backupsResult.exceptionOrNull()?.message
-            if (backupsResult.isSuccess) {
-                _availableBackups.value = backups
-                _backupsError.value = null
-            } else {
-                _backupsError.value = listErr
-            }
-
-            if (AppSettings.driveLastSyncAtMs.value == 0L) {
-                val statusMsg = if (backups.isNotEmpty()) {
-                    "${backups.size} backup(s) found in Drive"
-                } else {
-                    "Connected · No backup created yet"
+    ): Result<DriveSignInSummary> = authMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (resultCode != Activity.RESULT_OK || data == null) {
+                    error("Google sign-in was cancelled")
                 }
-                AppSettings.setDriveLastSyncStatus(0L, statusMsg)
-            }
+                val authResult: AuthorizationResult = Identity.getAuthorizationClient(context)
+                    .getAuthorizationResultFromIntent(data)
+                val token = authResult.accessToken ?: error("Google did not return a Drive access token")
+                val googleAccount = authResult.toGoogleSignInAccount()
+                val fetched = when (val status = fetchUserProfileStatus(token)) {
+                    is UserInfoFetchResult.Success -> status.profile
+                    is UserInfoFetchResult.Unauthorized -> {
+                        clearDeviceToken(context, token)
+                        error("Google authorization token was revoked or expired. Please try again.")
+                    }
+                    is UserInfoFetchResult.Error -> null
+                }
+                val profile = DriveAccountProfile(
+                    email = fetched?.email ?: googleAccount?.email,
+                    name = fetched?.name ?: googleAccount?.displayName,
+                    photoUrl = fetched?.photoUrl ?: googleAccount?.photoUrl?.toString(),
+                )
+                val emailToSave = profile.email ?: AppSettings.driveAccountEmail.value ?: "Google Account"
+                cacheToken(token, profile.email)
+                AppSettings.setDriveAccount(emailToSave, profile.name, profile.photoUrl)
+                GoogleDriveSyncManager.reschedule(context)
 
-            DriveSignInSummary(
-                profile = profile.copy(email = emailToSave),
-                backups = backups,
-                listError = listErr,
-            )
+                // Immediately inspect Drive using the same token so restored/fresh devices
+                // see whether a backup already exists without asking for permissions again.
+                _checkingBackups.value = true
+                _backupsError.value = null
+                val backupsResult = runCatching { queryDeviceBackups(token) }
+                _checkingBackups.value = false
+                val backups = backupsResult.getOrNull() ?: emptyList()
+                val listErr = backupsResult.exceptionOrNull()?.message
+                if (backupsResult.isSuccess) {
+                    _availableBackups.value = backups
+                    _backupsError.value = null
+                } else {
+                    _backupsError.value = listErr
+                }
+
+                if (AppSettings.driveLastSyncAtMs.value == 0L) {
+                    val statusMsg = if (backups.isNotEmpty()) {
+                        "${backups.size} backup(s) found in Drive"
+                    } else {
+                        "Connected · No backup created yet"
+                    }
+                    AppSettings.setDriveLastSyncStatus(0L, statusMsg)
+                }
+
+                DriveSignInSummary(
+                    profile = profile.copy(email = emailToSave),
+                    backups = backups,
+                    listError = listErr,
+                )
+            }
         }
     }
 
-    suspend fun signOut(context: Context) = withContext(Dispatchers.IO) {
-        val tokenToRevoke = validCachedToken()
-        invalidateCachedToken()
-        runCatching {
-            val token = tokenToRevoke
-                ?: Identity.getAuthorizationClient(context).authorize(authRequest()).awaitResult().accessToken
-            if (!token.isNullOrBlank()) {
-                val body = ("token=" + URLEncoder.encode(token, Charsets.UTF_8.name()))
-                    .toRequestBody("application/x-www-form-urlencoded".toMediaType())
-                val request = Request.Builder().url(REVOKE_URL).post(body).build()
-                Http.client.newCall(request).execute().close()
+    suspend fun signOut(context: Context) = authMutex.withLock {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val tokenToRevoke = validCachedToken()
+            invalidateCachedToken()
+            runCatching {
+                val token = tokenToRevoke
+                    ?: Identity.getAuthorizationClient(context).authorize(authRequest()).awaitResult().accessToken
+                if (!token.isNullOrBlank()) {
+                    // Clear Play Services' local token cache before remote revoke so re-login
+                    // cannot receive the dead cached token offline or before revocation settles.
+                    clearDeviceToken(context, token)
+                    revokeRemoteToken(token)
+                }
             }
+            _availableBackups.value = null
+            _backupsError.value = null
+            _checkingBackups.value = false
+            AppSettings.clearDriveAccount()
+            GoogleDriveSyncManager.cancel(context)
         }
-        _availableBackups.value = null
-        _backupsError.value = null
-        _checkingBackups.value = false
-        AppSettings.clearDriveAccount()
-        GoogleDriveSyncManager.cancel(context)
     }
 
     suspend fun refreshAvailableBackups(context: Context): DriveActionResult<List<DriveDeviceBackup>> =
@@ -450,7 +540,7 @@ object GoogleDriveBackupManager {
         return try {
             DriveActionResult.Success(block(firstToken))
         } catch (_: UnauthorizedDriveTokenException) {
-            invalidateCachedToken()
+            clearDeviceToken(context, firstToken)
             when (val retryAuth = authorize(context, forceRefresh = true)) {
                 is DriveAuthOutcome.Authorized -> {
                     runCatching { block(retryAuth.accessToken) }.fold(
@@ -470,23 +560,39 @@ object GoogleDriveBackupManager {
 
     private class UnauthorizedDriveTokenException : Exception("Google Drive token expired (401)")
 
-    private fun fetchUserProfile(accessToken: String): DriveAccountProfile? = runCatching {
+    private sealed interface UserInfoFetchResult {
+        data class Success(val profile: DriveAccountProfile) : UserInfoFetchResult
+        data object Unauthorized : UserInfoFetchResult
+        data class Error(val message: String) : UserInfoFetchResult
+    }
+
+    private fun fetchUserProfileStatus(accessToken: String): UserInfoFetchResult = runCatching {
         val request = Request.Builder()
             .url(USERINFO_URL)
             .header("Authorization", "Bearer $accessToken")
             .get()
             .build()
         Http.client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@runCatching null
-            val raw = response.body?.string() ?: return@runCatching null
+            if (response.code == 401) return@runCatching UserInfoFetchResult.Unauthorized
+            if (!response.isSuccessful) {
+                return@runCatching UserInfoFetchResult.Error(
+                    "Could not load Google account info (HTTP ${response.code})",
+                )
+            }
+            val raw = response.body?.string()
+                ?: return@runCatching UserInfoFetchResult.Error("Empty Google profile response")
             val obj = json.parseToJsonElement(raw).jsonObject
-            DriveAccountProfile(
-                email = obj["email"]?.jsonPrimitive?.contentOrNull,
-                name = obj["name"]?.jsonPrimitive?.contentOrNull,
-                photoUrl = obj["picture"]?.jsonPrimitive?.contentOrNull,
+            UserInfoFetchResult.Success(
+                DriveAccountProfile(
+                    email = obj["email"]?.jsonPrimitive?.contentOrNull,
+                    name = obj["name"]?.jsonPrimitive?.contentOrNull,
+                    photoUrl = obj["picture"]?.jsonPrimitive?.contentOrNull,
+                ),
             )
         }
-    }.getOrNull()
+    }.getOrElse { error ->
+        UserInfoFetchResult.Error(error.message ?: "Could not load Google account info")
+    }
 
     private fun queryDeviceBackups(accessToken: String): List<DriveDeviceBackup> {
         val currentDeviceId = AppSettings.getOrCreateDriveDeviceId()

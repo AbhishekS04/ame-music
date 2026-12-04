@@ -1,5 +1,6 @@
 package com.abhishek.ame.music.ui.screens
 
+import android.app.PendingIntent
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -102,6 +103,7 @@ fun GoogleDriveBackupScreen(
     val backupsError by GoogleDriveBackupManager.backupsError.collectAsStateWithLifecycle()
 
     var signingIn by remember { mutableStateOf(false) }
+    var signingOut by remember { mutableStateOf(false) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var pendingAction by remember { mutableStateOf<PendingDriveAction>(PendingDriveAction.SignInAndDiscover) }
 
@@ -120,38 +122,51 @@ fun GoogleDriveBackupScreen(
         pendingAction = PendingDriveAction.SignInAndDiscover
         scope.launch {
             signingIn = true
-            val res = GoogleDriveBackupManager.completeSignInFromIntent(
-                context = context,
-                resultCode = activityResult.resultCode,
-                data = activityResult.data,
-            )
-            signingIn = false
-            res.fold(
-                onSuccess = { summary ->
-                    when (actionToResume) {
-                        PendingDriveAction.Sync -> runSyncNow()
-                        PendingDriveAction.RefreshList -> refreshBackupsList()
-                        is PendingDriveAction.Restore -> runRestore(actionToResume.backup)
-                        PendingDriveAction.SignInAndDiscover -> {
-                            val label = summary.profile.email ?: summary.profile.name ?: "Google Account"
-                            val latest = summary.backups.firstOrNull()
-                            if (latest != null && AppSettings.driveLastSyncAtMs.value == 0L && AppSettings.driveRestoredFromDevice.value == null) {
-                                actionMessage = "Connected as $label · Backup found from ${latest.deviceName}"
-                                foundBackupPrompt = latest
-                            } else if (summary.listError != null) {
-                                actionMessage = "Connected as $label · Could not check backups: ${summary.listError}"
-                            } else if (summary.backups.isEmpty()) {
-                                actionMessage = "Connected as $label · No backup in Drive yet"
-                            } else {
-                                actionMessage = "Connected as $label · ${summary.backups.size} backup(s) available"
+            try {
+                val res = GoogleDriveBackupManager.completeSignInFromIntent(
+                    context = context,
+                    resultCode = activityResult.resultCode,
+                    data = activityResult.data,
+                )
+                res.fold(
+                    onSuccess = { summary ->
+                        when (actionToResume) {
+                            PendingDriveAction.Sync -> runSyncNow()
+                            PendingDriveAction.RefreshList -> refreshBackupsList()
+                            is PendingDriveAction.Restore -> runRestore(actionToResume.backup)
+                            PendingDriveAction.SignInAndDiscover -> {
+                                val label = summary.profile.email ?: summary.profile.name ?: "Google Account"
+                                val latest = summary.backups.firstOrNull()
+                                if (latest != null && AppSettings.driveLastSyncAtMs.value == 0L && AppSettings.driveRestoredFromDevice.value == null) {
+                                    actionMessage = "Connected as $label · Backup found from ${latest.deviceName}"
+                                    foundBackupPrompt = latest
+                                } else if (summary.listError != null) {
+                                    actionMessage = "Connected as $label · Could not check backups: ${summary.listError}"
+                                } else if (summary.backups.isEmpty()) {
+                                    actionMessage = "Connected as $label · No backup in Drive yet"
+                                } else {
+                                    actionMessage = "Connected as $label · ${summary.backups.size} backup(s) available"
+                                }
                             }
                         }
-                    }
-                },
-                onFailure = { error ->
-                    actionMessage = error.message ?: "Google sign-in was cancelled"
-                },
-            )
+                    },
+                    onFailure = { error ->
+                        actionMessage = error.message ?: "Google sign-in was cancelled"
+                    },
+                )
+            } finally {
+                signingIn = false
+            }
+        }
+    }
+
+    fun launchConsent(action: PendingDriveAction, pendingIntent: PendingIntent) {
+        pendingAction = action
+        runCatching {
+            authConsentLauncher.launch(IntentSenderRequest.Builder(pendingIntent).build())
+        }.onFailure { err ->
+            pendingAction = PendingDriveAction.SignInAndDiscover
+            actionMessage = err.message ?: "Google sign-in prompt could not be opened."
         }
     }
 
@@ -164,10 +179,7 @@ fun GoogleDriveBackupScreen(
                     actionMessage = "Backup synced (${payload.months} mo listening, ${payload.playlists} playlists)"
                     Toast.makeText(context, "Backup synced to Google Drive", Toast.LENGTH_SHORT).show()
                 }
-                is DriveActionResult.NeedsConsent -> {
-                    pendingAction = PendingDriveAction.Sync
-                    authConsentLauncher.launch(IntentSenderRequest.Builder(result.pendingIntent).build())
-                }
+                is DriveActionResult.NeedsConsent -> launchConsent(PendingDriveAction.Sync, result.pendingIntent)
                 is DriveActionResult.Failure -> {
                     actionMessage = result.message
                 }
@@ -178,10 +190,7 @@ fun GoogleDriveBackupScreen(
     refreshBackupsList = {
         scope.launch {
             when (val result = GoogleDriveBackupManager.refreshAvailableBackups(context)) {
-                is DriveActionResult.NeedsConsent -> {
-                    pendingAction = PendingDriveAction.RefreshList
-                    authConsentLauncher.launch(IntentSenderRequest.Builder(result.pendingIntent).build())
-                }
+                is DriveActionResult.NeedsConsent -> launchConsent(PendingDriveAction.RefreshList, result.pendingIntent)
                 else -> Unit
             }
         }
@@ -197,10 +206,7 @@ fun GoogleDriveBackupScreen(
                     actionMessage = msg
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
-                is DriveActionResult.NeedsConsent -> {
-                    pendingAction = PendingDriveAction.Restore(target)
-                    authConsentLauncher.launch(IntentSenderRequest.Builder(result.pendingIntent).build())
-                }
+                is DriveActionResult.NeedsConsent -> launchConsent(PendingDriveAction.Restore(target), result.pendingIntent)
                 is DriveActionResult.Failure -> {
                     val msg = result.message
                     actionMessage = msg
@@ -211,37 +217,44 @@ fun GoogleDriveBackupScreen(
     }
 
     fun startSignIn() {
-        if (signingIn) return
+        if (signingIn || signingOut) return
         scope.launch {
             signingIn = true
             actionMessage = null
             pendingAction = PendingDriveAction.SignInAndDiscover
-            when (val outcome = GoogleDriveBackupManager.authorize(context, interactivePicker = true)) {
-                is DriveAuthOutcome.Authorized -> {
-                    signingIn = false
-                    val label = outcome.profile?.email ?: AppSettings.driveAccountEmail.value ?: "Google Account"
-                    actionMessage = "Connected as $label"
-                    GoogleDriveSyncManager.reschedule(context)
-                    when (val listRes = GoogleDriveBackupManager.refreshAvailableBackups(context)) {
-                        is DriveActionResult.Success -> {
-                            val latest = listRes.data.firstOrNull()
-                            if (latest != null && lastSyncAtMs == 0L && restoredFrom == null) {
-                                foundBackupPrompt = latest
+            try {
+                when (val outcome = GoogleDriveBackupManager.authorize(context, interactivePicker = true)) {
+                    is DriveAuthOutcome.Authorized -> {
+                        val label = outcome.profile?.email
+                            ?: outcome.profile?.name
+                            ?: AppSettings.driveAccountEmail.value
+                            ?: "Google Account"
+                        actionMessage = "Connected as $label"
+                        GoogleDriveSyncManager.reschedule(context)
+                        when (val listRes = GoogleDriveBackupManager.refreshAvailableBackups(context)) {
+                            is DriveActionResult.Success -> {
+                                val latest = listRes.data.firstOrNull()
+                                if (latest != null && lastSyncAtMs == 0L && restoredFrom == null) {
+                                    foundBackupPrompt = latest
+                                }
+                            }
+                            is DriveActionResult.NeedsConsent -> {
+                                launchConsent(PendingDriveAction.RefreshList, listRes.pendingIntent)
+                            }
+                            is DriveActionResult.Failure -> {
+                                actionMessage = listRes.message
                             }
                         }
-                        else -> Unit
+                    }
+                    is DriveAuthOutcome.NeedsConsent -> {
+                        launchConsent(PendingDriveAction.SignInAndDiscover, outcome.pendingIntent)
+                    }
+                    is DriveAuthOutcome.Error -> {
+                        actionMessage = outcome.message
                     }
                 }
-                is DriveAuthOutcome.NeedsConsent -> {
-                    signingIn = false
-                    authConsentLauncher.launch(
-                        IntentSenderRequest.Builder(outcome.pendingIntent).build(),
-                    )
-                }
-                is DriveAuthOutcome.Error -> {
-                    signingIn = false
-                    actionMessage = outcome.message
-                }
+            } finally {
+                signingIn = false
             }
         }
     }
@@ -401,7 +414,7 @@ fun GoogleDriveBackupScreen(
                     icon = SfIcons.CloudDone,
                     title = if (isSyncing) "Syncing to Google Drive..." else "Sync Now",
                     subtitle = "Upload listening time, in-app playlists & settings now",
-                    enabled = !isSyncing && !isRestoring,
+                    enabled = !isSyncing && !isRestoring && !signingOut,
                     trailing = if (isSyncing) {
                         {
                             CircularProgressIndicator(
@@ -415,12 +428,17 @@ fun GoogleDriveBackupScreen(
                 )
                 FullWidthDivider()
                 DestructiveRow(
-                    label = stringResource(R.string.sign_out),
-                    enabled = !isSyncing && !isRestoring,
+                    label = if (signingOut) "Signing out..." else stringResource(R.string.sign_out),
+                    enabled = !isSyncing && !isRestoring && !signingOut,
                     onClick = {
                         scope.launch {
-                            GoogleDriveBackupManager.signOut(context)
-                            actionMessage = "Signed out of Google Drive"
+                            signingOut = true
+                            try {
+                                GoogleDriveBackupManager.signOut(context)
+                                actionMessage = "Signed out of Google Drive"
+                            } finally {
+                                signingOut = false
+                            }
                         }
                     },
                 )
