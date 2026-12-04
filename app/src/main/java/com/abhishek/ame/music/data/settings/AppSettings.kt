@@ -17,6 +17,7 @@ import com.abhishek.ame.music.playback.EqLayout
 import com.abhishek.ame.music.playback.EqualizerPreset
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
+import java.util.UUID
 
 
 /**
@@ -130,6 +131,13 @@ enum class ThemeMode(val label: String) {
 
 enum class HomeThemeBackground(val label: String) {
     DEFAULT("Default"), LIVE_SKY("Live Sky"), CUSTOM_IMAGE("Custom Image")
+}
+
+enum class DriveAutoSyncFrequency(val label: String, val intervalDays: Long) {
+    OFF("Off", 0L),
+    DAILY("Daily", 1L),
+    WEEKLY("Weekly", 7L),
+    MONTHLY("Monthly", 30L),
 }
 
 /**
@@ -460,9 +468,10 @@ object AppSettings {
     val reduceAnimation = MutableStateFlow(false)
 
     /**
-     * Whether the welcome pages (party name, then YouTube sign-in) have been
-     * through. Absent rather than true for anyone updating from a build that
-     * had no onboarding, so they get it once too — they have no party name yet.
+     * Whether onboarding has been completed. Shown strictly once on a genuine
+     * first-time install (or after clearing app data); returning users upgrading
+     * from older builds, restored signed-in installs, and repeat launches stay
+     * marked complete.
      */
     val onboardingComplete = MutableStateFlow(false)
 
@@ -812,6 +821,16 @@ object AppSettings {
     /** The notice about what connecting an account actually does has been read. */
     val discordInfoDismissed = MutableStateFlow(false)
 
+    // Google Drive Backup & Sync
+    val driveAccountEmail = MutableStateFlow<String?>(null)
+    val driveAccountName = MutableStateFlow<String?>(null)
+    val driveAccountPhotoUrl = MutableStateFlow<String?>(null)
+    val driveAutoSyncFrequency = MutableStateFlow(DriveAutoSyncFrequency.OFF)
+    val driveSyncOverMobileData = MutableStateFlow(false)
+    val driveLastSyncAtMs = MutableStateFlow(0L)
+    val driveLastSyncStatus = MutableStateFlow<String?>(null)
+    val driveRestoredFromDevice = MutableStateFlow<String?>(null)
+
     /** Published by PlaybackService so the UI can open the system equalizer. */
     val audioSessionId = MutableStateFlow(0)
 
@@ -1033,7 +1052,9 @@ object AppSettings {
         homeThemeBackground.value = resolvedHomeBgMode
         liveSkyHomeBackground.value = resolvedHomeBgMode == HomeThemeBackground.LIVE_SKY
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
-        onboardingComplete.value = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
+        val hasSignedInAccount = this::authStore.isInitialized &&
+            (authStore.cookie != null || authStore.sessions.isNotEmpty())
+        onboardingComplete.value = resolveOnboardingComplete(prefs, hasSignedInAccount)
         lastSeenAnnouncementId.value = prefs.getInt(KEY_LAST_SEEN_ANNOUNCEMENT_ID, 0)
         highPerformanceMode.value = prefs.getBoolean(KEY_HIGH_PERFORMANCE_MODE, false)
         performanceRefreshRate.value = normalizePerformanceRefreshRate(
@@ -1145,6 +1166,16 @@ object AppSettings {
         discordButton2Text.value = prefs.getString(KEY_DISCORD_BUTTON_2_TEXT, "").orEmpty()
         discordButton2Visible.value = prefs.getBoolean(KEY_DISCORD_BUTTON_2_VISIBLE, true)
         discordInfoDismissed.value = prefs.getBoolean(KEY_DISCORD_INFO_DISMISSED, false)
+        driveAccountEmail.value = prefs.getString(KEY_DRIVE_ACCOUNT_EMAIL, null)?.takeIf { it.isNotBlank() }
+        driveAccountName.value = prefs.getString(KEY_DRIVE_ACCOUNT_NAME, null)?.takeIf { it.isNotBlank() }
+        driveAccountPhotoUrl.value = prefs.getString(KEY_DRIVE_ACCOUNT_PHOTO_URL, null)?.takeIf { it.isNotBlank() }
+        driveAutoSyncFrequency.value = prefs.getString(KEY_DRIVE_AUTO_SYNC_FREQUENCY, null)
+            ?.let { saved -> DriveAutoSyncFrequency.entries.firstOrNull { it.name == saved } }
+            ?: DriveAutoSyncFrequency.OFF
+        driveSyncOverMobileData.value = prefs.getBoolean(KEY_DRIVE_SYNC_OVER_MOBILE_DATA, false)
+        driveLastSyncAtMs.value = prefs.getLong(KEY_DRIVE_LAST_SYNC_AT_MS, 0L)
+        driveLastSyncStatus.value = prefs.getString(KEY_DRIVE_LAST_SYNC_STATUS, null)?.takeIf { it.isNotBlank() }
+        driveRestoredFromDevice.value = prefs.getString(KEY_DRIVE_RESTORED_FROM_DEVICE, null)?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -1512,6 +1543,24 @@ object AppSettings {
     fun setOnboardingComplete() {
         onboardingComplete.value = true
         prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETE, true).apply()
+    }
+
+    internal fun resolveOnboardingComplete(
+        prefs: SharedPreferences,
+        hasSignedInAccount: Boolean,
+    ): Boolean {
+        if (prefs.contains(KEY_ONBOARDING_COMPLETE)) {
+            return prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
+        }
+        val existingInstall = hasSignedInAccount ||
+            prefs.contains(KEY_LAST_VERSION_CODE) ||
+            prefs.contains(KEY_LAST_SEEN_ANNOUNCEMENT_ID) ||
+            prefs.contains(KEY_QUALITY_WIFI) ||
+            prefs.contains(KEY_THEME)
+        if (existingInstall) {
+            prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETE, true).apply()
+        }
+        return existingInstall
     }
 
     /**
@@ -2208,6 +2257,70 @@ object AppSettings {
         setDiscordAccount("", "", null)
     }
 
+    fun getOrCreateDriveDeviceId(): String {
+        if (!this::prefs.isInitialized) return UUID.randomUUID().toString()
+        val existing = prefs.getString(KEY_DRIVE_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) return existing
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DRIVE_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun setDriveAccount(email: String?, name: String?, photoUrl: String?) {
+        val cleanEmail = email?.takeIf { it.isNotBlank() }
+        val cleanName = name?.takeIf { it.isNotBlank() }
+        val cleanPhoto = photoUrl?.takeIf { it.isNotBlank() }
+        driveAccountEmail.value = cleanEmail
+        driveAccountName.value = cleanName
+        driveAccountPhotoUrl.value = cleanPhoto
+        if (!this::prefs.isInitialized) return
+        prefs.edit().apply {
+            if (cleanEmail == null) remove(KEY_DRIVE_ACCOUNT_EMAIL) else putString(KEY_DRIVE_ACCOUNT_EMAIL, cleanEmail)
+            if (cleanName == null) remove(KEY_DRIVE_ACCOUNT_NAME) else putString(KEY_DRIVE_ACCOUNT_NAME, cleanName)
+            if (cleanPhoto == null) remove(KEY_DRIVE_ACCOUNT_PHOTO_URL) else putString(KEY_DRIVE_ACCOUNT_PHOTO_URL, cleanPhoto)
+        }.apply()
+    }
+
+    fun clearDriveAccount() {
+        setDriveAccount(null, null, null)
+        setDriveAutoSyncFrequency(DriveAutoSyncFrequency.OFF)
+        setDriveLastSyncStatus(0L, null)
+        setDriveRestoredFromDevice(null)
+    }
+
+    fun setDriveAutoSyncFrequency(value: DriveAutoSyncFrequency) {
+        driveAutoSyncFrequency.value = value
+        if (!this::prefs.isInitialized) return
+        prefs.edit().putString(KEY_DRIVE_AUTO_SYNC_FREQUENCY, value.name).apply()
+    }
+
+    fun setDriveSyncOverMobileData(value: Boolean) {
+        driveSyncOverMobileData.value = value
+        if (!this::prefs.isInitialized) return
+        prefs.edit().putBoolean(KEY_DRIVE_SYNC_OVER_MOBILE_DATA, value).apply()
+    }
+
+    fun setDriveLastSyncStatus(timestampMs: Long, status: String?) {
+        driveLastSyncAtMs.value = timestampMs
+        driveLastSyncStatus.value = status?.takeIf { it.isNotBlank() }
+        if (!this::prefs.isInitialized) return
+        prefs.edit().apply {
+            putLong(KEY_DRIVE_LAST_SYNC_AT_MS, timestampMs)
+            if (status.isNullOrBlank()) remove(KEY_DRIVE_LAST_SYNC_STATUS)
+            else putString(KEY_DRIVE_LAST_SYNC_STATUS, status)
+        }.apply()
+    }
+
+    fun setDriveRestoredFromDevice(deviceLabel: String?) {
+        val clean = deviceLabel?.takeIf { it.isNotBlank() }
+        driveRestoredFromDevice.value = clean
+        if (!this::prefs.isInitialized) return
+        prefs.edit().apply {
+            if (clean == null) remove(KEY_DRIVE_RESTORED_FROM_DEVICE)
+            else putString(KEY_DRIVE_RESTORED_FROM_DEVICE, clean)
+        }.apply()
+    }
+
     // ── Backup ──────────────────────────────────────────────────────────────
 
     /**
@@ -2294,6 +2407,13 @@ object AppSettings {
         KEY_LAST_VERSION_CODE,
         KEY_ONBOARDING_COMPLETE,
         KEY_LAST_SEEN_ANNOUNCEMENT_ID,
+        KEY_DRIVE_DEVICE_ID,
+        KEY_DRIVE_ACCOUNT_EMAIL,
+        KEY_DRIVE_ACCOUNT_NAME,
+        KEY_DRIVE_ACCOUNT_PHOTO_URL,
+        KEY_DRIVE_LAST_SYNC_AT_MS,
+        KEY_DRIVE_LAST_SYNC_STATUS,
+        KEY_DRIVE_RESTORED_FROM_DEVICE,
     )
 
     const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024
@@ -2450,6 +2570,15 @@ object AppSettings {
     private const val KEY_DISCORD_BUTTON_2_VISIBLE = "discord_button_2_visible"
     private const val KEY_DISCORD_INFO_DISMISSED = "discord_info_dismissed"
     private const val KEY_LAST_VERSION_CODE = "last_version_code"
+    private const val KEY_DRIVE_DEVICE_ID = "drive_device_id"
+    private const val KEY_DRIVE_ACCOUNT_EMAIL = "drive_account_email"
+    private const val KEY_DRIVE_ACCOUNT_NAME = "drive_account_name"
+    private const val KEY_DRIVE_ACCOUNT_PHOTO_URL = "drive_account_photo_url"
+    private const val KEY_DRIVE_AUTO_SYNC_FREQUENCY = "drive_auto_sync_frequency"
+    private const val KEY_DRIVE_SYNC_OVER_MOBILE_DATA = "drive_sync_over_mobile_data"
+    private const val KEY_DRIVE_LAST_SYNC_AT_MS = "drive_last_sync_at_ms"
+    private const val KEY_DRIVE_LAST_SYNC_STATUS = "drive_last_sync_status"
+    private const val KEY_DRIVE_RESTORED_FROM_DEVICE = "drive_restored_from_device"
 }
 
 

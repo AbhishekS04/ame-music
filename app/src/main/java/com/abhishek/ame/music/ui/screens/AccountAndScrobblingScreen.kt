@@ -326,6 +326,6 @@ fun AccountAndScrobblingScreen(
 
 /** A hairline across the whole card, for setting a destructive row apart from the rows above it. */
 @Composable
-private fun FullWidthDivider() {
+internal fun FullWidthDivider() {
     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
 }

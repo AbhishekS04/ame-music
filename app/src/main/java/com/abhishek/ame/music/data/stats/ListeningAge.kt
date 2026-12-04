@@ -83,6 +83,12 @@ internal data class ListeningAgeSnapshot(
     val updatedAtMs: Long,
 )
 
+@Serializable
+internal data class ListeningAgeBackup(
+    val scratched: Boolean = false,
+    val snapshots: List<ListeningAgeSnapshot> = emptyList(),
+)
+
 internal object ListeningAgeStore {
     private const val PREFS = "ame_listening_age"
     private const val KEY_PREFIX = "snapshot_"
@@ -130,6 +136,33 @@ internal object ListeningAgeStore {
         _scratched.value = false
         if (!this::prefs.isInitialized) return
         prefs.edit().clear().apply()
+    }
+
+    fun exportAll(): ListeningAgeBackup {
+        if (!this::prefs.isInitialized) return ListeningAgeBackup(scratched = _scratched.value)
+        val snapshots = prefs.all.entries
+            .filter { (key, _) -> key.startsWith(KEY_PREFIX) }
+            .mapNotNull { (_, value) ->
+                (value as? String)?.let { raw ->
+                    runCatching { json.decodeFromString(ListeningAgeSnapshot.serializer(), raw) }.getOrNull()
+                }
+            }
+        return ListeningAgeBackup(
+            scratched = prefs.getBoolean(KEY_SCRATCHED, false),
+            snapshots = snapshots,
+        )
+    }
+
+    fun importAll(backup: ListeningAgeBackup) {
+        _scratched.value = backup.scratched
+        if (!this::prefs.isInitialized) return
+        prefs.edit().apply {
+            clear()
+            putBoolean(KEY_SCRATCHED, backup.scratched)
+            backup.snapshots.forEach { snapshot ->
+                putString(KEY_PREFIX + snapshot.periodKey, json.encodeToString(snapshot))
+            }
+        }.apply()
     }
 }
 

@@ -94,6 +94,13 @@ object LocalPlaylistStore {
         return _playlists.value.firstOrNull { it.id == cleanId || it.id == id || it.browseId == id }
     }
 
+    fun exportAll(): List<LocalPlaylist> = _playlists.value
+
+    fun importAll(list: List<LocalPlaylist>) {
+        _playlists.value = list
+        persist(list)
+    }
+
     private fun persist(list: List<LocalPlaylist>) {
         if (!this::prefs.isInitialized) return
         runCatching {

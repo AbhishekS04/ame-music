@@ -23,6 +23,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.AnimatedVisibility
@@ -118,6 +119,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -202,6 +204,7 @@ import com.abhishek.ame.music.ui.screens.DiscordDialog
 import com.abhishek.ame.music.ui.screens.DiscordDialogHost
 import com.abhishek.ame.music.ui.screens.DiscordScreen
 import com.abhishek.ame.music.ui.screens.EqualizerScreen
+import com.abhishek.ame.music.ui.screens.GoogleDriveBackupScreen
 import com.abhishek.ame.music.ui.screens.HistoryScreen
 import com.abhishek.ame.music.ui.screens.LibraryReplayEntry
 import com.abhishek.ame.music.ui.screens.libraryDeviceItems
@@ -278,6 +281,7 @@ import com.abhishek.ame.music.playback.setQueueDragActive
 import com.abhishek.ame.music.ui.MainViewModel
 import com.abhishek.ame.music.ui.SearchSource
 import com.abhishek.ame.music.ui.components.BottomFadeScrim
+import com.abhishek.ame.music.ui.components.AmeSplashScreen
 import com.abhishek.ame.music.ui.components.CrossBlurPageTransition
 import com.abhishek.ame.music.ui.components.TopFadeBlur
 import com.abhishek.ame.music.ui.components.FloatingBarsTapGuard
@@ -423,6 +427,7 @@ private const val TOP_FADE_RAMP = 0.3f
 private const val INITIAL_RADIO_TRACKS = 24
 
 private const val HOME_IDLE_RESET_MS = 120_000L
+private const val KEY_SKIP_SPLASH_ON_CONFIG_CHANGE = "skip_splash_on_config_change"
 
 internal fun shouldSkipAfterDislike(
     previousStatus: LikeStatus,
@@ -432,7 +437,26 @@ internal fun shouldSkipAfterDislike(
 
 
 class MainActivity : AppCompatActivity() {
+    @Volatile
+    private var firstFrameCommitted = false
+    private var osSplashExited by mutableStateOf(false)
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (isChangingConfigurations) {
+            outState.putBoolean(KEY_SKIP_SPLASH_ON_CONFIG_CHANGE, true)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
+        splashScreen.setKeepOnScreenCondition { !firstFrameCommitted }
+        splashScreen.setOnExitAnimationListener { splashScreenView ->
+            splashScreenView.remove()
+            osSplashExited = true
+        }
+        val skipSplashFromConfigChange =
+            savedInstanceState?.getBoolean(KEY_SKIP_SPLASH_ON_CONFIG_CHANGE, false) ?: false
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // Before the composition, so a cold launch from a widget's artwork has
@@ -442,6 +466,12 @@ class MainActivity : AppCompatActivity() {
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
         setContent {
+            LaunchedEffect(Unit) {
+                withFrameNanos {}
+                firstFrameCommitted = true
+            }
+            var splashCompleted by remember { mutableStateOf(skipSplashFromConfigChange) }
+            val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
             val themeTransitionTrigger by AppSettings.themeTransitionTrigger.collectAsStateWithLifecycle()
             val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
@@ -507,12 +537,23 @@ class MainActivity : AppCompatActivity() {
                         // A measured constraint cannot be stale — it is the very width
                         // the split is about to be laid out in.
                         BoxWithConstraints(Modifier.fillMaxSize()) {
-                            AmeApp(
-                                darkTheme = darkTheme,
-                                windowWidth = maxWidth,
-                                windowHeight = maxHeight,
-                                appBackdrop = appBackdrop,
-                            )
+                            AmeSplashScreen(
+                                logoRes = R.drawable.ic_logo,
+                                enabled = !splashCompleted && !reduceAnimation,
+                                readyToAnimate = osSplashExited,
+                                maskBackdropColor = Color.Black,
+                                borderColor = Color.White,
+                                borderWidth = 1.dp,
+                                onSplashFinished = { splashCompleted = true },
+                            ) {
+                                AmeApp(
+                                    darkTheme = darkTheme,
+                                    windowWidth = maxWidth,
+                                    windowHeight = maxHeight,
+                                    appBackdrop = appBackdrop,
+                                    splashActive = !splashCompleted && !reduceAnimation,
+                                )
+                            }
                         }
                     }
                 }
@@ -583,6 +624,7 @@ private fun AmeApp(
      */
     windowHeight: Dp,
     appBackdrop: LayerBackdrop,
+    splashActive: Boolean = false,
     viewModel: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
@@ -623,7 +665,7 @@ private fun AmeApp(
     // The Top Picks and mood artwork loop forever; nobody sees it with the
     // app in the background or Now Playing pulled up over the page.
     val appForeground = com.abhishek.ame.music.ui.rememberIsForeground()
-    val artworkMotion = appForeground && !showNowPlaying
+    val artworkMotion = appForeground && !showNowPlaying && !splashActive
     // Top Picks turns over each hour; coming back to the app after a
     // turn-over is an open too.
     LaunchedEffect(appForeground) {
@@ -877,11 +919,8 @@ private fun AmeApp(
     // Every other surface follows the theme; Replay's page and stories remain
     // dark artwork either way. So is the welcome, drawn over all of it.
     val onboardingComplete by AppSettings.onboardingComplete.collectAsStateWithLifecycle()
-    // Held through the slide away as well, so the glyphs don't turn dark over
-    // the mesh while it is still on its way off the screen.
     val onboardingShown = remember { MutableTransitionState(!onboardingComplete) }
     onboardingShown.targetState = !onboardingComplete
-    val onboardingVisible = onboardingShown.currentState || onboardingShown.targetState
 
     // ---- Navigation ----
     // One back stack for every page: the routes pushed over the tabs, and the
@@ -912,7 +951,7 @@ private fun AmeApp(
     }
 
     SystemBarIcons(
-        dark = !darkTheme && !showNowPlaying && route != AppRoute.Replay && replayStory == null && !onboardingVisible,
+        dark = !darkTheme && !showNowPlaying && route != AppRoute.Replay && replayStory == null,
     )
 
     val replayAudioNeeded = route == AppRoute.Replay || replayStory != null
@@ -3183,6 +3222,10 @@ Box(
                                 onOpenSpotify = { navigator.push(AppRoute.Spotify) },
                                 contentPadding = listPadding,
                             )
+                        } else if (pageRoute == AppRoute.GoogleDriveBackup) {
+                            GoogleDriveBackupScreen(
+                                contentPadding = listPadding,
+                            )
                         } else if (pageRoute == AppRoute.Sources) {
                             SourcesScreen(
                                 contentPadding = listPadding,
@@ -3246,6 +3289,7 @@ Box(
                                 },
                                 onSignOut = { viewModel.signOut() },
                                 onAccountScrobbling = { navigator.push(AppRoute.AccountScrobbling) },
+                                onGoogleDriveBackup = { navigator.push(AppRoute.GoogleDriveBackup) },
                                 onEqualizer = { navigator.push(AppRoute.Equalizer) },
                                 onOpenReplay = {
                                     replayLandingPage = ReplayStoryPage.INTRO
@@ -3806,6 +3850,7 @@ Box(
                                 },
                                 onSignOut = { viewModel.signOut() },
                                 onAccountScrobbling = { navigator.push(AppRoute.AccountScrobbling) },
+                                onGoogleDriveBackup = { navigator.push(AppRoute.GoogleDriveBackup) },
                                 onEqualizer = { navigator.push(AppRoute.Equalizer) },
                                 onOpenReplay = {
                                     replayLandingPage = ReplayStoryPage.INTRO
@@ -4100,8 +4145,8 @@ Box(
                         topFadeUsesHaze ||
                         hazeModalOrMenuOpen
                     )
-                val backdropFrozen: () -> Boolean = remember(pageStack, flingFreeze) {
-                    { !pageStack.isBusy && flingFreeze.isFastFling }
+                val backdropFrozen: () -> Boolean = remember(pageStack, flingFreeze, splashActive) {
+                    { splashActive || (!pageStack.isBusy && flingFreeze.isFastFling) }
                 }
                 val backdropCaptureIntervalMs = when {
                     pageStack.isBusy -> 0L
@@ -4200,6 +4245,7 @@ Box(
                             is AppRoute.ArtistShelf -> route.shelf.title
                             AppRoute.Moods -> stringResource(R.string.find_your_mood)
                             AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
+                            AppRoute.GoogleDriveBackup -> "Google Drive Backup"
                             AppRoute.Sources -> stringResource(R.string.sources)
                             AppRoute.ListenTogether -> stringResource(R.string.listen_together)
                             AppRoute.Equalizer -> stringResource(R.string.equalizer)
@@ -5816,6 +5862,9 @@ Box(
                 initialName = remember {
                     ListenTogether.nickname().ifBlank { account?.name.orEmpty() }
                 },
+                darkTheme = darkTheme,
+                isSigningIn = webSession != null,
+                paused = splashActive || reducePlayerMotion,
                 onNameChosen = ListenTogether::setNickname,
                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                 onFinish = AppSettings::setOnboardingComplete,

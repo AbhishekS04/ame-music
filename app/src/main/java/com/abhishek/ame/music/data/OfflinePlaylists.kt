@@ -168,6 +168,16 @@ object OfflinePlaylists {
         mutate { list -> list.filterNot { it.id == id } }
     }
 
+    fun exportAll(): List<OfflinePlaylist> = _playlists.value
+
+    fun importAll(list: List<OfflinePlaylist>) {
+        if (!this::prefs.isInitialized) return
+        synchronized(lock) {
+            publish(list)
+            persist(_playlists.value)
+        }
+    }
+
     private inline fun mutate(change: (List<OfflinePlaylist>) -> List<OfflinePlaylist>) {
         synchronized(lock) { publish(change(_playlists.value)) }
     }

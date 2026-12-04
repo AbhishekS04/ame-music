@@ -2,9 +2,15 @@ package com.abhishek.ame.music.data.stats
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import com.abhishek.ame.music.BuildConfig
+import com.abhishek.ame.music.data.OfflinePlaylist
+import com.abhishek.ame.music.data.OfflinePlaylists
+import com.abhishek.ame.music.data.model.Song
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.SearchHistory
+import com.abhishek.ame.music.data.spotify.LocalPlaylist
+import com.abhishek.ame.music.data.spotify.LocalPlaylistStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -16,27 +22,9 @@ import java.time.format.DateTimeFormatter
 /**
  * The whole of what this app knows about you, as one JSON file you own.
  *
- * Two errands, and they are the same errand: moving to a new phone, and being
- * able to see what is being kept. Everything Replay counts lives only on this
- * device, which is the point of it — and the flip side of that is that a factory
- * reset takes it with no way back, so there has to be a way out.
- *
- * ## What is in it
- *
- * Every preference except credentials (see [AppSettings.exportPrefs]), and every
- * month of listening. Not the audio cache, the downloads or the artwork: those
- * are megabytes that re-fetch themselves, and a backup that is mostly cache is
- * one nobody keeps.
- *
- * ## Typed values rather than a JSON object
- *
- * Preferences come off Android as `Map<String, Any?>` and go back the same way,
- * where the *type* decides which `put` is called. Written as plain JSON, `0.5`
- * comes back a Double and lands in a Float preference as a class-cast crash the
- * first time it is read — weeks later, in a settings screen, with nothing
- * pointing at the import. So each value carries its type and is parsed back into
- * exactly the type it left as, and anything unrecognised is skipped rather than
- * guessed at.
+ * Includes preferences (excluding credentials), listening statistics & Replay
+ * age state, locally created playlists, and offline playlists. Audio caches,
+ * downloaded media files, and artwork are intentionally excluded.
  */
 object Backup {
 
@@ -46,52 +34,98 @@ object Backup {
         prettyPrint = true
     }
 
+    fun currentDeviceName(): String {
+        val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+        val model = Build.MODEL.orEmpty().trim()
+        return when {
+            model.isEmpty() -> "Android Device"
+            manufacturer.isEmpty() -> model
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "$manufacturer $model"
+        }
+    }
+
     /** A suggested filename, dated so successive exports don't collide. */
     fun suggestedName(): String =
         "ame-backup-${DateTimeFormatter.ofPattern("yyyy-MM-dd").format(
             Instant.now().atZone(ZoneId.systemDefault()),
         )}.json"
 
-    /**
-     * Writes a backup to [target], a document the user picked.
-     *
-     * Through the content resolver rather than a [java.io.File] because the
-     * destination is wherever they chose — Drive, a USB stick, a folder this app
-     * has no path to and no permission for. The picker grants access to that one
-     * document and nothing else, which is the correct amount.
-     */
-    suspend fun exportTo(context: Context, target: Uri): Result<Int> = withContext(Dispatchers.IO) {
+    data class ExportPayload(
+        val jsonText: String,
+        val deviceId: String,
+        val deviceName: String,
+        val exportedAt: String,
+        val months: Int,
+        val settings: Int,
+        val playlists: Int,
+        val listeningMinutes: Long,
+    )
+
+    suspend fun exportPayload(): Result<ExportPayload> = withContext(Dispatchers.IO) {
         runCatching {
             val buckets = ListeningStats.exportAll()
+            val localPlaylists = LocalPlaylistStore.exportAll()
+            val offlinePlaylists = OfflinePlaylists.exportAll()
+            val listeningAge = ListeningAgeStore.exportAll()
+            val settingsMap = AppSettings.exportPrefs().mapNotNull { (key, value) ->
+                PrefValue.of(value)?.let { key to it }
+            }.toMap()
+            val deviceId = AppSettings.getOrCreateDriveDeviceId()
+            val deviceName = currentDeviceName()
+            val exportedAt = Instant.now().toString()
+            val totalListeningMs = buckets.sumOf { bucket -> bucket.tracks.sumOf { it.ms } }
             val file = BackupFile(
                 versionName = BuildConfig.VERSION_NAME,
-                exportedAt = Instant.now().toString(),
-                settings = AppSettings.exportPrefs().mapNotNull { (key, value) ->
-                    PrefValue.of(value)?.let { key to it }
-                }.toMap(),
+                exportedAt = exportedAt,
+                deviceId = deviceId,
+                deviceName = deviceName,
+                settings = settingsMap,
                 listening = buckets,
+                localPlaylists = localPlaylists.map { it.toStored() },
+                offlinePlaylists = offlinePlaylists.map { it.toStored() },
+                listeningAge = listeningAge,
             )
-            val text = json.encodeToString(BackupFile.serializer(), file)
-            context.contentResolver.openOutputStream(target, "wt")
-                ?.use { it.write(text.toByteArray()) }
-                ?: error("Couldn't open that file for writing")
-            buckets.size
+            ExportPayload(
+                jsonText = json.encodeToString(BackupFile.serializer(), file),
+                deviceId = deviceId,
+                deviceName = deviceName,
+                exportedAt = exportedAt,
+                months = buckets.size,
+                settings = settingsMap.size,
+                playlists = localPlaylists.size + offlinePlaylists.count { it.songs.isNotEmpty() || !it.isLiked },
+                listeningMinutes = totalListeningMs / 60_000L,
+            )
         }
     }
 
     /**
-     * Reads [source] and replaces this device's settings and listening with it.
-     *
-     * Validated before anything is written: a file that isn't one of ours, or is
-     * from a schema this build can't read, is refused whole. A half-applied
-     * import is worse than a refused one — it leaves settings from two devices
-     * mixed together with nothing to say which came from where.
+     * Writes a backup to [target], a document the user picked.
+     */
+    suspend fun exportTo(context: Context, target: Uri): Result<Int> = withContext(Dispatchers.IO) {
+        exportPayload().mapCatching { payload ->
+            context.contentResolver.openOutputStream(target, "wt")
+                ?.use { it.write(payload.jsonText.toByteArray()) }
+                ?: error("Couldn't open that file for writing")
+            payload.months
+        }
+    }
+
+    /**
+     * Reads [source] and replaces this device's settings, listening, and playlists with it.
      */
     suspend fun importFrom(context: Context, source: Uri): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
-            val text = context.contentResolver.openInputStream(source)
+            context.contentResolver.openInputStream(source)
                 ?.use { it.readBytes().decodeToString() }
                 ?: error("Couldn't open that file")
+        }.mapCatching { text ->
+            importJson(text).getOrThrow()
+        }
+    }
+
+    suspend fun importJson(text: String): Result<Summary> = withContext(Dispatchers.IO) {
+        runCatching {
             val file = runCatching { json.decodeFromString(BackupFile.serializer(), text) }
                 .getOrElse { error("That doesn't look like a Ame backup") }
             require(file.app == APP_TAG) { "That backup is from another app" }
@@ -100,15 +134,22 @@ object Backup {
             }
 
             ListeningStats.importAll(file.listening)
+            file.listeningAge?.let { ListeningAgeStore.importAll(it) }
+            if (file.version >= 2 || file.localPlaylists.isNotEmpty()) {
+                LocalPlaylistStore.importAll(file.localPlaylists.map { it.toLocalPlaylist() })
+            }
+            if (file.version >= 2 || file.offlinePlaylists.isNotEmpty()) {
+                OfflinePlaylists.importAll(file.offlinePlaylists.map { it.toOfflinePlaylist() })
+            }
             AppSettings.importPrefs(file.settings.mapValues { it.value.decoded() })
-            // Shares AppSettings' preference file, so it has already been
-            // overwritten by the line above — it just doesn't know yet.
             SearchHistory.reload()
             Summary(
                 months = file.listening.size,
                 settings = file.settings.size,
+                playlists = file.localPlaylists.size + file.offlinePlaylists.count { it.songs.isNotEmpty() || it.id != OfflinePlaylists.LIKED_ID },
                 from = file.versionName,
                 at = file.exportedAt,
+                deviceName = file.deviceName,
             )
         }
     }
@@ -117,8 +158,10 @@ object Backup {
     data class Summary(
         val months: Int,
         val settings: Int,
+        val playlists: Int = 0,
         val from: String,
         val at: String,
+        val deviceName: String = "",
     )
 
     private const val APP_TAG = "ame"
@@ -128,17 +171,112 @@ object Backup {
      * from a *newer* schema is refused rather than partially read; one from an
      * older schema is read as-is, since every field has a default.
      */
-    private const val SCHEMA_VERSION = 1
+    private const val SCHEMA_VERSION = 2
 
     @Serializable
-    data class BackupFile(
+    internal data class BackupFile(
         val app: String = APP_TAG,
         val version: Int = SCHEMA_VERSION,
         /** Which build wrote it — for the reader, not for any logic here. */
         val versionName: String = "",
         val exportedAt: String = "",
+        val deviceId: String = "",
+        val deviceName: String = "",
         val settings: Map<String, PrefValue> = emptyMap(),
         val listening: List<StoredBucket> = emptyList(),
+        val localPlaylists: List<StoredLocalPlaylist> = emptyList(),
+        val offlinePlaylists: List<StoredOfflinePlaylist> = emptyList(),
+        val listeningAge: ListeningAgeBackup? = null,
+    )
+
+    @Serializable
+    internal data class StoredLocalPlaylist(
+        val id: String,
+        val title: String,
+        val songs: List<StoredSong> = emptyList(),
+    )
+
+    @Serializable
+    internal data class StoredOfflinePlaylist(
+        val id: String,
+        val title: String,
+        val songs: List<StoredSong> = emptyList(),
+    )
+
+    @Serializable
+    internal data class StoredSong(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val thumbnailUrl: String? = null,
+        val durationText: String? = null,
+        val artistId: String? = null,
+        val albumId: String? = null,
+        val albumName: String? = null,
+        val isVideo: Boolean = false,
+        val localUri: String? = null,
+        val localPath: String? = null,
+        val localDateAddedSeconds: Long? = null,
+        val localDateModifiedSeconds: Long? = null,
+        val trackNumber: Int? = null,
+    )
+
+    private fun Song.toStored() = StoredSong(
+        videoId = videoId,
+        title = title,
+        artist = artist,
+        thumbnailUrl = thumbnailUrl,
+        durationText = durationText,
+        artistId = artistId,
+        albumId = albumId,
+        albumName = albumName,
+        isVideo = isVideo,
+        localUri = localUri,
+        localPath = localPath,
+        localDateAddedSeconds = localDateAddedSeconds,
+        localDateModifiedSeconds = localDateModifiedSeconds,
+        trackNumber = trackNumber,
+    )
+
+    private fun StoredSong.toSong() = Song(
+        videoId = videoId,
+        title = title,
+        artist = artist,
+        thumbnailUrl = thumbnailUrl,
+        durationText = durationText,
+        artistId = artistId,
+        albumId = albumId,
+        albumName = albumName,
+        isVideo = isVideo,
+        localUri = localUri,
+        localPath = localPath,
+        localDateAddedSeconds = localDateAddedSeconds,
+        localDateModifiedSeconds = localDateModifiedSeconds,
+        trackNumber = trackNumber,
+    )
+
+    private fun LocalPlaylist.toStored() = StoredLocalPlaylist(
+        id = id,
+        title = title,
+        songs = songs.map { it.toStored() },
+    )
+
+    private fun StoredLocalPlaylist.toLocalPlaylist() = LocalPlaylist(
+        id = id,
+        title = title,
+        songs = songs.map { it.toSong() },
+    )
+
+    private fun OfflinePlaylist.toStored() = StoredOfflinePlaylist(
+        id = id,
+        title = title,
+        songs = songs.map { it.toStored() },
+    )
+
+    private fun StoredOfflinePlaylist.toOfflinePlaylist() = OfflinePlaylist(
+        id = id,
+        title = title,
+        songs = songs.map { it.toSong() },
     )
 
     /** One preference, with the type it has to be restored as. */

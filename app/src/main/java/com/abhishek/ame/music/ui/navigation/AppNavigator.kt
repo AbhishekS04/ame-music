@@ -18,6 +18,7 @@ import com.abhishek.ame.music.ui.screens.SettingsChoiceKind
 sealed interface AppRoute {
     data object Settings : AppRoute
     data object AccountScrobbling : AppRoute
+    data object GoogleDriveBackup : AppRoute
     data object Sources : AppRoute
     data object ListenTogether : AppRoute
     data object Equalizer : AppRoute

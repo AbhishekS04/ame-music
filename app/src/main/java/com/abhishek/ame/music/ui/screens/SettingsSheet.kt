@@ -209,6 +209,7 @@ fun SettingsScreen(
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onAccountScrobbling: () -> Unit,
+    onGoogleDriveBackup: () -> Unit = {},
     onEqualizer: () -> Unit,
     onOpenReplay: () -> Unit,
     onLyricsSources: () -> Unit,
@@ -339,6 +340,9 @@ fun SettingsScreen(
     val listenBrainzToken by AppSettings.listenBrainzToken.collectAsStateWithLifecycle()
 
     val replayGenres by AppSettings.replayGenres.collectAsStateWithLifecycle()
+    val driveAccountEmail by AppSettings.driveAccountEmail.collectAsStateWithLifecycle()
+    val driveLastSyncAtMs by AppSettings.driveLastSyncAtMs.collectAsStateWithLifecycle()
+    val driveLastSyncStatus by AppSettings.driveLastSyncStatus.collectAsStateWithLifecycle()
 
     // Read here so the row can say "In a party · ABC123" rather than making
     // somebody open the screen to find out whether they are still in one.
@@ -495,16 +499,53 @@ fun SettingsScreen(
 
             SearchableSettingsGroup(search) {
                 val accountTitle = stringResource(R.string.account_integrations)
+                val profilePhotoUrl = account?.thumbnailUrl?.takeIf { signedIn && it.isNotBlank() }
                 // What the row opens is the scrobbling screen, so the services it
                 // signs into are worth typing at this field even though none of
                 // them is named on the row itself.
                 row(accountTitle, "scrobbling", "last.fm", "listenbrainz") {
                     SettingsRow(
                         icon = SfIcons.Person,
+                        leadingContent = if (profilePhotoUrl != null) {
+                            {
+                                AsyncImage(
+                                    model = profilePhotoUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .thumbnailBorder(CircleShape),
+                                )
+                            }
+                        } else null,
                         title = accountTitle,
                         subtitle = account?.email?.takeIf { it.isNotBlank() }
                             ?: stringResource(if (signedIn) R.string.signed_in else R.string.not_signed_in),
                         onClick = onAccountScrobbling,
+                    )
+                }
+                row(
+                    "Google Drive Backup",
+                    "google drive",
+                    "cloud backup",
+                    "auto sync",
+                    "restore",
+                    "device",
+                    "listening time",
+                    "playlists",
+                ) {
+                    val driveSubtitle = when {
+                        driveAccountEmail.isNullOrBlank() -> "Log in to back up listening time & playlists"
+                        !driveLastSyncStatus.isNullOrBlank() -> "${driveAccountEmail} · ${driveLastSyncStatus}"
+                        driveLastSyncAtMs > 0L -> "${driveAccountEmail} · Synced"
+                        else -> "Signed in as ${driveAccountEmail}"
+                    }
+                    SettingsRow(
+                        icon = if (!driveAccountEmail.isNullOrBlank()) SfIcons.CloudDone else SfIcons.Cloud,
+                        title = "Google Drive Backup",
+                        subtitle = driveSubtitle,
+                        onClick = onGoogleDriveBackup,
                     )
                 }
                 // Sits with the account rather than with Playback: a party is up to
@@ -1560,6 +1601,16 @@ fun SettingsScreen(
                     onClick = { confirmImport = true },
                 )
             }
+            row("Google Drive Backup", "drive", "cloud", "sync", "restore") {
+                SettingsRow(
+                    icon = if (!driveAccountEmail.isNullOrBlank()) SfIcons.CloudDone else SfIcons.Cloud,
+                    title = "Google Drive Backup",
+                    subtitle = driveAccountEmail?.let { email ->
+                        driveLastSyncStatus?.let { "$email · $it" } ?: email
+                    } ?: "Back up & restore listening time and playlists",
+                    onClick = onGoogleDriveBackup,
+                )
+            }
         }
 
         // No footer: it only restated the stop-on-close row's own subtitle,
@@ -2570,6 +2621,7 @@ internal fun SettingsRow(
     badge: String? = null,
     enabled: Boolean = true,
     iconPainter: Painter? = null,
+    leadingContent: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -2582,7 +2634,14 @@ internal fun SettingsRow(
             .padding(horizontal = ROW_INSET, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (iconPainter != null) {
+        if (leadingContent != null) {
+            Box(
+                modifier = Modifier.size(ICON_SIZE),
+                contentAlignment = Alignment.Center,
+            ) {
+                leadingContent()
+            }
+        } else if (iconPainter != null) {
             Icon(
                 painter = iconPainter,
                 contentDescription = null,
