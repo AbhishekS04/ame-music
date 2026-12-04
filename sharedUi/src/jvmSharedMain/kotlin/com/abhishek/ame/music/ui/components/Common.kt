@@ -71,8 +71,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Velocity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -830,14 +839,119 @@ fun DownloadedBadge(videoId: String, tint: Color, modifier: Modifier = Modifier)
     )
 }
 
+private val PULL_SLOP_DP = 10.dp
+private val PULL_TRIGGER_DP = 128.dp
+private val PULL_CONTENT_REVEAL_DP = 54.dp
+private val PULL_CONTENT_OVERSHOOT_DP = 30.dp
+
+@OptIn(ExperimentalMaterial3Api::class)
+private class PullRefreshController(
+    private val state: PullToRefreshState,
+    private val scope: CoroutineScope,
+    private val slopPx: Float,
+    private val triggerPx: Float,
+    private val isRefreshing: () -> Boolean,
+    private val onRefresh: () -> Unit,
+) : NestedScrollConnection {
+    private var rawPullPx = 0f
+    private var settleJob: Job? = null
+
+    private fun fractionFor(raw: Float): Float {
+        if (raw <= slopPx) return 0f
+        val u = (raw - slopPx) / triggerPx
+        return if (u <= 1f) u else (1f + (u - 1f) * 0.45f).coerceAtMost(2f)
+    }
+
+    private fun rawForFraction(fraction: Float): Float {
+        if (fraction <= 0f) return 0f
+        val u = if (fraction <= 1f) fraction else 1f + (fraction - 1f) / 0.45f
+        return slopPx + u * triggerPx
+    }
+
+    private fun snapSync(fraction: Float) {
+        settleJob?.cancel()
+        settleJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            state.snapTo(fraction)
+        }
+    }
+
+    fun syncRefreshing(refreshing: Boolean) {
+        settleJob?.cancel()
+        if (refreshing) {
+            rawPullPx = slopPx + triggerPx
+            settleJob = scope.launch {
+                state.animateToThreshold()
+            }
+        } else {
+            rawPullPx = 0f
+            settleJob = scope.launch {
+                state.animateToHidden()
+            }
+        }
+    }
+
+    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput || isRefreshing()) return Offset.Zero
+        if (settleJob?.isActive == true && rawPullPx == 0f && state.distanceFraction > 0f) {
+            settleJob?.cancel()
+            rawPullPx = rawForFraction(state.distanceFraction)
+        }
+        if (rawPullPx <= 0f || available.y >= 0f) return Offset.Zero
+
+        val nextRaw = (rawPullPx + available.y).coerceAtLeast(0f)
+        val consumedY = nextRaw - rawPullPx
+        rawPullPx = nextRaw
+        snapSync(fractionFor(rawPullPx))
+        return Offset(0f, consumedY)
+    }
+
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset {
+        // Only direct user drags past the top edge engage pull-to-refresh;
+        // momentum flings pass through cleanly to the overscroll boundary.
+        if (source != NestedScrollSource.UserInput || isRefreshing()) return Offset.Zero
+        if (available.y <= 0f) return Offset.Zero
+
+        if (settleJob?.isActive == true && rawPullPx == 0f && state.distanceFraction > 0f) {
+            settleJob?.cancel()
+            rawPullPx = rawForFraction(state.distanceFraction)
+        }
+        rawPullPx += available.y
+        snapSync(fractionFor(rawPullPx))
+        // Consume 100% of the downward pull so nested IosOverscroll does not
+        // double-stretch the list or trigger a second competing release bounce.
+        return Offset(0f, available.y)
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        if (isRefreshing()) return Velocity.Zero
+        if (rawPullPx <= 0f && state.distanceFraction <= 0f) return Velocity.Zero
+
+        val currentFraction = state.distanceFraction
+        rawPullPx = 0f
+        settleJob?.cancel()
+        if (currentFraction >= 1f) {
+            onRefresh()
+            settleJob = scope.launch { state.animateToThreshold() }
+        } else {
+            settleJob = scope.launch { state.animateToHidden() }
+        }
+        // Absorb residual release velocity so IosOverscroll never runs a second spring.
+        return Velocity(0f, available.y)
+    }
+}
+
 /**
  * Pull-to-refresh for the tab feeds, with the usual circular puck suppressed.
  *
- * The feeds sit under a frosted bar that already occupies the top 96dp, so a
- * puck drawn here would be blurred out by the glass it lands behind. The bar
- * draws its own puck instead, sliding out from under its bottom edge — which
- * is why [state] is hoisted: the bar lives beside this content, not inside it,
- * and has to follow the same drag.
+ * The feeds sit under a frosted bar that already occupies the top 96dp, so an
+ * indicator drawn here would be blurred out by the glass it lands behind. The
+ * bar draws the minimalist X-style indicator instead, while a single
+ * [PullRefreshController] owns both the drag (preventing double-overscroll
+ * bounces with `IosOverscroll`) and the feed's elastic [graphicsLayer] reveal.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -852,14 +966,54 @@ fun PullToRefresh(
         Box(modifier.fillMaxSize()) { content() }
         return
     }
-    PullToRefreshBox(
-        isRefreshing = refreshing,
-        onRefresh = onRefresh,
-        state = state,
-        modifier = modifier.fillMaxSize(),
-        indicator = {},
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val slopPx = with(density) { PULL_SLOP_DP.toPx() }
+    val triggerPx = with(density) { PULL_TRIGGER_DP.toPx().coerceAtLeast(1f) }
+    val latestRefreshing by rememberUpdatedState(refreshing)
+    val latestOnRefresh by rememberUpdatedState(onRefresh)
+
+    val controller = remember(state, scope, slopPx, triggerPx) {
+        PullRefreshController(
+            state = state,
+            scope = scope,
+            slopPx = slopPx,
+            triggerPx = triggerPx,
+            isRefreshing = { latestRefreshing },
+            onRefresh = { latestOnRefresh() },
+        )
+    }
+
+    LaunchedEffect(controller, refreshing) {
+        controller.syncRefreshing(refreshing)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .nestedScroll(controller),
     ) {
-        content()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val raw = state.distanceFraction.coerceAtLeast(0f)
+                    if (raw > 0f) {
+                        val revealPx = PULL_CONTENT_REVEAL_DP.toPx()
+                        val overshootPx = PULL_CONTENT_OVERSHOOT_DP.toPx()
+                        translationY = if (raw <= 1f) {
+                            revealPx * raw * (1.12f - 0.12f * raw)
+                        } else {
+                            val extra = raw - 1f
+                            revealPx + overshootPx * (1f - 1f / (1f + extra * 0.75f))
+                        }
+                    } else {
+                        translationY = 0f
+                    }
+                },
+        ) {
+            content()
+        }
     }
 }
 

@@ -168,7 +168,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val _topPicks = MutableStateFlow<List<TopPick>?>(null)
     val topPicks: StateFlow<List<TopPick>?> = _topPicks.asStateFlow()
-    private val _topPicksLoading = MutableStateFlow(false)
+    private val _topPicksLoading = MutableStateFlow(true)
     val topPicksLoading: StateFlow<Boolean> = _topPicksLoading.asStateFlow()
     private var topPicksJob: Job? = null
 
@@ -1783,6 +1783,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun loadTopPicks(identity: String?, rebuild: Boolean) {
         topPicksJob?.cancel()
+        if (_topPicks.value == null) _topPicksLoading.value = true
         val file = File(getApplication<Application>().filesDir, TOP_PICKS_FILE)
         val slot = topPicksSlot()
         topPicksJob = viewModelScope.launch {

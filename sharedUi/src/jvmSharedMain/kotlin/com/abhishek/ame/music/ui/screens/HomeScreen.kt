@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.abhishek.ame.music.data.model.CARD_ART_PX
@@ -146,6 +147,8 @@ fun HomeScreen(
     contentPadding: PaddingValues,
     /** The page's heading, or null for none — the desktop's pages carry no heading. */
     title: String?,
+    /** Permanent spacing item above the feed when [title] is null so async top shelves never shift scroll. */
+    topHeadroom: Dp = 0.dp,
     signedIn: Boolean = true,
     onSignIn: (() -> Unit)? = null,
     /**
@@ -236,6 +239,8 @@ fun HomeScreen(
                 ) {
                     if (title != null) {
                         item(key = "home-title") { HomeTitle(title) }
+                    } else {
+                        item(key = "home-top-anchor") { Spacer(Modifier.height(topHeadroom)) }
                     }
                     if (!signedIn && onSignIn != null) {
                         item(key = "sign-in-banner") {

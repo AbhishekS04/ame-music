@@ -195,6 +195,7 @@ data class DitheredSkyConfig(
 )
 
 interface SkyLocationProvider {
+    fun peekCachedLocation(): SkyLocation? = null
     suspend fun resolveLocation(): SkyLocation?
 }
 
@@ -215,6 +216,16 @@ class AndroidSkyLocationProvider(context: Context) : SkyLocationProvider {
 
     @Volatile
     private var cachedLocation: SkyLocation? = null
+
+    override fun peekCachedLocation(): SkyLocation? {
+        cachedLocation?.let { return it }
+        if (!hasLocationPermission(appContext)) return null
+        val manager = appContext.getSystemService(LocationManager::class.java) ?: return null
+        val fineGranted = hasFineLocationPermission(appContext)
+        return findBestLastKnownLocation(manager, fineGranted)
+            ?.toSkyLocation(sourceFallback = "last-known")
+            ?.also { cachedLocation = it }
+    }
 
     override suspend fun resolveLocation(): SkyLocation? {
         if (!hasLocationPermission(appContext)) {
@@ -547,11 +558,13 @@ fun rememberSyncedSkyAtmosphereState(
     syncTrigger: Int = 0,
 ): State<SkyAtmosphereState> {
     val state = remember {
+        val initialLocation = locationProvider.peekCachedLocation()
         mutableStateOf(
             SkyAtmosphereState(
                 timeSource = SkyTimeSource.Clock,
                 weather = fallbackWeather,
                 moonPhase = WmoWeatherMapper.computeAstronomicalMoonPhase(),
+                location = initialLocation,
             ),
         )
     }
@@ -593,9 +606,54 @@ fun rememberSyncedSkyAtmosphereState(
     return state
 }
 
+private class SkyScrollTracker {
+    private val itemStrides = HashMap<Int, Int>(32)
+
+    fun computeScrollOffsetPx(listState: LazyListState, fallbackItemPx: Float): Float {
+        val layoutInfo = listState.layoutInfo
+        val visibleItems = layoutInfo.visibleItemsInfo
+        if (visibleItems.isEmpty()) return 0f
+
+        val totalItems = layoutInfo.totalItemsCount
+        if (itemStrides.size > totalItems) {
+            itemStrides.keys.removeAll { it >= totalItems }
+        }
+
+        val spacing = layoutInfo.mainAxisItemSpacing
+        for (i in 0 until visibleItems.size) {
+            val info = visibleItems[i]
+            val next = if (i + 1 < visibleItems.size) visibleItems[i + 1] else null
+            // Exact inter-item stride (handles varying shelf heights, 0px items, and spacing)
+            val stride = if (next != null && next.index == info.index + 1) {
+                (next.offset - info.offset).coerceAtLeast(0)
+            } else {
+                (info.size + spacing).coerceAtLeast(0)
+            }
+            itemStrides[info.index] = stride
+        }
+
+        val firstIndex = listState.firstVisibleItemIndex
+        val firstOffset = listState.firstVisibleItemScrollOffset
+        if (firstIndex == 0) {
+            return firstOffset.toFloat().coerceAtLeast(0f)
+        }
+
+        var accumulatedPx = 0f
+        for (index in 0 until firstIndex) {
+            val measuredStride = itemStrides[index]
+            accumulatedPx += if (measuredStride != null) {
+                measuredStride.toFloat()
+            } else {
+                fallbackItemPx + spacing.toFloat()
+            }
+        }
+        return (accumulatedPx + firstOffset.toFloat()).coerceAtLeast(0f)
+    }
+}
+
 /**
  * Zero-jank helper that maps a [LazyListState] into [SkyScrollMetrics] for smooth
- * sun/moon parallax and gradual bottom dimming.
+ * sun/moon parallax and gradual bottom dimming across heterogeneous item heights.
  */
 @Composable
 fun rememberSkyScrollMetrics(
@@ -606,13 +664,13 @@ fun rememberSkyScrollMetrics(
     val density = LocalDensity.current
     val fullDimPx = with(density) { fullDimDistanceDp.toPx().coerceAtLeast(1f) }
     val estItemPx = with(density) { estimatedItemHeightDp.toPx().coerceAtLeast(1f) }
+    val tracker = remember(listState) { SkyScrollTracker() }
 
-    return remember(listState, fullDimPx, estItemPx) {
+    return remember(listState, fullDimPx, estItemPx, tracker) {
         derivedStateOf {
-            val rawOffset = listState.firstVisibleItemIndex * estItemPx +
-                listState.firstVisibleItemScrollOffset.toFloat()
+            val rawOffset = tracker.computeScrollOffsetPx(listState, estItemPx)
             SkyScrollMetrics(
-                scrollOffsetPx = rawOffset.coerceAtLeast(0f),
+                scrollOffsetPx = rawOffset,
                 scrollProgress = (rawOffset / fullDimPx).coerceIn(0f, 1f),
             )
         }
@@ -749,22 +807,26 @@ fun DitheredSky(
 
     LaunchedEffect(config.reducedMotion) {
         if (config.reducedMotion) return@LaunchedEffect
-        var lastNanos = 0L
+        var lastNanos = Long.MIN_VALUE
         while (true) {
             if (currentIsScrolling()) {
                 snapshotFlow { currentIsScrolling() }.first { !it }
-                lastNanos = 0L
+                // Re-anchor monotonic clock on the first post-scroll vsync
+                // without stepping simulation or injecting a synthetic dt jump.
+                lastNanos = withFrameNanos { it }
             }
             withFrameNanos { frameNanos ->
-                if (!currentIsScrolling()) {
-                    val dt = if (lastNanos == 0L) {
-                        1f / 30f
-                    } else {
-                        ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.1f)
-                    }
+                if (currentIsScrolling()) {
                     lastNanos = frameNanos
-                    engine.step(dt = dt)
-                    frameTick++
+                } else if (lastNanos == Long.MIN_VALUE) {
+                    lastNanos = frameNanos
+                } else {
+                    val rawDt = (frameNanos - lastNanos) / 1_000_000_000f
+                    lastNanos = frameNanos
+                    if (rawDt > 0f) {
+                        engine.step(dt = rawDt.coerceIn(0.0005f, 0.05f))
+                        frameTick++
+                    }
                 }
             }
             // Adaptive pacing: ~24-30 FPS calm, ~30 FPS rain, ~60 FPS only during active bolts/meteors
@@ -1052,6 +1114,10 @@ half4 main(float2 fragCoord) {
     float aspect = res.x / res.y;
     float2 aspectUV = float2(snappedUv.x * aspect, yFromTop);
 
+    // Smooth native-pixel coordinates for sub-cell celestial disc gliding
+    float2 exactUv = fragCoord / res;
+    float2 exactAspectUV = float2(exactUv.x * aspect, exactUv.y);
+
     // Smooth scroll dimming curves (uScrollDim: 0.0 at top -> 1.0 at bottom)
     float scrollLight = mix(1.0, 0.22, smoothstep(0.0, 1.0, uScrollDim));
     float scrollCalm  = mix(1.0, 0.52, smoothstep(0.0, 1.0, uScrollDim));
@@ -1074,22 +1140,31 @@ half4 main(float2 fragCoord) {
         sky += float3(0.88, 0.94, 1.0) * (s1 + s2) * starFade * uStarVisibility * scrollCalm;
     }
 
-    // 3. Refined Celestial Bodies (Smaller Sun + Organic 3D-Shaded Moon)
+    // 3. Refined Celestial Bodies (Smooth Sub-Cell Sun & Organic 3D-Shaded Moon)
     float2 celCenter = float2(uCelestialPos.x * aspect, uCelestialPos.y);
     float2 toPixel = aspectUV - celCenter;
     float dist = length(toPixel);
+    float2 exactToPixel = exactAspectUV - celCenter;
+    float exactDist = length(exactToPixel);
 
     float sunWeight  = 1.0 - uMoonMix;
     float moonWeight = uMoonMix;
+    float celestialDiscMask = 0.0;
 
     if (sunWeight > 0.01) {
         float sunR = 0.023 * uCelestialScale;
-        float pulse = 1.0 + 0.04 * sin(uTime * 1.85);
 
-        float sunDisc = smoothstep(sunR * 1.22, sunR * 0.65, dist);
-        float sunCore = smoothstep(sunR * 0.60, 0.0, dist);
-        float corona  = exp(-dist / max(sunR * 2.55 * pulse, 0.001)) * 0.60;
+        // Evaluate the small sun disc & core on smooth native-pixel coordinates
+        // with a softened ramp and steady corona (zero radius-pulse edge flicker)
+        float sunDisc = smoothstep(sunR * 1.42, sunR * 0.50, exactDist);
+        float sunCore = smoothstep(sunR * 0.72, 0.0, exactDist);
+        float corona  = exp(-exactDist / max(sunR * 2.60, 0.001)) * 0.60;
         float bloom   = exp(-dist / max(sunR * 8.2, 0.001)) * 0.34;
+
+        celestialDiscMask = max(
+            celestialDiscMask,
+            smoothstep(sunR * 1.75, sunR * 0.55, exactDist) * sunWeight * uCelestialIntensity * scrollLight
+        );
 
         float godRays = 0.0;
         if (uRaysStrength > 0.005 && dist > sunR * 0.45 && dist < 2.2) {
@@ -1111,20 +1186,25 @@ half4 main(float2 fragCoord) {
 
     if (moonWeight > 0.01) {
         float moonR = 0.023 * uCelestialScale;
-        float2 mLocal = toPixel / max(moonR, 0.0001);
+        float2 mLocal = exactToPixel / max(moonR, 0.0001);
         float rLen = length(mLocal);
 
         float haloNoise = (dist < moonR * 18.0)
             ? (0.90 + 0.14 * fbm2(toPixel * 22.0 + float2(1.7, 3.3)))
             : 1.0;
-        float moonHalo = (exp(-dist / max(moonR * 3.0, 0.001)) * 0.36
+        float moonHalo = (exp(-exactDist / max(moonR * 3.0, 0.001)) * 0.36
                         + exp(-dist / max(moonR * 8.2, 0.001)) * 0.16) * haloNoise;
         float3 moonLight = uCelestialColor * moonHalo;
 
         // Only evaluate 3D lunar surface shading & maria noise on pixels near the disc
         if (rLen < 1.25) {
             float limbScatter = (fbm2(mLocal * 3.8 + float2(4.2, 1.9)) - 0.5) * 0.045;
-            float moonDisc = smoothstep(1.06 + limbScatter, 0.84, rLen);
+            float moonDisc = smoothstep(1.08 + limbScatter, 0.80, rLen);
+
+            celestialDiscMask = max(
+                celestialDiscMask,
+                smoothstep(1.25, 0.75, rLen) * moonWeight * uCelestialIntensity * scrollLight * 0.75
+            );
 
             float zSphere = sqrt(max(0.0, 1.0 - min(rLen * rLen, 1.0)));
             float3 mNorm = normalize(float3(mLocal.x, -mLocal.y, zSphere));
@@ -1224,6 +1304,8 @@ half4 main(float2 fragCoord) {
     float3 col = max(clamp(sky, 0.0, 1.0), tintFloor);
 
     // 6. Unified Ordered Dithering & Color Quantization Pass
+    // Protect the tiny celestial disc perimeter from coarse block popping while
+    // keeping the sky, clouds, bloom, and god rays crisply Bayer-dithered.
     float threshold = 0.5;
     if (uDitherMode < 0.5) {
         threshold = bayer8(cellCoord);
@@ -1233,12 +1315,13 @@ half4 main(float2 fragCoord) {
         threshold = ign(cellCoord);
     }
 
-    if (uDitherStrength > 0.001) {
+    float localDither = uDitherStrength * (1.0 - clamp(celestialDiscMask, 0.0, 1.0) * 0.85);
+    if (localDither > 0.001) {
         float steps = max(uColorSteps, 2.0);
         float spread = (threshold - 0.5) / steps;
         float3 dithered = floor((col + spread) * steps + 0.5) / steps;
         dithered = max(clamp(dithered, 0.0, 1.0), tintFloor * 0.92);
-        col = mix(col, dithered, uDitherStrength);
+        col = mix(col, dithered, localDither);
     }
 
     return half4(half3(clamp(col, 0.0, 1.0)), 1.0);

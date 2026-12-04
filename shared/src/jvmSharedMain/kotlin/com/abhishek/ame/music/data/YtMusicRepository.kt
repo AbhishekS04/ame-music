@@ -3,6 +3,7 @@ package com.abhishek.ame.music.data
 import com.abhishek.ame.music.data.DebugLog as Log
 import com.abhishek.ame.music.data.innertube.Innertube
 import com.abhishek.ame.music.data.innertube.InnertubeParser
+import com.abhishek.ame.music.data.innertube.PlatformInnertubeParser
 import com.abhishek.ame.music.data.model.Account
 import com.abhishek.ame.music.data.model.AccountChannel
 import com.abhishek.ame.music.data.model.isExactArtistMatch
@@ -76,8 +77,7 @@ object YtMusicRepository {
      * it's empty and there's nothing more to fetch.
      */
     suspend fun home(): Result<HomeFeed> = call("home") {
-        val home = Innertube.browse("FEmusic_home")
-        HomeFeed(InnertubeParser.parseHome(home), InnertubeParser.continuationToken(home))
+        PlatformInnertubeParser.parseHome(Innertube.browseBytes("FEmusic_home"))
     }
 
     /** Recently played is rendered independently, at the top of the Play page. */
@@ -100,11 +100,7 @@ object YtMusicRepository {
      * FEmusic_new_releases are one-shot and don't participate.
      */
     suspend fun moreHome(token: String): Result<HomeFeed> = call("home:more") {
-        val response = Innertube.browseContinuation(token)
-        HomeFeed(
-            shelves = InnertubeParser.parseHomeContinuation(response),
-            continuation = InnertubeParser.continuationToken(response),
-        )
+        PlatformInnertubeParser.parseHomeContinuation(Innertube.browseContinuationBytes(token))
     }
 
     /**
@@ -160,7 +156,7 @@ object YtMusicRepository {
         // instead of sending the same request again.
         historyMemo?.takeIf { it.cookie == cookie && System.currentTimeMillis() - it.at < HISTORY_SHARE_MS }
             ?.let { return@withLock it.songs }
-        InnertubeParser.collectSongsDeep(Innertube.browse(HISTORY)).distinctBy { it.videoId }
+        PlatformInnertubeParser.collectSongsDeep(Innertube.browseBytes(HISTORY)).distinctBy { it.videoId }
             .also { historyMemo = HistoryMemo(cookie, System.currentTimeMillis(), it) }
     }
 
@@ -292,7 +288,7 @@ object YtMusicRepository {
     private const val RECENT_LIMIT = 20
 
     private suspend fun shelvesOf(browseId: String): List<HomeShelf> =
-        InnertubeParser.parseHome(Innertube.browse(browseId))
+        PlatformInnertubeParser.parseHome(Innertube.browseBytes(browseId)).shelves
 
     /** The server-defined mood and genre categories used by Explore. */
     suspend fun moodAndGenres(): Result<List<MoodGenreSection>> = call("moods-and-genres") {

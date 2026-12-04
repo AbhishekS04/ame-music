@@ -1,5 +1,6 @@
 package com.abhishek.ame.music.ui.components
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -60,6 +61,8 @@ internal fun AudioPopupCard(
     doneLabel: String,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    scrollState: ScrollState = rememberScrollState(),
+    tocState: RailTocState? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
@@ -130,7 +133,8 @@ internal fun AudioPopupCard(
             Box(
                 modifier = Modifier
                     .heightIn(max = POPUP_CONTENT_MAX_HEIGHT)
-                    .verticalScroll(rememberScrollState()),
+                    .then(if (tocState != null) Modifier.railTocViewport(tocState) else Modifier)
+                    .verticalScroll(scrollState),
                 content = content,
             )
 

@@ -1,11 +1,15 @@
 package com.abhishek.ame.music.ui.components
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -14,15 +18,19 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -38,29 +46,43 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,11 +96,18 @@ import kotlinx.coroutines.launch
 import com.abhishek.ame.music.R
 import com.abhishek.ame.music.data.model.Account
 import com.abhishek.ame.music.data.settings.AppSettings
+import com.abhishek.ame.music.sharedui.resources.Res
+import com.abhishek.ame.music.sharedui.resources.ic_logo
 import com.abhishek.ame.music.ui.theme.stableStatusBarInsets
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
+import org.jetbrains.compose.resources.painterResource
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * The bar's own height, above whatever inset it is sitting under.
@@ -88,7 +117,7 @@ import kotlin.math.roundToInt
  * backdrop, fixed headers that sit directly beneath it — measures from here
  * rather than from a copy of the number.
  */
-val TopBarContentHeight = 52.dp
+val TopBarContentHeight = 56.dp
 
 /**
  * The breathing room between the bar's bottom edge and the first thing under
@@ -179,6 +208,10 @@ fun FrostedTopBar(
      * Root tabs have no back button there for it to collide with.
      */
     accessory: (@Composable () -> Unit)? = null,
+    leading: (@Composable () -> Unit)? = null,
+    center: (@Composable () -> Unit)? = null,
+    showPullIndicator: Boolean = center == null,
+    showTrailingChrome: Boolean = true,
     actions: @Composable () -> Unit = {},
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
@@ -311,6 +344,33 @@ fun FrostedTopBar(
                         )
                     }
                 }
+            } else if (leading != null) {
+                if (useFloatingChrome) {
+                    ArtworkPageActions(
+                        hazeState = backButtonHazeState,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = BAR_GUTTER),
+                        content = leading,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        leading()
+                    }
+                }
+            }
+            if (center != null) {
+                Box(
+                    modifier = Modifier.align(Alignment.Center),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    center()
+                }
             }
             // No wordmark at the leading end: the root tabs carry it above
             // their large heading instead (LargePageTitle in :sharedUi).
@@ -337,15 +397,19 @@ fun FrostedTopBar(
                     }
                     Spacer(Modifier.width(ACCESSORY_GAP))
                 }
-                if (useFloatingChrome) {
-                    ArtworkPageActions(hazeState = backButtonHazeState, content = actions)
-                } else {
-                    actions()
+                if (showTrailingChrome) {
+                    if (useFloatingChrome) {
+                        ArtworkPageActions(hazeState = backButtonHazeState, content = actions)
+                    } else {
+                        actions()
+                    }
                 }
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-        RefreshPuck(refreshing = refreshing, pullFraction = pullFraction)
+        if (showPullIndicator) {
+            XRefreshIndicator(refreshing = refreshing, pullFraction = pullFraction)
+        }
     }
 }
 
@@ -425,6 +489,9 @@ private fun ArtworkPageActions(
 private fun ActionsRow(modifier: Modifier, content: @Composable () -> Unit) {
     Layout(content = content, modifier = modifier) { measurables, constraints ->
         val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0, minHeight = 0)) }
+        if (placeables.isEmpty()) {
+            return@Layout layout(0, 0) {}
+        }
         val target = TOP_CONTROL_SIZE.roundToPx()
         val gap = ACTION_GAP.toPx()
         val gaps = placeables.mapIndexed { index, placeable ->
@@ -617,27 +684,345 @@ fun TopBarAccountButton(
 }
 
 /**
- * The refresh indicator: a round puck that slides out from under the bar's
- * bottom edge as the list is pulled, Chrome-style.
+ * Centered AME vector wordmark for the Home top bar, carrying the X-style
+ * directional opacity keyframe wave on pull-to-refresh:
  *
- * It is drawn by the bar rather than by the pull-to-refresh box, so it lands on
- * top of the glass instead of behind it, and it is clipped to the band just
- * below the bar so it emerges from the edge instead of appearing over the
- * status bar. Its position is the pull state's own distance fraction — which
- * the pull box holds at 1 while refreshing and animates back to 0 when done —
- * so the slide down, the rest while loading and the slide back up are all one
- * value. The arc fills with the drag, then spins once the refresh is away.
- *
- * Laid out at zero height, so the bar keeps its size and the puck overhangs
- * the content without taking any touches from it.
+ * - Resting: crisp full-opacity glyph with zero offscreen layer overhead.
+ * - Pulling: directional opacity gradient sweeps softly across opposite sides of
+ *   the wordmark in response to drag progress + slow ambient drift, firing the
+ *   crisp threshold haptic bump at fraction >= 1f.
+ * - Refreshing: accelerates to a fast keyframe luminance/opacity shimmer across
+ *   the strokes until data finishes loading, then settles cleanly back to 1f.
  */
 @Composable
-private fun RefreshPuck(refreshing: Boolean, pullFraction: () -> Float, modifier: Modifier = Modifier) {
+fun HomeTopBarLogo(
+    refreshing: Boolean,
+    pullFraction: () -> Float,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    val view = LocalView.current
     val currentFraction by rememberUpdatedState(pullFraction)
-    val pulling by remember { derivedStateOf { currentFraction() > 0f } }
-    if (!refreshing && !pulling) return
+    val currentRefreshing by rememberUpdatedState(refreshing)
+    val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
+    val useLiquidGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
+    val logoTint = if (useLiquidGlass && !reduceDynamicBlur) {
+        glassContentColor()
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
 
-    val travel = with(LocalDensity.current) { (PUCK_REST + PUCK_SIZE).toPx() }
+    val pulling by remember { derivedStateOf { currentFraction() > 0.08f } }
+    var settling by remember { mutableStateOf(false) }
+    var wasRefreshing by remember { mutableStateOf(refreshing) }
+
+    val thresholdSnap = remember { Animatable(0f) }
+    val settleProgress = remember { Animatable(0f) }
+    var wavePhase by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        var armed = true
+        snapshotFlow { currentFraction() }.collect { f ->
+            if (currentRefreshing) {
+                armed = false
+                if (thresholdSnap.targetValue != 1f) {
+                    launch {
+                        thresholdSnap.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                if (armed && f >= 1f) {
+                    armed = false
+                    performPullThresholdHaptic(view)
+                    launch {
+                        thresholdSnap.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
+                } else if (!armed && f < 0.85f) {
+                    armed = true
+                    if (thresholdSnap.targetValue != 0f) {
+                        launch {
+                            thresholdSnap.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            settling = false
+            settleProgress.snapTo(0f)
+            if (!wasRefreshing) {
+                performRefreshTriggerHaptic(view)
+            }
+            wasRefreshing = true
+        } else if (wasRefreshing) {
+            wasRefreshing = false
+            settling = true
+            performRefreshCompleteHaptic(view)
+            settleProgress.snapTo(0f)
+            settleProgress.animateTo(1f, tween(durationMillis = 260, easing = FastOutSlowInEasing))
+            thresholdSnap.snapTo(0f)
+            settling = false
+        }
+    }
+
+    val clockActive = pulling || refreshing || settling
+    LaunchedEffect(clockActive) {
+        if (!clockActive) {
+            wavePhase = 0f
+            return@LaunchedEffect
+        }
+        var lastNanos = Long.MIN_VALUE
+        while (true) {
+            withFrameNanos { now ->
+                if (lastNanos != Long.MIN_VALUE) {
+                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    val speedHz = when {
+                        currentRefreshing -> 1.75f
+                        settling -> 0.90f
+                        else -> 0.55f
+                    }
+                    wavePhase = (wavePhase + dt * speedHz) % 1f
+                }
+                lastNanos = now
+            }
+        }
+    }
+
+    val twoPi = (2.0 * PI).toFloat()
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else Modifier,
+            )
+            .graphicsLayer {
+                val active = clockActive
+                compositingStrategy = if (active) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                val f = currentFraction().coerceAtLeast(0f)
+                val emerge = ((f - 0.08f) / 0.92f).coerceIn(0f, 1f)
+                val snapOvershoot = (thresholdSnap.value - 1f).coerceAtLeast(0f)
+                val scale = when {
+                    refreshing -> 1f + 0.025f * (0.5f + 0.5f * sin(wavePhase * twoPi))
+                    settling -> {
+                        val s = settleProgress.value
+                        val bump = if (s < 0.45f) (s / 0.45f) * 0.06f else (1f - (s - 0.45f) / 0.55f) * 0.06f
+                        1f + bump
+                    }
+                    else -> 1f + 0.055f * emerge + snapOvershoot * 0.05f
+                }
+                scaleX = scale
+                scaleY = scale
+            }
+            .drawWithContent {
+                drawContent()
+                val f = currentFraction().coerceAtLeast(0f)
+                val emerge = ((f - 0.08f) / 0.35f).coerceIn(0f, 1f)
+                val depth = when {
+                    refreshing -> 0.72f
+                    settling -> 0.72f * (1f - settleProgress.value).coerceIn(0f, 1f)
+                    else -> 0.66f * emerge
+                }
+                if (depth > 0.005f) {
+                    val sweep = (wavePhase + if (!refreshing && !settling) f * 0.55f else 0f) % 1f
+                    // Tilt gradient direction smoothly across passes so left/right and upper/lower sides alternate
+                    val tilt = sin(sweep * twoPi) * 0.38f
+                    val startY = size.height * (0.5f - tilt)
+                    val endY = size.height * (0.5f + tilt)
+                    val c0 = Color.Black.copy(alpha = (1f - depth * (0.5f - 0.5f * cos(twoPi * (0.00f - sweep)))).coerceIn(0.24f, 1f))
+                    val c1 = Color.Black.copy(alpha = (1f - depth * (0.5f - 0.5f * cos(twoPi * (0.25f - sweep)))).coerceIn(0.24f, 1f))
+                    val c2 = Color.Black.copy(alpha = (1f - depth * (0.5f - 0.5f * cos(twoPi * (0.50f - sweep)))).coerceIn(0.24f, 1f))
+                    val c3 = Color.Black.copy(alpha = (1f - depth * (0.5f - 0.5f * cos(twoPi * (0.75f - sweep)))).coerceIn(0.24f, 1f))
+                    val c4 = Color.Black.copy(alpha = (1f - depth * (0.5f - 0.5f * cos(twoPi * (1.00f - sweep)))).coerceIn(0.24f, 1f))
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(c0, c1, c2, c3, c4),
+                            start = Offset(0f, startY),
+                            end = Offset(size.width, endY),
+                        ),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(Res.drawable.ic_logo),
+            contentDescription = stringResource(R.string.app_name),
+            tint = logoTint,
+            modifier = Modifier
+                .height(HOME_TOP_LOGO_HEIGHT)
+                .aspectRatio(HOME_LOGO_ASPECT),
+        )
+    }
+}
+
+private val HOME_TOP_LOGO_HEIGHT = 26.dp
+private const val HOME_LOGO_ASPECT = 860f / 320f
+
+/**
+ * Minimalist X (Twitter)-style pull-to-refresh indicator drawn directly below
+ * the bar's bottom edge with zero pill/circle container, zero dynamic shadow,
+ * and zero per-frame allocations.
+ *
+ * - Pulling: thin circular progress stroke + crisp downward arrow rotating
+ *   smoothly from 0° -> 180° with a bouncy overshoot snap and haptic bump at
+ *   fraction >= 1f (re-armed below 0.85f).
+ * - Refreshing: morphs into a sleek thin rotating open arc driven strictly in
+ *   the draw pass.
+ * - Completing (refreshing: true -> false): plays a ~240ms checkmark draw-in
+ *   and scale-out pulse with a clean confirmation haptic, then unmounts.
+ *
+ * Laid out at zero height so the bar keeps its exact height and the indicator
+ * overhangs the revealed top headroom without blocking touches.
+ */
+@Composable
+private fun XRefreshIndicator(
+    refreshing: Boolean,
+    pullFraction: () -> Float,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val currentFraction by rememberUpdatedState(pullFraction)
+    val currentRefreshing by rememberUpdatedState(refreshing)
+
+    val pulling by remember { derivedStateOf { currentFraction() > 0.10f } }
+    var completing by remember { mutableStateOf(false) }
+    var wasRefreshing by remember { mutableStateOf(refreshing) }
+
+    // Elastic overshoot snap (0f -> 1f with bounce) on crossing >= 1f
+    val thresholdSnap = remember { Animatable(0f) }
+    // Smooth morph (0f = pull arrow, 1f = spinning arc)
+    val refreshMorph = remember { Animatable(if (refreshing) 1f else 0f) }
+    // Brief ~240ms completion checkmark + scale-out pulse (0f -> 1f)
+    val completionProgress = remember { Animatable(0f) }
+    // Draw-phase spinner angle read strictly inside Canvas (zero recompositions)
+    var spinAngle by remember { mutableFloatStateOf(0f) }
+
+    // 1. Threshold crossing detection, spring overshoot snap & threshold haptic
+    LaunchedEffect(Unit) {
+        var armed = true
+        snapshotFlow { currentFraction() }.collect { f ->
+            if (currentRefreshing) {
+                armed = false
+                if (thresholdSnap.targetValue != 1f) {
+                    launch {
+                        thresholdSnap.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                if (armed && f >= 1f) {
+                    armed = false
+                    performPullThresholdHaptic(view)
+                    launch {
+                        thresholdSnap.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
+                } else if (!armed && f < 0.85f) {
+                    armed = true
+                    if (thresholdSnap.targetValue != 0f) {
+                        launch {
+                            thresholdSnap.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Refresh trigger / completion transitions + confirmation haptics
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            completing = false
+            completionProgress.snapTo(0f)
+            if (!wasRefreshing) {
+                performRefreshTriggerHaptic(view)
+            }
+            wasRefreshing = true
+            refreshMorph.animateTo(1f, tween(durationMillis = 140, easing = FastOutSlowInEasing))
+        } else if (wasRefreshing) {
+            wasRefreshing = false
+            completing = true
+            performRefreshCompleteHaptic(view)
+            completionProgress.snapTo(0f)
+            completionProgress.animateTo(1f, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+            refreshMorph.snapTo(0f)
+            thresholdSnap.snapTo(0f)
+            completing = false
+        } else {
+            refreshMorph.snapTo(0f)
+        }
+    }
+
+    // 3. Lightweight monotonic spinner clock while refreshing (zero recompositions)
+    LaunchedEffect(refreshing) {
+        if (!refreshing) return@LaunchedEffect
+        var lastNanos = Long.MIN_VALUE
+        while (true) {
+            withFrameNanos { now ->
+                if (lastNanos != Long.MIN_VALUE) {
+                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    spinAngle = (spinAngle + dt * 420f) % 360f
+                }
+                lastNanos = now
+            }
+        }
+    }
+
+    if (!refreshing && !pulling && !completing) return
+
+    val density = LocalDensity.current
+    val strokePx = with(density) { 2.1.dp.toPx() }
+    val trackStrokePx = with(density) { 1.6.dp.toPx() }
+    val activeStroke = remember(strokePx) { Stroke(width = strokePx, cap = StrokeCap.Round) }
+    val trackStroke = remember(trackStrokePx) { Stroke(width = trackStrokePx, cap = StrokeCap.Round) }
+
+    val activeColor = MaterialTheme.colorScheme.onSurface
+    val trackColor = activeColor.copy(alpha = 0.16f)
+
     Box(
         modifier = modifier
             .layout { measurable, constraints ->
@@ -645,51 +1030,239 @@ private fun RefreshPuck(refreshing: Boolean, pullFraction: () -> Float, modifier
                 layout(placeable.width, 0) { placeable.place(0, 0) }
             }
             .fillMaxWidth()
-            .height(PUCK_REST + PUCK_SIZE + PUCK_OVERSHOOT + 12.dp)
+            .height(REFRESH_BAND_HEIGHT)
             .clipToBounds(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Box(
+        Canvas(
             modifier = Modifier
+                .size(REFRESH_GLYPH_SIZE)
                 .graphicsLayer {
-                    val f = currentFraction().coerceIn(0f, 2f)
-                    // Past the threshold the puck keeps following, but
-                    // reluctantly, like the list under it.
-                    val eased = if (f <= 1f) f else 1f + (f - 1f) * 0.35f
-                    translationY = travel * eased - PUCK_SIZE.toPx()
-                    alpha = (f * 3f).coerceAtMost(1f)
-                }
-                .shadow(6.dp, CircleShape)
-                .size(PUCK_SIZE)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
-            contentAlignment = Alignment.Center,
+                    val f = if (completing) 1f else currentFraction().coerceAtLeast(0f)
+                    val restPx = REFRESH_REST_Y.toPx()
+                    val overshootPx = REFRESH_OVERSHOOT_Y.toPx()
+                    val glyphPx = REFRESH_GLYPH_SIZE.toPx()
+
+                    // Emerge smoothly after the initial touch dead-zone into the revealed pocket
+                    val emerge = ((f - 0.10f) / 0.32f).coerceIn(0f, 1f)
+                    val yOffset = if (f <= 1f) {
+                        val eased = emerge * (1.12f - 0.12f * emerge)
+                        -glyphPx * 0.55f + (restPx + glyphPx * 0.55f) * eased
+                    } else {
+                        val extra = f - 1f
+                        restPx + overshootPx * (1f - 1f / (1f + extra * 0.75f))
+                    }
+                    translationY = yOffset
+
+                    val comp = if (completing) completionProgress.value else 0f
+                    val fadeOut = if (completing) {
+                        1f - ((comp - 0.58f) / 0.42f).coerceIn(0f, 1f)
+                    } else {
+                        1f
+                    }
+                    alpha = ((if (refreshing || completing) 1f else emerge) * fadeOut)
+                        .coerceIn(0f, 1f)
+
+                    // Subtle elastic pop at threshold snap and scale-out on completion
+                    val snapVal = thresholdSnap.value
+                    val snapOvershoot = (snapVal - 1f).coerceAtLeast(0f)
+                    val pullScale = if (!refreshing && !completing) {
+                        0.72f + 0.28f * emerge + snapOvershoot * 0.45f
+                    } else {
+                        1f
+                    }
+                    val compScale = if (completing) {
+                        val pop = if (comp < 0.35f) {
+                            0.90f + (comp / 0.35f) * 0.18f
+                        } else if (comp < 0.58f) {
+                            1.08f - ((comp - 0.35f) / 0.23f) * 0.08f
+                        } else {
+                            1.0f - ((comp - 0.58f) / 0.42f) * 0.28f
+                        }
+                        pop
+                    } else {
+                        1f
+                    }
+                    val finalScale = pullScale * compScale
+                    scaleX = finalScale
+                    scaleY = finalScale
+                },
         ) {
-            val indicatorModifier = Modifier.size(22.dp)
-            if (refreshing) {
-                CircularProgressIndicator(
-                    modifier = indicatorModifier,
-                    color = MaterialTheme.colorScheme.primary,
-                    strokeWidth = 2.5.dp,
-                    strokeCap = StrokeCap.Round,
+            val inset = strokePx * 1.25f
+            val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
+            val arcTopLeft = Offset(inset, inset)
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val radius = arcSize.width * 0.5f
+
+            if (completing) {
+                val comp = completionProgress.value
+                // Crisp full ring + progressive checkmark draw-in
+                drawArc(
+                    color = activeColor.copy(alpha = 0.26f),
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = trackStroke,
                 )
-            } else {
-                CircularProgressIndicator(
-                    progress = { (currentFraction() * 0.8f).coerceIn(0f, 0.8f) },
-                    modifier = indicatorModifier.graphicsLayer {
-                        rotationZ = currentFraction().coerceIn(0f, 2f) * 180f
-                    },
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = Color.Transparent,
-                    strokeWidth = 2.5.dp,
-                    strokeCap = StrokeCap.Round,
-                    gapSize = 0.dp,
+                val ringSweep = (comp / 0.35f).coerceIn(0f, 1f) * 360f
+                drawArc(
+                    color = activeColor,
+                    startAngle = -90f,
+                    sweepAngle = ringSweep,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = activeStroke,
                 )
+
+                // Two-segment checkmark (zero Path allocation)
+                val checkT = ((comp - 0.10f) / 0.44f).coerceIn(0f, 1f)
+                if (checkT > 0f) {
+                    val p0 = Offset(cx - radius * 0.42f, cy + radius * 0.02f)
+                    val p1 = Offset(cx - radius * 0.10f, cy + radius * 0.34f)
+                    val p2 = Offset(cx + radius * 0.46f, cy - radius * 0.28f)
+
+                    val leg1 = (checkT / 0.42f).coerceIn(0f, 1f)
+                    val leg1End = Offset(
+                        p0.x + (p1.x - p0.x) * leg1,
+                        p0.y + (p1.y - p0.y) * leg1,
+                    )
+                    drawLine(
+                        color = activeColor,
+                        start = p0,
+                        end = leg1End,
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round,
+                    )
+
+                    if (checkT > 0.42f) {
+                        val leg2 = ((checkT - 0.42f) / 0.58f).coerceIn(0f, 1f)
+                        val leg2End = Offset(
+                            p1.x + (p2.x - p1.x) * leg2,
+                            p1.y + (p2.y - p1.y) * leg2,
+                        )
+                        drawLine(
+                            color = activeColor,
+                            start = p1,
+                            end = leg2End,
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+                return@Canvas
+            }
+
+            val f = currentFraction().coerceAtLeast(0f)
+            val morph = refreshMorph.value
+            val clamped = f.coerceIn(0f, 1f)
+
+            // Subtle circular track
+            drawArc(
+                color = trackColor,
+                startAngle = -90f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = arcTopLeft,
+                size = arcSize,
+                style = trackStroke,
+            )
+
+            // Thin circular progress stroke -> morphs into rotating open arc while refreshing
+            val pullSweep = (clamped * 300f).coerceIn(0f, 300f)
+            val spinSweep = 250f + 35f * sin(spinAngle * (Math.PI.toFloat() / 180f))
+            val sweep = pullSweep + (spinSweep - pullSweep) * morph
+            val startAngle = -90f + morph * spinAngle + (1f - morph) * (f.coerceIn(0f, 1.8f) * 45f)
+
+            if (sweep > 1f) {
+                drawArc(
+                    color = activeColor,
+                    startAngle = startAngle,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = activeStroke,
+                )
+            }
+
+            // Crisp X-style arrow inside the ring: rotates 0° -> 180° with spring overshoot snap
+            val arrowAlpha = (1f - morph * 1.4f).coerceIn(0f, 1f)
+            if (arrowAlpha > 0.01f) {
+                val baseRot = clamped.pow(1.35f) * 140f
+                val snapRot = thresholdSnap.value * 40f
+                val totalRot = baseRot + snapRot
+                val arrowScale = 1f - morph * 0.35f
+                val stemHalf = radius * 0.42f
+                val wingX = radius * 0.30f
+                val wingY = radius * 0.14f
+                val arrowColor = activeColor.copy(alpha = arrowAlpha)
+
+                rotate(degrees = totalRot, pivot = Offset(cx, cy)) {
+                    scale(scale = arrowScale, pivot = Offset(cx, cy)) {
+                        // Stem (pointing downward at 0°, upward at 180°)
+                        drawLine(
+                            color = arrowColor,
+                            start = Offset(cx, cy - stemHalf),
+                            end = Offset(cx, cy + stemHalf),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
+                        )
+                        // Left chevron wing
+                        drawLine(
+                            color = arrowColor,
+                            start = Offset(cx - wingX, cy + wingY),
+                            end = Offset(cx, cy + stemHalf),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
+                        )
+                        // Right chevron wing
+                        drawLine(
+                            color = arrowColor,
+                            start = Offset(cx + wingX, cy + wingY),
+                            end = Offset(cx, cy + stemHalf),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-private val PUCK_SIZE = 40.dp
+private fun performPullThresholdHaptic(view: View) {
+    val constant = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            HapticFeedbackConstants.GESTURE_START
+        else ->
+            HapticFeedbackConstants.CLOCK_TICK
+    }
+    view.performHapticFeedback(constant)
+}
+
+private fun performRefreshTriggerHaptic(view: View) {
+    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}
+
+private fun performRefreshCompleteHaptic(view: View) {
+    val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        HapticFeedbackConstants.CONFIRM
+    } else {
+        HapticFeedbackConstants.KEYBOARD_TAP
+    }
+    view.performHapticFeedback(constant)
+}
+
+private val REFRESH_GLYPH_SIZE = 28.dp
+private val REFRESH_REST_Y = 14.dp
+private val REFRESH_OVERSHOOT_Y = 18.dp
+private val REFRESH_BAND_HEIGHT = 76.dp
 
 /**
  * The floating top controls' height — the back circle and the actions pill
@@ -704,12 +1277,6 @@ private val TOP_CONTROL_SIZE = 44.dp
  */
 private val ACTION_GAP = 10.dp
 private val ACTION_EDGE_INSET = 1.5.dp
-
-/** How far below the bar's edge the puck rests while a refresh runs. */
-private val PUCK_REST = 16.dp
-
-/** Headroom for the damped travel past the threshold. */
-private val PUCK_OVERSHOOT = 20.dp
 
 /**
  * The account photo's diameter.

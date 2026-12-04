@@ -1,10 +1,5 @@
 package com.abhishek.ame.music.ui.components
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,16 +19,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 
 /**
  * Grey stand-ins for content still on the wire, laid out to the same metrics as
@@ -41,7 +48,7 @@ import androidx.compose.ui.unit.dp
  */
 
 /** How long one highlight sweep takes to cross a placeholder. */
-private const val SHIMMER_PERIOD_MS = 1400
+private const val SHIMMER_PERIOD_MS = 1400L
 
 private val BlockShape = RoundedCornerShape(6.dp)
 private val LineShape = RoundedCornerShape(4.dp)
@@ -51,39 +58,121 @@ private val TitleWidths = listOf(0.68f, 0.46f, 0.58f, 0.74f, 0.52f)
 private val SubtitleWidths = listOf(0.34f, 0.44f, 0.27f, 0.38f, 0.31f)
 
 /**
+ * Single shared, reference-counted shimmer clock for every visible [ShimmerBox].
+ *
+ * Only one active placeholder drives the frame loop at a time, throttled to
+ * [MOTION_FRAME_GAP_MS] (~30 FPS). When all placeholders leave composition or
+ * [LocalPlayingBarsMotion] pauses, the driver unregisters and zero frame
+ * callbacks remain scheduled.
+ */
+private object SharedShimmerClock {
+    private val activeTokens = LinkedHashSet<Any>()
+    private var elapsedMs = 0L
+
+    var driver: Any? by mutableStateOf(null)
+        private set
+
+    private val _progress = mutableFloatStateOf(0f)
+    val progress: Float
+        get() = _progress.floatValue
+
+    fun register(token: Any) {
+        synchronized(this) {
+            activeTokens.add(token)
+            if (driver == null) {
+                driver = token
+            }
+        }
+    }
+
+    fun unregister(token: Any) {
+        synchronized(this) {
+            activeTokens.remove(token)
+            if (driver === token) {
+                driver = activeTokens.firstOrNull()
+            }
+        }
+    }
+
+    fun advance(deltaMs: Long) {
+        if (deltaMs <= 0L) return
+        elapsedMs = (elapsedMs + deltaMs) % SHIMMER_PERIOD_MS
+        _progress.floatValue = elapsedMs.toFloat() / SHIMMER_PERIOD_MS.toFloat()
+    }
+}
+
+/**
  * One placeholder block, with a highlight sweeping across it.
  *
- * The sweep is read inside the draw block rather than the composable body: a
- * screenful of these would otherwise recompose on every animation frame, and
- * all any of them needs per frame is a fresh gradient.
+ * Shares a single throttled sweep clock across all visible skeletons and caches
+ * its gradient [Brush] in [drawWithCache], reading [SharedShimmerClock.progress]
+ * strictly inside `onDrawBehind` for zero per-frame allocations and zero
+ * recompositions during animation.
  */
 @Composable
 fun ShimmerBox(modifier: Modifier = Modifier, shape: Shape = BlockShape) {
-    val base = MaterialTheme.colorScheme.surfaceVariant
-    val highlight = MaterialTheme.colorScheme.onSurfaceVariant
-        .copy(alpha = 0.16f)
-        .compositeOver(base)
-    val sweep = rememberInfiniteTransition(label = "skeleton").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(SHIMMER_PERIOD_MS, easing = LinearEasing)),
-        label = "sweep",
-    )
+    // Translucent surface tint rather than opaque surfaceVariant (#101010 in AMOLED)
+    // so skeletons softly let the Live Sky wallpaper shine through instead of punching
+    // flat black blocks over it.
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val base = onSurface.copy(alpha = 0.08f)
+    val shimmerPeak = onSurface.copy(alpha = 0.14f)
+
+    val running = LocalPlayingBarsMotion.current
+    val token = remember { Any() }
+
+    DisposableEffect(running) {
+        if (running) {
+            SharedShimmerClock.register(token)
+        }
+        onDispose {
+            SharedShimmerClock.unregister(token)
+        }
+    }
+
+    val isDriver = running && SharedShimmerClock.driver === token
+    LaunchedEffect(isDriver) {
+        if (!isDriver) return@LaunchedEffect
+        var lastNanos = Long.MIN_VALUE
+        while (true) {
+            withFrameNanos { now ->
+                if (lastNanos != Long.MIN_VALUE) {
+                    val deltaMs = ((now - lastNanos) / 1_000_000L).coerceIn(0L, 100L)
+                    SharedShimmerClock.advance(deltaMs)
+                }
+                lastNanos = now
+            }
+            delay(MOTION_FRAME_GAP_MS)
+        }
+    }
+
     Box(
         modifier
             .clip(shape)
             .drawWithCache {
-                // The band travels from fully off one edge to fully off the
-                // other, which leaves a beat of flat grey between passes rather
-                // than a highlight permanently parked somewhere on the block.
-                val band = size.width * 0.5f
-                val startX = -band + sweep.value * (size.width + band * 2)
+                if (size.width <= 0f || size.height <= 0f) {
+                    return@drawWithCache onDrawBehind {}
+                }
+                // Build and cache the gradient once per (size, base, shimmerPeak).
+                // Drawing Transparent -> shimmerPeak -> Transparent over translucent
+                // [base] avoids double-compositing alpha seams at the band edges.
+                val band = (size.width * 0.5f).coerceAtLeast(1f)
+                val travel = size.width + band * 2f
+                val bandSize = Size(band, size.height)
                 val brush = Brush.horizontalGradient(
-                    colors = listOf(base, highlight, base),
-                    startX = startX,
-                    endX = startX + band,
+                    colors = listOf(Color.Transparent, shimmerPeak, Color.Transparent),
+                    startX = 0f,
+                    endX = band,
                 )
-                onDrawBehind { drawRect(brush) }
+                onDrawBehind {
+                    drawRect(color = base)
+                    val offsetX = -band + SharedShimmerClock.progress * travel
+                    clipRect {
+                        translate(left = offsetX) {
+                            drawRect(brush = brush, size = bandSize)
+                        }
+                    }
+                }
             },
     )
 }

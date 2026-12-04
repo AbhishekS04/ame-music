@@ -15,6 +15,7 @@ import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
@@ -532,6 +533,12 @@ object Innertube {
             params?.let { put("params", it) }
         }
 
+    suspend fun browseBytes(browseId: String, params: String? = null): ByteArray =
+        postMusicRaw("browse") {
+            put("browseId", browseId)
+            params?.let { put("params", it) }
+        }
+
     /**
      * The next page of a paged browse response — playlists and library feeds
      * come back roughly 100 rows at a time. YouTube Music takes the token as
@@ -542,6 +549,13 @@ object Innertube {
         endpoint = "browse",
         // The web client passes the token in the body and the older query-string
         // form is still honoured; both are sent so either is enough.
+        query = mapOf("ctoken" to token, "continuation" to token, "type" to "next"),
+    ) {
+        put("continuation", token)
+    }
+
+    suspend fun browseContinuationBytes(token: String): ByteArray = postMusicRaw(
+        endpoint = "browse",
         query = mapOf("ctoken" to token, "continuation" to token, "type" to "next"),
     ) {
         put("continuation", token)
@@ -1112,13 +1126,13 @@ object Innertube {
 
     // ---- Request plumbing ---------------------------------------------------
 
-    private suspend fun postMusic(
+    private suspend fun postMusicRaw(
         endpoint: String,
         query: Map<String, String> = emptyMap(),
         /** The context's `gl`; null sends none. */
         region: String? = currentRegion,
         bodyExtras: JsonObjectBuilder.() -> Unit,
-    ): JsonObject {
+    ): ByteArray {
         // This is the common authenticated request path: Home, Library,
         // likes, playlists, account menus and all their continuations pass
         // through it. Waiting here makes restoration process-wide rather than
@@ -1126,7 +1140,7 @@ object Innertube {
         if (cookie != null) ensureSessionScope()
         val session = scope
         val clientVersion = webRemixVersion
-        val response = withRetry {
+        val bytes = withRetry {
             client.post("$MUSIC_BASE/$endpoint") {
                 contentType(ContentType.Application.Json)
                 parameter("prettyPrint", "false")
@@ -1175,15 +1189,24 @@ object Innertube {
                         bodyExtras()
                     },
                 )
-            }.body<JsonObject>()
+            }.bodyAsBytes()
         }
 
         if (visitorData == null) {
-            visitorData = response["responseContext"]?.jsonObject
-                ?.get("visitorData")?.jsonPrimitive?.content
+            PlatformInnertubeParser.extractVisitorData(bytes)?.let { visitorData = it }
         }
-        return response
+        return bytes
     }
+
+    private suspend fun postMusic(
+        endpoint: String,
+        query: Map<String, String> = emptyMap(),
+        /** The context's `gl`; null sends none. */
+        region: String? = currentRegion,
+        bodyExtras: JsonObjectBuilder.() -> Unit,
+    ): JsonObject = json.parseToJsonElement(
+        postMusicRaw(endpoint, query, region, bodyExtras).decodeToString(),
+    ).jsonObject
 
     /**
      * Like [postMusic] but deliberately strips the session cookie so YouTube

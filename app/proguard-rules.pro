@@ -50,6 +50,10 @@
 -keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
     private java.nio.ByteBuffer growOutputBuffer(androidx.media3.decoder.SimpleDecoderOutputBuffer, int);
 }
+# Rust cold-start Innertube JSON parser JNI bridge (libame_innertube.so).
+-keep class com.abhishek.ame.music.data.innertube.AndroidNativeParser {
+    native <methods>;
+}
 
 # ---- Serialization --------------------------------------------------------------
 # protobuf-lite reads its generated messages' fields reflectively.

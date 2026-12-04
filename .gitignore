@@ -36,6 +36,7 @@ local.properties.*
 **/.cxx/
 **/build/
 build/
+native/*/target/
 !gradle-wrapper.jar
 !gradle-wrapper.properties
 gradle-app.setting

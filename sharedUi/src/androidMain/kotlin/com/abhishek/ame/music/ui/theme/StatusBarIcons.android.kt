@@ -5,7 +5,11 @@ import android.os.Build
 import android.view.WindowManager
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -92,7 +96,10 @@ actual fun HideSystemBars(hidden: Boolean) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-actual fun stableStatusBarInsets(): WindowInsets = WindowInsets.statusBarsIgnoringVisibility
+actual fun stableStatusBarInsets(): WindowInsets =
+    WindowInsets.statusBarsIgnoringVisibility.union(
+        WindowInsets.displayCutout.only(WindowInsetsSides.Top),
+    )
 
 // Walks up the Compose view hierarchy to find a DialogWindowProvider (e.g. modal player) before falling back to Activity context.
 fun findWindow(view: android.view.View): android.view.Window? {

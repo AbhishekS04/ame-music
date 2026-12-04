@@ -273,8 +273,8 @@ fun GlassNavBar(
                 )
             }
         },
-        contentKey = remember(selectedIndex, tabs, contentColor) {
-            listOf(selectedIndex, tabs, contentColor)
+        contentKey = remember(selectedIndex, tabs, contentColor, showTabBarLabels) {
+            listOf(selectedIndex, tabs, contentColor, showTabBarLabels)
         },
     ) {
         tabs.forEachIndexed { index, tab ->
@@ -291,18 +291,20 @@ fun GlassNavBar(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
                         tint = tint,
-                        modifier = Modifier.size(TAB_ICON_SIZE),
+                        modifier = Modifier.size(if (showTabBarLabels) TAB_ICON_SIZE else 28.dp),
                     )
                 },
                 title = {
-                    Text(
-                        text = tab.label,
-                        style = tabLabelStyle(),
-                        color = tint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = TAB_ICON_LABEL_GAP),
-                    )
+                    if (showTabBarLabels) {
+                        Text(
+                            text = tab.label,
+                            style = tabLabelStyle(),
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = TAB_ICON_LABEL_GAP),
+                        )
+                    }
                 },
                 onClick = onClick,
             )

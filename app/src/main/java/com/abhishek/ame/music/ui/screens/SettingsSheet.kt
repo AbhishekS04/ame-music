@@ -16,6 +16,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -123,6 +126,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import kotlin.math.abs
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -174,10 +178,17 @@ import com.abhishek.ame.music.data.settings.AudioQuality
 import com.abhishek.ame.music.data.settings.DownloadQuality
 import com.abhishek.ame.music.data.settings.ThemeMode
 import com.abhishek.ame.music.data.settings.AppFont
+import com.abhishek.ame.music.data.settings.HomeThemeBackground
 import com.abhishek.ame.music.data.stats.Backup
 import com.abhishek.ame.music.playback.AudioCache
 import com.abhishek.ame.music.ui.player.fullBleedArtworkAvailable
+import com.abhishek.ame.music.ui.theme.AccentRed
+import com.abhishek.ame.music.ui.theme.DarkColors
+import com.abhishek.ame.music.ui.theme.LightColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 import java.util.Locale
 
@@ -247,7 +258,8 @@ fun SettingsScreen(
     val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
     val listenTogetherButton by AppSettings.showListenTogetherButton.collectAsStateWithLifecycle()
     val showTabBarLabels by AppSettings.showTabBarLabels.collectAsStateWithLifecycle()
-    val liveSkyHomeBackground by AppSettings.liveSkyHomeBackground.collectAsStateWithLifecycle()
+    val homeThemeBackground by AppSettings.homeThemeBackground.collectAsStateWithLifecycle()
+    val customHomeBackgroundPath by AppSettings.customHomeBackgroundPath.collectAsStateWithLifecycle()
     val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val liquidGlass by AppSettings.liquidGlass.collectAsStateWithLifecycle()
@@ -264,6 +276,7 @@ fun SettingsScreen(
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val translationLanguage by AppSettings.translationLanguage.collectAsStateWithLifecycle()
     val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
+    val pendingTheme by AppSettings.pendingThemeMode.collectAsStateWithLifecycle()
     val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
     val sessionId by AppSettings.audioSessionId.collectAsStateWithLifecycle()
     val outputPcmMode by AppSettings.outputPcmMode.collectAsStateWithLifecycle()
@@ -375,6 +388,19 @@ fun SettingsScreen(
             )
         }
         AppSettings.setLocalMusicFolderUri(folder.toString())
+    }
+    val customThemeImagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { pickedUri ->
+        if (pickedUri == null) return@rememberLauncherForActivityResult
+        backupScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                AppSettings.saveCustomHomeBackground(context, pickedUri)
+            }
+            if (saved == null) {
+                Toast.makeText(context, "Could not load selected image", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     /**
@@ -629,7 +655,15 @@ fun SettingsScreen(
             // The categories, each a page of its own — until there is a query,
             // when their rows answer here instead (below).
             if (!searching) {
-                SettingsCategoryList(onOpen = onOpenSection)
+                val themeSummary = when (homeThemeBackground) {
+                    HomeThemeBackground.LIVE_SKY -> "Live Sky · ${(pendingTheme ?: theme).localizedLabel()}"
+                    HomeThemeBackground.CUSTOM_IMAGE -> "Custom · ${(pendingTheme ?: theme).localizedLabel()}"
+                    HomeThemeBackground.DEFAULT -> (pendingTheme ?: theme).localizedLabel()
+                }
+                SettingsCategoryList(
+                    activeThemeLabel = themeSummary,
+                    onOpen = onOpenSection,
+                )
             }
         }
 
@@ -967,17 +1001,111 @@ fun SettingsScreen(
             com.abhishek.ame.music.ui.screens.glass.GlassPageContent(store = glassStore, backdrop = backdrop)
         }
 
-        if (shows(SettingsCategory.APPEARANCE)) SearchableSettingsGroup(search, header = stringResource(R.string.appearance)) {
+        if (shows(SettingsCategory.THEMES)) {
             val themeTitle = stringResource(R.string.theme)
-            row(themeTitle, "dark mode", "light mode") {
-                SettingsRow(icon = Icons.Rounded.Brightness4, title = themeTitle)
-                SegmentedControl(
-                    options = ThemeMode.entries.map { it.localizedLabel() },
-                    selectedIndex = ThemeMode.entries.indexOf(theme),
-                    onSelect = { AppSettings.setThemeMode(ThemeMode.entries[it]) },
-                    modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
-                )
+            val activateHomeBackground: (HomeThemeBackground) -> Unit = { selectedBg ->
+                when (selectedBg) {
+                    HomeThemeBackground.DEFAULT -> AppSettings.setHomeThemeBackground(HomeThemeBackground.DEFAULT)
+                    HomeThemeBackground.LIVE_SKY -> {
+                        AppSettings.setHomeThemeBackground(HomeThemeBackground.LIVE_SKY)
+                        val granted = AndroidSkyLocationProvider.hasLocationPermission(context)
+                        hasLocationPermission = granted
+                        if (!granted) {
+                            AppSettings.markLiveSkyLocationPrompted()
+                            locationPermissionLauncher.launch(AndroidSkyLocationProvider.PERMISSIONS)
+                        } else {
+                            AppSettings.requestLiveSkySync()
+                        }
+                    }
+                    HomeThemeBackground.CUSTOM_IMAGE -> {
+                        if (customHomeBackgroundPath != null) {
+                            AppSettings.setHomeThemeBackground(HomeThemeBackground.CUSTOM_IMAGE)
+                        } else {
+                            customThemeImagePicker.launch("image/*")
+                        }
+                    }
+                }
             }
+            SearchableSettingsGroup(
+                search,
+                header = "Home Background",
+                keepHeader = true,
+                topSpacing = 0.dp,
+                footer = when (homeThemeBackground) {
+                    HomeThemeBackground.DEFAULT -> "Standard solid theme background on Home."
+                    HomeThemeBackground.LIVE_SKY -> if (hasLocationPermission) {
+                        "Live Sky syncs with GPS location, weather & your local clock."
+                    } else {
+                        "Live Sky is synced to local clock · Enable location for live weather."
+                    }
+                    HomeThemeBackground.CUSTOM_IMAGE -> "Using your custom image behind the Home screen."
+                },
+            ) {
+                row(
+                    themeTitle,
+                    "home background",
+                    "live sky",
+                    "sky",
+                    "dither",
+                    "weather",
+                    "gps",
+                    "wallpaper",
+                    "custom image",
+                    "photo",
+                ) {
+                    HomeBackgroundSquareGrid(
+                        selected = homeThemeBackground,
+                        customImagePath = customHomeBackgroundPath,
+                        onSelect = activateHomeBackground,
+                    )
+                }
+                if (homeThemeBackground == HomeThemeBackground.LIVE_SKY && !hasLocationPermission) {
+                    row(themeTitle, "location", "weather", "gps", "live sky") {
+                        SettingsRow(
+                            icon = Icons.Rounded.NightsStay,
+                            title = "Enable Location for Live Weather",
+                            subtitle = "Use GPS for sunrise, sunset & weather updates",
+                            onClick = {
+                                AppSettings.markLiveSkyLocationPrompted()
+                                locationPermissionLauncher.launch(AndroidSkyLocationProvider.PERMISSIONS)
+                            },
+                        )
+                    }
+                }
+                if (customHomeBackgroundPath != null) {
+                    row(themeTitle, "change image", "custom", "wallpaper", "photo") {
+                        SettingsRow(
+                            icon = SfIcons.Add,
+                            title = "Change Custom Image",
+                            onClick = { customThemeImagePicker.launch("image/*") },
+                        )
+                    }
+                    row(themeTitle, "remove image", "clear custom", "reset background") {
+                        SettingsRow(
+                            icon = SfIcons.DeleteSweep,
+                            title = "Remove Custom Image",
+                            onClick = { AppSettings.clearCustomHomeBackground(context) },
+                        )
+                    }
+                }
+            }
+
+            SearchableSettingsGroup(
+                search,
+                header = "Appearance Mode",
+                keepHeader = true,
+                footer = stringResource(R.string.system) + " follows your device appearance automatically.",
+            ) {
+                row(themeTitle, "themes", "dark mode", "light mode", "amoled", "system", "appearance") {
+                    ThemeSquareGrid(
+                        selected = pendingTheme ?: theme,
+                        onSelect = AppSettings::requestThemeTransition,
+                    )
+                }
+            }
+        }
+
+        if (shows(SettingsCategory.APPEARANCE)) SearchableSettingsGroup(search, header = stringResource(R.string.appearance)) {
             val fontTitle = stringResource(R.string.font)
             row(fontTitle, "typeface", "sf pro", "legacy") {
                 SettingsRow(
@@ -1015,37 +1143,6 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { AppSettings.setShowTabBarLabels(!showTabBarLabels) },
-                )
-            }
-            row("Live Sky Home Background", "sky", "dither", "clock", "weather", "gps", "location", "background", "home", "clouds", "stars") {
-                val toggleLiveSky: (Boolean) -> Unit = { enabled ->
-                    AppSettings.setLiveSkyHomeBackground(enabled)
-                    if (enabled) {
-                        val granted = AndroidSkyLocationProvider.hasLocationPermission(context)
-                        hasLocationPermission = granted
-                        if (!granted) {
-                            AppSettings.markLiveSkyLocationPrompted()
-                            locationPermissionLauncher.launch(AndroidSkyLocationProvider.PERMISSIONS)
-                        } else {
-                            AppSettings.requestLiveSkySync()
-                        }
-                    }
-                }
-                SettingsRow(
-                    icon = Icons.Rounded.NightsStay,
-                    title = "Live Sky Background",
-                    subtitle = when {
-                        !liveSkyHomeBackground -> "Live GPS weather & clock-synced dithered sky on Home"
-                        hasLocationPermission -> "Syncing with GPS location, weather & local clock"
-                        else -> "Syncing with local clock · Enable location for live weather"
-                    },
-                    trailing = {
-                        IosSwitch(
-                            checked = liveSkyHomeBackground,
-                            onCheckedChange = toggleLiveSky,
-                        )
-                    },
-                    onClick = { toggleLiveSky(!liveSkyHomeBackground) },
                 )
             }
             val liquidGlassTitle = stringResource(R.string.liquid_glass)
@@ -2347,6 +2444,7 @@ private inline fun SearchableSettingsGroup(
     header: String? = null,
     footer: String? = null,
     topSpacing: Dp = 26.dp,
+    keepHeader: Boolean = false,
     content: @Composable SettingsGroupScope.() -> Unit,
 ) {
     val scope = SettingsGroupScope(search, header)
@@ -2355,7 +2453,7 @@ private inline fun SearchableSettingsGroup(
     // A category's page is titled by its large heading; the header over its
     // first card would only say the same word again. The card takes the
     // header's place, straight under the heading, as on Account's page.
-    val inPageHeader = header != null && search.inPage
+    val inPageHeader = header != null && search.inPage && !keepHeader
     SettingsGroup(
         header = header.takeUnless { inPageHeader },
         footer = footer,
@@ -2738,6 +2836,7 @@ enum class SettingsCategory(@param:StringRes val title: Int) {
     GLASS(R.string.liquid_glass),
     DOWNLOADS(R.string.downloads),
     PLAYBACK(R.string.playback),
+    THEMES(R.string.theme),
     APPEARANCE(R.string.appearance),
     PERFORMANCE(R.string.performance),
     LOCAL_MUSIC(R.string.local_music),
@@ -2754,6 +2853,7 @@ enum class SettingsCategory(@param:StringRes val title: Int) {
             GLASS -> SfIcons.AutoAwesome
             DOWNLOADS -> SfIcons.Download
             PLAYBACK -> SfIcons.PlayCircle
+            THEMES -> SfIcons.Gradient
             APPEARANCE -> SfIcons.Appearance
             PERFORMANCE -> SfIcons.Performance
             LOCAL_MUSIC -> SfIcons.LibraryMusic
@@ -2777,16 +2877,21 @@ enum class SettingsChoiceKind(@param:StringRes val title: Int) {
 
 /** The main page's list of categories: a glyph and a name each, and a chevron into it. */
 @Composable
-private fun SettingsCategoryList(onOpen: (SettingsCategory) -> Unit) {
+private fun SettingsCategoryList(
+    activeThemeLabel: String,
+    onOpen: (SettingsCategory) -> Unit,
+) {
     val updateAvailable by AppUpdateChecker.available.collectAsStateWithLifecycle()
     SettingsGroup {
         val rootCategories = remember { SettingsCategory.entries.filter { it != SettingsCategory.GLASS } }
         rootCategories.forEachIndexed { index, category ->
             if (index > 0) RowDivider()
             val badge = if (category == SettingsCategory.UPDATES && updateAvailable != null) "1" else null
-            val value = if (category == SettingsCategory.UPDATES && updateAvailable != null) {
-                "v${updateAvailable?.version}"
-            } else null
+            val value = when (category) {
+                SettingsCategory.UPDATES -> updateAvailable?.let { "v${it.version}" }
+                SettingsCategory.THEMES -> activeThemeLabel
+                else -> null
+            }
             SettingsRow(
                 icon = category.icon,
                 title = stringResource(category.title),
@@ -2794,6 +2899,391 @@ private fun SettingsCategoryList(onOpen: (SettingsCategory) -> Unit) {
                 badge = badge,
                 onClick = { onOpen(category) },
             )
+        }
+    }
+}
+
+@Composable
+private fun HomeBackgroundSquareGrid(
+    selected: HomeThemeBackground,
+    customImagePath: String?,
+    onSelect: (HomeThemeBackground) -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val items = HomeThemeBackground.entries
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        items.forEach { bgMode ->
+            val label = when (bgMode) {
+                HomeThemeBackground.DEFAULT -> "Default"
+                HomeThemeBackground.LIVE_SKY -> "Live Sky"
+                HomeThemeBackground.CUSTOM_IMAGE -> if (customImagePath != null) "Custom" else "Add Image"
+            }
+            SelectableThemeSquareTile(
+                label = label,
+                selected = bgMode == selected,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(bgMode)
+                },
+                modifier = Modifier.weight(1f),
+            ) {
+                HomeBackgroundSquarePreview(
+                    mode = bgMode,
+                    customImagePath = customImagePath,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeBackgroundSquarePreview(
+    mode: HomeThemeBackground,
+    customImagePath: String?,
+    modifier: Modifier = Modifier,
+) {
+    when (mode) {
+        HomeThemeBackground.DEFAULT -> ThemePreviewCanvas(
+            background = MaterialTheme.colorScheme.background,
+            card = MaterialTheme.colorScheme.surface,
+            headline = MaterialTheme.colorScheme.onBackground,
+            muted = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = modifier,
+        )
+        HomeThemeBackground.LIVE_SKY -> {
+            Box(
+                modifier = modifier.background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF1F3B6D),
+                            Color(0xFF4A78A8),
+                            Color(0xFFD88B52),
+                        ),
+                    ),
+                ),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 14.dp)
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(Color(0xFFFFF4C2), Color(0xFFFFB454), Color.Transparent),
+                            ),
+                        ),
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 9.dp, vertical = 9.dp)
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.34f)),
+                )
+            }
+        }
+        HomeThemeBackground.CUSTOM_IMAGE -> {
+            if (customImagePath != null) {
+                Box(modifier = modifier) {
+                    AsyncImage(
+                        model = File(customImagePath),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.14f)),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = modifier.background(MaterialTheme.colorScheme.surface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = SfIcons.Add,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeSquareGrid(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val rows = remember { ThemeMode.entries.chunked(3) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        rows.forEach { rowModes ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                rowModes.forEach { mode ->
+                    SelectableThemeSquareTile(
+                        label = mode.localizedLabel(),
+                        selected = mode == selected,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(mode)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        ThemeSquarePreview(mode = mode, modifier = Modifier.fillMaxSize())
+                    }
+                }
+                repeat(3 - rowModes.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectableThemeSquareTile(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    preview: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    val borderColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outline
+    }
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .clickable(onClick = onClick)
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = borderColor,
+                    shape = shape,
+                ),
+        ) {
+            preview()
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = SfIcons.Check,
+                        contentDescription = stringResource(R.string.selected),
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (selected) {
+                MaterialTheme.colorScheme.onBackground
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun ThemeSquarePreview(
+    mode: ThemeMode,
+    modifier: Modifier = Modifier,
+) {
+    when (mode) {
+        ThemeMode.SYSTEM -> {
+            Box(modifier = modifier) {
+                Row(Modifier.fillMaxSize()) {
+                    ThemePreviewHalf(
+                        background = LightColors.background,
+                        card = LightColors.surfaceVariant,
+                        bar = LightColors.primary,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                    )
+                    ThemePreviewHalf(
+                        background = Color(0xFF141417),
+                        card = DarkColors.surfaceVariant,
+                        bar = DarkColors.primary,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(AccentRed),
+                )
+            }
+        }
+        ThemeMode.LIGHT -> ThemePreviewCanvas(
+            background = LightColors.background,
+            card = LightColors.surfaceVariant,
+            headline = LightColors.primary,
+            muted = LightColors.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = modifier,
+        )
+        ThemeMode.DARK -> ThemePreviewCanvas(
+            background = Color(0xFF151518),
+            card = Color(0xFF232328),
+            headline = DarkColors.primary,
+            muted = DarkColors.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = modifier,
+        )
+        ThemeMode.AMOLED -> ThemePreviewCanvas(
+            background = Color.Black,
+            card = Color(0xFF101012),
+            headline = Color.White,
+            muted = Color.White.copy(alpha = 0.35f),
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun ThemePreviewHalf(
+    background: Color,
+    card: Color,
+    bar: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .background(background)
+            .padding(6.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth(0.75f)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(bar.copy(alpha = 0.85f)),
+        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(card),
+        )
+    }
+}
+
+@Composable
+private fun ThemePreviewCanvas(
+    background: Color,
+    card: Color,
+    headline: Color,
+    muted: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .background(background)
+            .padding(9.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(
+                Modifier
+                    .fillMaxWidth(0.58f)
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .background(headline.copy(alpha = 0.9f)),
+            )
+            Box(
+                Modifier
+                    .fillMaxWidth(0.38f)
+                    .height(3.dp)
+                    .clip(CircleShape)
+                    .background(muted),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(card)
+                .padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(14.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(AccentRed),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    Modifier
+                        .width(26.dp)
+                        .height(3.5.dp)
+                        .clip(CircleShape)
+                        .background(headline.copy(alpha = 0.8f)),
+                )
+                Box(
+                    Modifier
+                        .width(18.dp)
+                        .height(2.5.dp)
+                        .clip(CircleShape)
+                        .background(muted),
+                )
+            }
         }
     }
 }

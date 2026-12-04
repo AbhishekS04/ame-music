@@ -1,15 +1,13 @@
 package com.abhishek.ame.music.ui.components
 
 import android.media.AudioFormat
-import android.provider.Settings
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
@@ -21,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -32,28 +31,29 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -69,13 +69,23 @@ import com.abhishek.ame.music.playback.audio.bitperfect.BitPerfectOutput
 import com.abhishek.ame.music.playback.dsd.DsdFilter
 import com.abhishek.ame.music.playback.dsd.DsdFormat
 import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
+import kotlin.math.roundToInt
 
-private val PIPELINE_ICON_TINT = Color.White.copy(alpha = 0.6f)
+private val PIPELINE_RAIL_X = 20.dp
+private val PIPELINE_RAIL_INDENT = 8.dp
+private val PIPELINE_CONTENT_START = 48.dp
+private val PIPELINE_STAGE_DEPTHS = intArrayOf(0, 1, 1, 1, 0)
+private val PIPELINE_STAGE_IDS = listOf("track", "decoder", "resampler", "dsp", "output")
 
 /**
  * Whether decoded samples are reaching the output unaltered, and what is
@@ -158,67 +168,220 @@ fun AudioPipelineDialog(
     val spatialAudio by AppSettings.spatialAudio.collectAsStateWithLifecycle()
     val loudnessNormalization by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()
 
-    val context = LocalContext.current
     val density = LocalDensity.current
-    val isReducedMotion = remember(context) {
-        try {
-            val resolver = context.contentResolver
-            val animScale = Settings.Global.getFloat(
-                resolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1.0f,
-            )
-            animScale == 0f
-        } catch (_: Exception) {
-            false
+    val scope = rememberCoroutineScope()
+    val isReducedMotion = rememberReducedMotion()
+    val scrollState = rememberScrollState()
+    val tocState = rememberRailTocState(scrollState)
+
+    val railXPx = with(density) { PIPELINE_RAIL_X.toPx() }
+    val indentPx = with(density) { PIPELINE_RAIL_INDENT.toPx() }
+    val offsetPx = with(density) { 48.dp.toPx() }
+    val turnSlackPx = with(density) { RAIL_TURN_SLACK.toPx() }
+    val planeHolePx = with(density) { RAIL_PLANE_HOLE.toPx() }
+    val nodeHolePx = with(density) { RAIL_NODE_HOLE.toPx() }
+    val planeSizePx = with(density) { RAIL_PLANE_SIZE.toPx() }
+
+    val rowCenters = remember { mutableStateListOf(0f, 0f, 0f, 0f, 0f) }
+    val rowsMeasuredMask = remember { mutableStateListOf(false, false, false, false, false) }
+    val allRowsMeasured by remember {
+        derivedStateOf { rowsMeasuredMask.all { it } }
+    }
+
+    val polyline by remember(railXPx, indentPx) {
+        derivedStateOf {
+            if (!allRowsMeasured) return@derivedStateOf null
+            val nodes = PIPELINE_STAGE_DEPTHS.mapIndexed { i, depth ->
+                Offset(x = railXPx + depth * indentPx, y = rowCenters[i])
+            }
+            PolylinePath.fromNodes(nodes)
         }
     }
 
-    val isSignalActive = isPlaying && !isReducedMotion
+    val distanceAnim = remember { Animatable(0f) }
+    val headingAnim = remember { Animatable(180f) }
 
-    val flowAlpha by animateFloatAsState(
-        targetValue = if (isSignalActive) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = if (isSignalActive) 450 else 320,
-            easing = if (isSignalActive) LinearOutSlowInEasing else FastOutLinearInEasing,
-        ),
-        label = "pipelineFlowAlpha",
-    )
+    var placed by remember { mutableStateOf(false) }
+    var facing by remember { mutableIntStateOf(1) }
+    var turnFrom by remember { mutableFloatStateOf(0f) }
+    var headingTarget by remember { mutableFloatStateOf(180f) }
 
-    var pulseProgress by remember { mutableFloatStateOf(0f) }
+    var autoFlowStage by remember { mutableIntStateOf(0) }
+    var userScrolled by remember { mutableStateOf(false) }
 
-    LaunchedEffect(isSignalActive) {
-        if (!isSignalActive) {
-            pulseProgress = 0f
-            return@LaunchedEffect
-        }
-        pulseProgress = 0f
-        val anim = Animatable(0f)
-        while (isActive) {
-            anim.snapTo(0f)
-            anim.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = 2400,
-                    easing = LinearEasing,
-                ),
-            ) {
-                pulseProgress = value
+    LaunchedEffect(scrollState.interactionSource) {
+        scrollState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                tocState.pinnedIndex = null
+                userScrolled = true
             }
         }
     }
 
-    var columnCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val stageCenters = remember { mutableStateMapOf<Int, Offset>() }
-    val interactionRadiusPx = with(density) { 24.dp.toPx() }
+    // While audio is playing and the user isn't pinning/scrolling manually, cycle the
+    // RailToc paper plane through the 5 signal stages using the exact spring + turn physics.
+    LaunchedEffect(isPlaying, isReducedMotion, tocState.pinnedIndex, userScrolled) {
+        if (!isPlaying || isReducedMotion || tocState.pinnedIndex != null || userScrolled) {
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            delay(if (autoFlowStage == 4) 950L else 680L)
+            autoFlowStage = (autoFlowStage + 1) % PIPELINE_STAGE_IDS.size
+        }
+    }
 
-    val stageActivation: (Int) -> Float = { idx ->
-        calculateStageActivation(idx, pulseProgress, flowAlpha, stageCenters, interactionRadiusPx)
+    val targetDistance by remember(polyline, offsetPx, isPlaying, isReducedMotion) {
+        derivedStateOf {
+            val geom = polyline ?: return@derivedStateOf null
+            val nodeLengths = geom.nodeLengths
+            if (nodeLengths.isEmpty()) return@derivedStateOf null
+
+            val pinned = tocState.pinnedIndex
+            if (pinned != null) {
+                return@derivedStateOf nodeLengths.getOrElse(pinned) { nodeLengths.first() }
+            }
+
+            if (isPlaying && !isReducedMotion && !userScrolled) {
+                return@derivedStateOf nodeLengths.getOrElse(autoFlowStage) { nodeLengths.first() }
+            }
+
+            val scrollTop = scrollState.value.toFloat()
+            val viewHeight = tocState.viewportHeight
+            val remaining = (scrollState.maxValue - scrollState.value)
+                .coerceAtLeast(0)
+                .toFloat()
+            val line = min(offsetPx, scrollTop)
+            val anchor = line + max(0f, viewHeight - line - remaining)
+
+            val tops = PIPELINE_STAGE_IDS.map { id ->
+                val contentY = tocState.getSectionContentY(id)
+                if (contentY != null) contentY - scrollTop else Float.POSITIVE_INFINITY
+            }
+
+            val index = tops.indexOfLast { it <= anchor }
+            when {
+                index == -1 -> nodeLengths.first()
+                index == nodeLengths.lastIndex -> nodeLengths.last()
+                else -> {
+                    val span = tops[index + 1] - tops[index]
+                    val progress = if (span > 0f) {
+                        ((anchor - tops[index]) / span).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    nodeLengths[index] + progress * (nodeLengths[index + 1] - nodeLengths[index])
+                }
+            }
+        }
     }
-    val onStageIconPositioned: (Int, Offset) -> Unit = { idx, center ->
-        // Reported on every layout pass; only a real move should redraw.
-        if (stageCenters[idx] != center) stageCenters[idx] = center
+
+    LaunchedEffect(polyline, isReducedMotion) {
+        var travelJob: Job? = null
+        snapshotFlow { targetDistance }.collect { next ->
+            val geom = polyline ?: return@collect
+            if (next == null || geom.totalLength <= 0f) return@collect
+
+            if ((next - turnFrom) * facing > 0f) {
+                turnFrom = next
+            } else if (abs(next - turnFrom) > turnSlackPx) {
+                facing = -facing
+                turnFrom = next
+            }
+
+            if (!placed) {
+                placed = true
+                distanceAnim.snapTo(next)
+                val behind = geom.pointAt((next - 1f).coerceAtLeast(0f))
+                val ahead = geom.pointAt((next + 1f).coerceAtMost(geom.totalLength))
+                val initialAngle = Math.toDegrees(
+                    atan2((ahead.y - behind.y).toDouble(), (ahead.x - behind.x).toDouble()),
+                ).toFloat() + 90f + if (facing < 0) 180f else 0f
+                headingTarget = initialAngle
+                headingAnim.snapTo(initialAngle)
+            } else {
+                travelJob?.cancel()
+                travelJob = launch {
+                    if (isReducedMotion) {
+                        distanceAnim.snapTo(next)
+                    } else {
+                        distanceAnim.animateTo(next, RAIL_TRAVEL_SPRING)
+                    }
+                }
+            }
+        }
     }
+
+    LaunchedEffect(polyline, isReducedMotion) {
+        var turnJob: Job? = null
+        snapshotFlow { distanceAnim.value to facing }.collect { (l, currentFacing) ->
+            val geom = polyline ?: return@collect
+            if (!placed || geom.totalLength <= 0f) return@collect
+
+            val behind = geom.pointAt((l - 1f).coerceAtLeast(0f))
+            val ahead = geom.pointAt((l + 1f).coerceAtMost(geom.totalLength))
+            val rawAngle = Math.toDegrees(
+                atan2((ahead.y - behind.y).toDouble(), (ahead.x - behind.x).toDouble()),
+            ).toFloat() + 90f + if (currentFacing < 0) 180f else 0f
+
+            val unwrapped = rawAngle + 360f * round((headingTarget - rawAngle) / 360f)
+            if (abs(unwrapped - headingTarget) > 0.05f) {
+                headingTarget = unwrapped
+                turnJob?.cancel()
+                turnJob = launch {
+                    if (isReducedMotion) {
+                        headingAnim.snapTo(unwrapped)
+                    } else {
+                        headingAnim.animateTo(unwrapped, RAIL_TURN_SPRING)
+                    }
+                }
+            }
+        }
+    }
+
+    val reached by remember(polyline) {
+        derivedStateOf {
+            val geom = polyline ?: return@derivedStateOf 1
+            geom.nodeLengths.count { it <= distanceAnim.value + 0.5f }.coerceAtLeast(1)
+        }
+    }
+    val activeStageIndex = (reached - 1).coerceIn(0, PIPELINE_STAGE_IDS.lastIndex)
+
+    var columnCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val onStageHeaderPositioned: (Int, Float) -> Unit = { idx, centerY ->
+        if (abs(rowCenters[idx] - centerY) > 0.5f) {
+            rowCenters[idx] = centerY
+        }
+        if (!rowsMeasuredMask[idx]) {
+            rowsMeasuredMask[idx] = true
+        }
+    }
+    val onStageSelected: (Int) -> Unit = { idx ->
+        tocState.pinnedIndex = if (tocState.pinnedIndex == idx && isPlaying && !isReducedMotion) {
+            userScrolled = false
+            null
+        } else {
+            idx
+        }
+        val contentY = tocState.getSectionContentY(PIPELINE_STAGE_IDS[idx])
+        if (contentY != null) {
+            val targetScroll = (contentY - offsetPx)
+                .roundToInt()
+                .coerceIn(0, scrollState.maxValue)
+            scope.launch {
+                if (isReducedMotion) {
+                    scrollState.scrollTo(targetScroll)
+                } else {
+                    scrollState.animateScrollTo(targetScroll)
+                }
+            }
+        }
+    }
+
+    val foregroundColor = Color.White
+    val railColor = remember { lerp(Color(0xFF131315), Color.White, 0.55f) }
+    val layerPaint = remember { Paint() }
+    val filledSubPath = remember { Path() }
+    val planePath = remember(planeSizePx) { buildPlanePath(planeSizePx) }
 
     AudioPopupCard(
         hazeState = hazeState,
@@ -227,18 +390,9 @@ fun AudioPipelineDialog(
         doneLabel = stringResource(R.string.done),
         onDismiss = onDismiss,
         modifier = modifier,
+        scrollState = scrollState,
+        tocState = tocState,
     ) {
-        // The signal flow redraws every frame while playing. On its own
-        // layer, each frame re-records just these lines rather than every
-        // stage row and the frosted card they sit on.
-        Spacer(
-            Modifier
-                .matchParentSize()
-                .graphicsLayer {}
-                .drawBehind {
-                    drawSignalFlow(stageCenters, flowAlpha, pulseProgress, interactionRadiusPx)
-                },
-        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -278,11 +432,14 @@ fun AudioPipelineDialog(
             PipelineRule()
             PipelineSection(
                 stageIndex = 0,
+                stageId = PIPELINE_STAGE_IDS[0],
                 icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
                 title = stringResource(R.string.pipeline_track_info),
+                tocState = tocState,
                 columnCoordinates = columnCoordinates,
-                stageActivationProvider = stageActivation,
-                onStageIconPositioned = onStageIconPositioned,
+                isActive = activeStageIndex == 0,
+                onStageHeaderPositioned = onStageHeaderPositioned,
+                onSelect = onStageSelected,
             ) {
                 PipelineRow(stringResource(R.string.pipeline_source), sourceName)
                 PipelineRow(stringResource(R.string.pipeline_format), format)
@@ -303,11 +460,14 @@ fun AudioPipelineDialog(
             PipelineRule()
             PipelineSection(
                 stageIndex = 1,
+                stageId = PIPELINE_STAGE_IDS[1],
                 icon = Icons.Rounded.Memory,
                 title = stringResource(R.string.pipeline_decoder),
+                tocState = tocState,
                 columnCoordinates = columnCoordinates,
-                stageActivationProvider = stageActivation,
-                onStageIconPositioned = onStageIconPositioned,
+                isActive = activeStageIndex == 1,
+                onStageHeaderPositioned = onStageHeaderPositioned,
+                onSelect = onStageSelected,
             ) {
                 PipelineRow(stringResource(R.string.pipeline_decoder_name), decoderName)
                 outputStatus.decoderOutputEncoding?.let {
@@ -355,11 +515,14 @@ fun AudioPipelineDialog(
             PipelineRule()
             PipelineSection(
                 stageIndex = 2,
+                stageId = PIPELINE_STAGE_IDS[2],
                 icon = Icons.Rounded.Tune,
                 title = if (dsdRateHz != null) "DSD to PCM" else stringResource(R.string.pipeline_resampler),
+                tocState = tocState,
                 columnCoordinates = columnCoordinates,
-                stageActivationProvider = stageActivation,
-                onStageIconPositioned = onStageIconPositioned,
+                isActive = activeStageIndex == 2,
+                onStageHeaderPositioned = onStageHeaderPositioned,
+                onSelect = onStageSelected,
             ) {
                 PipelineRow(stringResource(R.string.pipeline_io_rate), ioRateText)
                 PipelineRow(stringResource(R.string.pipeline_type), resamplerType)
@@ -413,11 +576,14 @@ fun AudioPipelineDialog(
             PipelineRule()
             PipelineSection(
                 stageIndex = 3,
+                stageId = PIPELINE_STAGE_IDS[3],
                 icon = Icons.Rounded.GraphicEq,
                 title = stringResource(R.string.pipeline_dsp),
+                tocState = tocState,
                 columnCoordinates = columnCoordinates,
-                stageActivationProvider = stageActivation,
-                onStageIconPositioned = onStageIconPositioned,
+                isActive = activeStageIndex == 3,
+                onStageHeaderPositioned = onStageHeaderPositioned,
+                onSelect = onStageSelected,
             ) {
                 PipelineRow(stringResource(R.string.pipeline_pcm_format), pcmFormat)
                 PipelineRow(stringResource(R.string.pipeline_sample_rate), dspRateText)
@@ -467,11 +633,14 @@ fun AudioPipelineDialog(
             PipelineRule()
             PipelineSection(
                 stageIndex = 4,
+                stageId = PIPELINE_STAGE_IDS[4],
                 icon = Icons.AutoMirrored.Rounded.VolumeUp,
                 title = stringResource(R.string.pipeline_output_device),
+                tocState = tocState,
                 columnCoordinates = columnCoordinates,
-                stageActivationProvider = stageActivation,
-                onStageIconPositioned = onStageIconPositioned,
+                isActive = activeStageIndex == 4,
+                onStageHeaderPositioned = onStageHeaderPositioned,
+                onSelect = onStageSelected,
             ) {
                 PipelineRow(stringResource(R.string.pipeline_device_name), deviceName)
                 PipelineRow("Route", outputStatus.routeKind.name)
@@ -540,327 +709,103 @@ fun AudioPipelineDialog(
                 }
             }
         }
-    }
-}
 
-/** The signal bus, the travelling pulse and the node rings behind the five stage icons. */
-private fun DrawScope.drawSignalFlow(
-    stageCenters: Map<Int, Offset>,
-    flowAlpha: Float,
-    pulseProgress: Float,
-    interactionRadiusPx: Float,
-) {
-    if (stageCenters.size < 5) return
-
-    val p0 = stageCenters[0] ?: return
-    val p1 = stageCenters[1] ?: return
-    val p2 = stageCenters[2] ?: return
-    val p3 = stageCenters[3] ?: return
-    val p4 = stageCenters[4] ?: return
-
-    val xCenter = p0.x
-    val y0 = p0.y
-    val y4 = p4.y
-    val totalHeight = y4 - y0
-    if (totalHeight <= 0f) return
-
-    val currentFlowAlpha = flowAlpha
-    val currentProgress = pulseProgress
-    val stagePoints = listOf(p0, p1, p2, p3, p4)
-    val nodeRadius = 11.5.dp.toPx()
-
-    // 1. Static Node-to-Node Signal Bus Segments (~2.dp, butt caps at node rims)
-    val busAlpha = if (currentFlowAlpha > 0f) 0.22f + 0.06f * currentFlowAlpha else 0.18f
-    val busStroke = 2.dp.toPx()
-
-    for (i in 0 until stagePoints.size - 1) {
-        val yStart = stagePoints[i].y + nodeRadius
-        val yEnd = stagePoints[i + 1].y - nodeRadius
-        if (yEnd > yStart) {
-            drawLine(
-                color = Color.White.copy(alpha = busAlpha),
-                start = Offset(xCenter, yStart),
-                end = Offset(xCenter, yEnd),
-                strokeWidth = busStroke,
-                cap = StrokeCap.Butt,
-            )
-
-            // Subtle ambient under-glow along the bus when powered
-            if (currentFlowAlpha > 0f) {
-                drawLine(
-                    color = Color.White.copy(alpha = 0.05f * currentFlowAlpha),
-                    start = Offset(xCenter, yStart),
-                    end = Offset(xCenter, yEnd),
-                    strokeWidth = 4.5.dp.toPx(),
-                    cap = StrokeCap.Butt,
+        val geom = polyline
+        if (geom != null && geom.totalLength > 0f) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                drawRailTocOverlay(
+                    geom = geom,
+                    currentDist = distanceAnim.value,
+                    headingDeg = headingAnim.value,
+                    reached = reached,
+                    foregroundColor = foregroundColor,
+                    railColor = railColor,
+                    layerPaint = layerPaint,
+                    filledSubPath = filledSubPath,
+                    planePath = planePath,
+                    nodeHolePx = nodeHolePx,
+                    planeHolePx = planeHolePx,
+                    planeSizePx = planeSizePx,
                 )
             }
         }
     }
-
-    // 2. Dynamic Travelling Signal Pulse along Segments (When Playing)
-    if (currentFlowAlpha > 0f && currentProgress <= 0.95f) {
-        val pulseVisibility = if (currentProgress <= 0.85f) {
-            1f
-        } else {
-            (1f - (currentProgress - 0.85f) / 0.10f).coerceIn(0f, 1f)
-        } * currentFlowAlpha
-
-        if (pulseVisibility > 0.01f) {
-            val s = (currentProgress / 0.85f).coerceIn(0f, 1f)
-            val yPulse = y0 + s * totalHeight
-
-            val tailLength = 38.dp.toPx()
-            val leadLength = 8.dp.toPx()
-
-            for (i in 0 until stagePoints.size - 1) {
-                val yStart = stagePoints[i].y + nodeRadius
-                val yEnd = stagePoints[i + 1].y - nodeRadius
-                if (yEnd <= yStart) continue
-
-                val pStart = max(yStart, yPulse - tailLength)
-                val pEnd = min(yEnd, yPulse + leadLength)
-
-                if (pEnd > pStart) {
-                    // A. Soft Halo Line along Segment
-                    val haloBrush = Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.60f to Color.White.copy(alpha = 0.14f * pulseVisibility),
-                            0.88f to Color.White.copy(alpha = 0.28f * pulseVisibility),
-                            1.0f to Color.Transparent,
-                        ),
-                        startY = yPulse - tailLength,
-                        endY = yPulse + leadLength,
-                    )
-                    drawLine(
-                        brush = haloBrush,
-                        start = Offset(xCenter, pStart),
-                        end = Offset(xCenter, pEnd),
-                        strokeWidth = 6.dp.toPx(),
-                        cap = StrokeCap.Butt,
-                    )
-
-                    // B. Brilliant Core Energy Line along Segment
-                    val coreBrush = Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.50f to Color.White.copy(alpha = 0.45f * pulseVisibility),
-                            0.86f to Color.White.copy(alpha = 0.98f * pulseVisibility),
-                            1.0f to Color.Transparent,
-                        ),
-                        startY = yPulse - tailLength,
-                        endY = yPulse + leadLength,
-                    )
-                    drawLine(
-                        brush = coreBrush,
-                        start = Offset(xCenter, pStart),
-                        end = Offset(xCenter, pEnd),
-                        strokeWidth = 2.25.dp.toPx(),
-                        cap = StrokeCap.Butt,
-                    )
-
-                    // C. Leading Micro-Photon Pip (when pulse head is on this segment)
-                    if (yPulse in yStart..yEnd) {
-                        val headCenter = Offset(xCenter, yPulse)
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.35f * pulseVisibility),
-                                    Color.Transparent,
-                                ),
-                                center = headCenter,
-                                radius = 7.dp.toPx(),
-                            ),
-                            radius = 7.dp.toPx(),
-                            center = headCenter,
-                        )
-                        drawCircle(
-                            color = Color.White.copy(alpha = 0.98f * pulseVisibility),
-                            radius = 1.75.dp.toPx(),
-                            center = headCenter,
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Precision Node Anchors & White Outline Glow at Each Stage
-    for (i in stagePoints.indices) {
-        val stageCenter = Offset(xCenter, stagePoints[i].y)
-        val act = calculateStageActivation(i, currentProgress, currentFlowAlpha, stageCenters, interactionRadiusPx)
-
-        // A. Dark Backing Base (Seamless with card, guarantees zero bleed into icon interior)
-        drawCircle(
-            color = Color(0xFF131315),
-            radius = nodeRadius,
-            center = stageCenter,
-        )
-
-        // B. Subtle White Ambient Halo (Restrained when idle, blooms gently when active)
-        val haloAlpha = 0.10f + 0.24f * act * currentFlowAlpha
-        drawCircle(
-            brush = Brush.radialGradient(
-                colorStops = arrayOf(
-                    0.0f to Color.White.copy(alpha = haloAlpha * 0.40f),
-                    0.45f to Color.White.copy(alpha = haloAlpha),
-                    1.0f to Color.Transparent,
-                ),
-                center = stageCenter,
-                radius = nodeRadius + 5.dp.toPx(),
-            ),
-            radius = nodeRadius + 5.dp.toPx(),
-            center = stageCenter,
-        )
-
-        // C. Active Outer Luminous Flare Ring (When pulse arrives)
-        if (currentFlowAlpha > 0f && act > 0.02f) {
-            drawCircle(
-                color = Color.White.copy(alpha = 0.20f * act * currentFlowAlpha),
-                radius = nodeRadius + 1.2.dp.toPx(),
-                center = stageCenter,
-                style = Stroke(width = 2.dp.toPx()),
-            )
-        }
-
-        // D. Precision White Outline Micro-Ring (Crisp hardware boundary)
-        val ringAlpha = (0.35f + 0.55f * act * currentFlowAlpha).coerceIn(0f, 1f)
-        drawCircle(
-            color = Color.White.copy(alpha = ringAlpha),
-            radius = nodeRadius,
-            center = stageCenter,
-            style = Stroke(width = 1.dp.toPx()),
-        )
-
-        // E. High-Luminance Core Edge (When peak active)
-        if (currentFlowAlpha > 0f && act > 0.05f) {
-            drawCircle(
-                color = Color.White.copy(alpha = 0.60f * act * currentFlowAlpha),
-                radius = nodeRadius,
-                center = stageCenter,
-                style = Stroke(width = 1.5.dp.toPx()),
-            )
-        }
-    }
 }
 
-private fun calculateStageActivation(
-    stageIndex: Int,
-    progress: Float,
-    flowAlpha: Float,
-    stageCenters: Map<Int, Offset>,
-    interactionRadiusPx: Float,
-): Float {
-    if (flowAlpha <= 0.001f || stageCenters.size < 5) return 0f
-    val p0 = stageCenters[0] ?: return 0f
-    val p4 = stageCenters[4] ?: return 0f
-    val totalHeight = p4.y - p0.y
-    if (totalHeight <= 0f) return 0f
-
-    val targetY = stageCenters[stageIndex]?.y ?: return 0f
-
-    val yPulse = if (progress <= 0.85f) {
-        val s = (progress / 0.85f).coerceIn(0f, 1f)
-        p0.y + s * totalHeight
-    } else {
-        p4.y
-    }
-
-    val dy = abs(yPulse - targetY)
-    if (dy > interactionRadiusPx) return 0f
-
-    val p = 1f - (dy / interactionRadiusPx)
-    val raw = (0.5f - 0.5f * kotlin.math.cos(p * Math.PI.toFloat())).coerceIn(0f, 1f)
-
-    val absorption = if (stageIndex == 4 && progress > 0.85f) {
-        if (progress >= 0.95f) 0f else 1f - ((progress - 0.85f) / 0.10f)
-    } else 1f
-
-    return (raw * absorption * flowAlpha).coerceIn(0f, 1f)
-}
-
-/** One pipeline stage: an icon, its title, and the label/value rows under it. */
+/** One pipeline stage: header icon + title aligned past the rail lane, and telemetry rows below. */
 @Composable
 private fun PipelineSection(
     stageIndex: Int,
+    stageId: String,
     icon: ImageVector,
     title: String,
+    tocState: RailTocState,
     columnCoordinates: LayoutCoordinates?,
-    stageActivationProvider: (Int) -> Float,
-    onStageIconPositioned: (Int, Offset) -> Unit,
+    isActive: Boolean,
+    onStageHeaderPositioned: (Int, Float) -> Unit,
+    onSelect: (Int) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    var iconCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var headerCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val titleColor by animateColorAsState(
+        targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.62f),
+        animationSpec = tween(200),
+        label = "pipelineStageTitleColor",
+    )
+    val iconColor by animateColorAsState(
+        targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.72f),
+        animationSpec = tween(200),
+        label = "pipelineStageIconColor",
+    )
 
     fun reportCenter(child: LayoutCoordinates?, parent: LayoutCoordinates?) {
         if (child == null || parent == null || !child.isAttached || !parent.isAttached) return
         val center = parent.localPositionOf(
             child,
-            Offset(child.size.width / 2f, child.size.height / 2f),
+            Offset(0f, child.size.height / 2f),
         )
-        onStageIconPositioned(stageIndex, center)
+        onStageHeaderPositioned(stageIndex, center.y)
     }
 
-    // Covers the first pass, when the column may not have reported yet.
-    LaunchedEffect(iconCoordinates, columnCoordinates) {
-        reportCenter(iconCoordinates, columnCoordinates)
+    LaunchedEffect(headerCoordinates, columnCoordinates) {
+        reportCenter(headerCoordinates, columnCoordinates)
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 14.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+            .railTocSection(tocState, stageId)
+            .padding(start = PIPELINE_CONTENT_START, end = 16.dp, top = 12.dp, bottom = 12.dp),
     ) {
-        // Left Column: Dedicated Icon / Signal Node lane (icon size strictly preserved at 15dp)
-        Box(
-            modifier = Modifier.size(24.dp),
-            contentAlignment = Alignment.Center,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    headerCoordinates = coords
+                    reportCenter(coords, columnCoordinates)
+                }
+                .clickable(role = Role.Button) { onSelect(stageIndex) },
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier
-                    .size(15.dp)
-                    .onGloballyPositioned { coords ->
-                        iconCoordinates = coords
-                        // The coordinates object never changes, so the effect
-                        // above only runs once. A section growing when stats
-                        // arrive moves every icon below it; track that here.
-                        reportCenter(coords, columnCoordinates)
-                    }
-                    .graphicsLayer {
-                        val act = stageActivationProvider(stageIndex)
-                        alpha = (0.80f + 0.20f * act).coerceIn(0f, 1f)
-                    },
+                tint = iconColor,
+                modifier = Modifier.size(15.dp),
             )
-        }
-
-        Spacer(Modifier.width(14.dp))
-
-        // Right Column: Dedicated Information lane (Title + Telemetry Rows)
-        Column(
-            modifier = Modifier.weight(1f),
-        ) {
+            Spacer(Modifier.width(7.dp))
             Text(
                 text = title.uppercase(),
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = 11.5.sp,
-                    fontWeight = FontWeight.W600,
+                    fontWeight = if (isActive) FontWeight.W700 else FontWeight.W600,
                     letterSpacing = 0.5.sp,
                 ),
-                color = Color.White,
-                modifier = Modifier
-                    .padding(top = 3.dp)
-                    .graphicsLayer {
-                        val act = stageActivationProvider(stageIndex)
-                        alpha = (0.65f + 0.32f * act).coerceIn(0f, 1f)
-                    },
+                color = titleColor,
             )
-            Spacer(Modifier.height(7.dp))
-            content()
         }
+        Spacer(Modifier.height(7.dp))
+        content()
     }
 }
 

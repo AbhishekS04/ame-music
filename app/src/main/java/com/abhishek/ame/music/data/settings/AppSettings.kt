@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import androidx.media3.common.Player
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.auth.AuthStore
@@ -15,6 +16,7 @@ import com.abhishek.ame.music.data.sources.SourceKind
 import com.abhishek.ame.music.playback.EqLayout
 import com.abhishek.ame.music.playback.EqualizerPreset
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.io.File
 
 
 /**
@@ -124,6 +126,10 @@ enum class DownloadQuality(
 
 enum class ThemeMode(val label: String) {
     SYSTEM("System"), LIGHT("Light"), DARK("Dark"), AMOLED("AMOLED Black")
+}
+
+enum class HomeThemeBackground(val label: String) {
+    DEFAULT("Default"), LIVE_SKY("Live Sky"), CUSTOM_IMAGE("Custom Image")
 }
 
 /**
@@ -419,11 +425,19 @@ object AppSettings {
 
     val playbackSpeed = MutableStateFlow(1.0f)
     val themeMode = MutableStateFlow(ThemeMode.DARK)
+    /** Incremented to trigger [CrossBlurPageTransition] when switching themes from Settings. */
+    val themeTransitionTrigger = MutableStateFlow(0)
+    /** Target theme staged during a cross-blur theme switch and committed at peak blur. */
+    val pendingThemeMode = MutableStateFlow<ThemeMode?>(null)
     val appFont = MutableStateFlow(AppFont.DEFAULT)
     /** Show text labels under bottom navigation bar icons. Default is false (icons only). */
     val showTabBarLabels = MutableStateFlow(false)
     /** Render the live GPS weather & clock-synced DitheredSky behind the Home tab. */
     val liveSkyHomeBackground = MutableStateFlow(false)
+    /** Selected background theme rendered behind the Home feed. */
+    val homeThemeBackground = MutableStateFlow(HomeThemeBackground.DEFAULT)
+    /** Internal file path of the user-picked Home background image, if any. */
+    val customHomeBackgroundPath = MutableStateFlow<String?>(null)
     /** Monotonic signal bumped when location permission is granted or sync is requested. */
     val liveSkySyncToken = MutableStateFlow(0)
 
@@ -1004,7 +1018,20 @@ object AppSettings {
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
         showListenTogetherButton.value = prefs.getBoolean(KEY_LISTEN_TOGETHER_BUTTON, false)
         showTabBarLabels.value = prefs.getBoolean(KEY_SHOW_TAB_BAR_LABELS, false)
-        liveSkyHomeBackground.value = prefs.getBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, false)
+        val savedCustomBgPath = prefs.getString(KEY_CUSTOM_HOME_BACKGROUND_PATH, null)
+            ?.takeIf { File(it).exists() }
+        customHomeBackgroundPath.value = savedCustomBgPath
+        val legacyLiveSky = prefs.getBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, false)
+        val savedHomeBgMode = runCatching {
+            prefs.getString(KEY_HOME_BACKGROUND_MODE, null)?.let(HomeThemeBackground::valueOf)
+        }.getOrNull() ?: if (legacyLiveSky) HomeThemeBackground.LIVE_SKY else HomeThemeBackground.DEFAULT
+        val resolvedHomeBgMode = if (savedHomeBgMode == HomeThemeBackground.CUSTOM_IMAGE && savedCustomBgPath == null) {
+            HomeThemeBackground.DEFAULT
+        } else {
+            savedHomeBgMode
+        }
+        homeThemeBackground.value = resolvedHomeBgMode
+        liveSkyHomeBackground.value = resolvedHomeBgMode == HomeThemeBackground.LIVE_SKY
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
         onboardingComplete.value = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
         lastSeenAnnouncementId.value = prefs.getInt(KEY_LAST_SEEN_ANNOUNCEMENT_ID, 0)
@@ -1375,8 +1402,25 @@ object AppSettings {
     }
 
     fun setThemeMode(value: ThemeMode) {
+        pendingThemeMode.value = null
         themeMode.value = value
         prefs.edit().putString(KEY_THEME, value.name).apply()
+    }
+
+    fun requestThemeTransition(value: ThemeMode) {
+        val activeOrPending = pendingThemeMode.value ?: themeMode.value
+        if (activeOrPending == value) return
+        if (reduceAnimation.value) {
+            setThemeMode(value)
+            return
+        }
+        pendingThemeMode.value = value
+        themeTransitionTrigger.value += 1
+    }
+
+    fun commitPendingThemeTransition() {
+        val next = pendingThemeMode.value ?: return
+        setThemeMode(next)
     }
 
     fun setAppFont(value: AppFont) {
@@ -1397,10 +1441,61 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_SHOW_TAB_BAR_LABELS, value).apply()
     }
 
+    fun setHomeThemeBackground(value: HomeThemeBackground) {
+        val resolved = if (value == HomeThemeBackground.CUSTOM_IMAGE && customHomeBackgroundPath.value == null) {
+            HomeThemeBackground.DEFAULT
+        } else {
+            value
+        }
+        val useLiveSky = resolved == HomeThemeBackground.LIVE_SKY
+        homeThemeBackground.value = resolved
+        liveSkyHomeBackground.value = useLiveSky
+        prefs.edit()
+            .putString(KEY_HOME_BACKGROUND_MODE, resolved.name)
+            .putBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, useLiveSky)
+            .apply()
+        if (useLiveSky) liveSkySyncToken.value += 1
+    }
+
     fun setLiveSkyHomeBackground(value: Boolean) {
-        liveSkyHomeBackground.value = value
-        prefs.edit().putBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, value).apply()
-        if (value) liveSkySyncToken.value += 1
+        setHomeThemeBackground(
+            if (value) HomeThemeBackground.LIVE_SKY else HomeThemeBackground.DEFAULT,
+        )
+    }
+
+    fun saveCustomHomeBackground(context: Context, sourceUri: Uri): String? {
+        val copied = runCatching {
+            val dest = File(context.filesDir, "$CUSTOM_HOME_BG_PREFIX${System.currentTimeMillis()}.jpg")
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            if (dest.length() <= 0L) {
+                dest.delete()
+                return null
+            }
+            context.filesDir.listFiles { file ->
+                file.name.startsWith(CUSTOM_HOME_BG_PREFIX) && file.absolutePath != dest.absolutePath
+            }?.forEach { it.delete() }
+            dest.absolutePath
+        }.getOrNull() ?: return null
+
+        customHomeBackgroundPath.value = copied
+        prefs.edit().putString(KEY_CUSTOM_HOME_BACKGROUND_PATH, copied).apply()
+        setHomeThemeBackground(HomeThemeBackground.CUSTOM_IMAGE)
+        return copied
+    }
+
+    fun clearCustomHomeBackground(context: Context) {
+        customHomeBackgroundPath.value?.let { path -> runCatching { File(path).delete() } }
+        runCatching {
+            context.filesDir.listFiles { file -> file.name.startsWith(CUSTOM_HOME_BG_PREFIX) }
+                ?.forEach { it.delete() }
+        }
+        customHomeBackgroundPath.value = null
+        prefs.edit().remove(KEY_CUSTOM_HOME_BACKGROUND_PATH).apply()
+        if (homeThemeBackground.value == HomeThemeBackground.CUSTOM_IMAGE) {
+            setHomeThemeBackground(HomeThemeBackground.DEFAULT)
+        }
     }
 
     fun requestLiveSkySync() {
@@ -2265,6 +2360,9 @@ object AppSettings {
     private const val KEY_REDUCE_ANIMATION = "reduce_animation"
     private const val KEY_SHOW_TAB_BAR_LABELS = "show_tab_bar_labels"
     private const val KEY_LIVE_SKY_HOME_BACKGROUND = "live_sky_home_background"
+    private const val KEY_HOME_BACKGROUND_MODE = "home_background_mode"
+    private const val KEY_CUSTOM_HOME_BACKGROUND_PATH = "custom_home_background_path"
+    private const val CUSTOM_HOME_BG_PREFIX = "home_theme_bg_"
     private const val KEY_LIVE_SKY_LOCATION_PROMPTED = "live_sky_location_prompted"
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_LAST_SEEN_ANNOUNCEMENT_ID = "last_seen_notice_id"

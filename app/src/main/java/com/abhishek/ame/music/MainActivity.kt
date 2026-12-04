@@ -103,6 +103,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -126,6 +127,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -138,8 +140,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import coil3.compose.AsyncImage
 import com.abhishek.ame.music.auth.DiscordLoginScreen
 import com.abhishek.ame.music.auth.SpotifyLoginScreen
 import com.abhishek.ame.music.auth.WebSessionMode
@@ -173,6 +179,7 @@ import com.abhishek.ame.music.data.model.durationMillis
 import com.abhishek.ame.music.data.scrobbling.LastFM
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.BitPerfectMode
+import com.abhishek.ame.music.data.settings.HomeThemeBackground
 import com.abhishek.ame.music.ui.AddonBlockedAlert
 import com.abhishek.ame.music.data.settings.LibrarySort
 import com.abhishek.ame.music.data.settings.ThemeMode
@@ -271,6 +278,7 @@ import com.abhishek.ame.music.playback.setQueueDragActive
 import com.abhishek.ame.music.ui.MainViewModel
 import com.abhishek.ame.music.ui.SearchSource
 import com.abhishek.ame.music.ui.components.BottomFadeScrim
+import com.abhishek.ame.music.ui.components.CrossBlurPageTransition
 import com.abhishek.ame.music.ui.components.TopFadeBlur
 import com.abhishek.ame.music.ui.components.FloatingBarsTapGuard
 import com.abhishek.ame.music.ui.components.BottomTab
@@ -280,6 +288,7 @@ import com.abhishek.ame.music.ui.components.GlassNavBar
 import com.abhishek.ame.music.ui.glass.floatingtabbar.rememberFloatingTabBarScrollConnection
 import com.abhishek.ame.music.ui.glass.floatingtabbar.FloatingTabBarScrollConnection
 import com.abhishek.ame.music.ui.components.FrostedTopBar
+import com.abhishek.ame.music.ui.components.HomeTopBarLogo
 import com.abhishek.ame.music.ui.components.LastfmLoginAlert
 import com.abhishek.ame.music.ui.glass.LocalAppBackdrop
 import com.abhishek.ame.music.ui.glass.LocalGlassFrozen
@@ -400,6 +409,7 @@ import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 
@@ -411,6 +421,8 @@ private const val TOP_FADE_START = 0.55f
 private const val TOP_FADE_RAMP = 0.3f
 
 private const val INITIAL_RADIO_TRACKS = 24
+
+private const val HOME_IDLE_RESET_MS = 120_000L
 
 internal fun shouldSkipAfterDislike(
     previousStatus: LikeStatus,
@@ -431,6 +443,7 @@ class MainActivity : AppCompatActivity() {
         MusicLink.consume(intent)
         setContent {
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
+            val themeTransitionTrigger by AppSettings.themeTransitionTrigger.collectAsStateWithLifecycle()
             val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
             val highPerformance by AppSettings.highPerformanceMode.collectAsStateWithLifecycle()
             val liquidGlassEnabled by AppSettings.liquidGlass.collectAsStateWithLifecycle()
@@ -446,53 +459,61 @@ class MainActivity : AppCompatActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK, ThemeMode.AMOLED -> true
             }
-            AmeTheme(darkTheme = darkTheme, isAmoled = isAmoled, font = appFont) {
-                // The glass surfaces sample this layer, and a layer records only
-                // what is drawn into it — which, for Ame, is a page that
-                // paints no background of its own. Everywhere a page is not
-                // showing artwork the recording is transparent, so the glass had
-                // nothing to blur there and you saw straight through it to the
-                // sharp page underneath: album art came through the bar blurred
-                // and text came through it untouched. The window's background is
-                // the floor the pages have always been drawn against, so it is
-                // laid down here too and the recording is opaque like the screen.
-                val windowBackground = MaterialTheme.colorScheme.background
-                val paintBackdrop: ContentDrawScope.() -> Unit = remember(windowBackground) {
-                    {
-                        drawRect(windowBackground)
-                        drawContent()
+            CrossBlurPageTransition(
+                trigger = themeTransitionTrigger,
+                onViewSwap = AppSettings::commitPendingThemeTransition,
+                durationSeconds = 0.6f,
+                maxBlur = 20.dp,
+                isDarkTheme = darkTheme,
+            ) {
+                AmeTheme(darkTheme = darkTheme, isAmoled = isAmoled, font = appFont) {
+                    // The glass surfaces sample this layer, and a layer records only
+                    // what is drawn into it — which, for Ame, is a page that
+                    // paints no background of its own. Everywhere a page is not
+                    // showing artwork the recording is transparent, so the glass had
+                    // nothing to blur there and you saw straight through it to the
+                    // sharp page underneath: album art came through the bar blurred
+                    // and text came through it untouched. The window's background is
+                    // the floor the pages have always been drawn against, so it is
+                    // laid down here too and the recording is opaque like the screen.
+                    val windowBackground = MaterialTheme.colorScheme.background
+                    val paintBackdrop: ContentDrawScope.() -> Unit = remember(windowBackground) {
+                        {
+                            drawRect(windowBackground)
+                            drawContent()
+                        }
                     }
-                }
-                val context = LocalContext.current
-                val glassStore = remember { com.abhishek.ame.music.data.GlassStore.get(context) }
-                val glassConfig by glassStore.config.collectAsStateWithLifecycle()
-                val appBackdrop = rememberLayerBackdrop(onDraw = paintBackdrop)
-                com.abhishek.ame.music.ui.glass.GlassWarmUp(backdrop = appBackdrop)
-                CompositionLocalProvider(
-                    LocalOverscrollFactory provides iosOverscrollFactory,
-                    LocalLiquidGlassEnabled provides (liquidGlassEnabled && glassConfig.globalEnabled),
-                    LocalAppBackdrop provides appBackdrop,
-                    com.abhishek.ame.music.ui.components.LocalAppBackdrop provides appBackdrop,
-                    com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig provides glassConfig,
-                ) {
-                    // The window's width, measured rather than asked for.
-                    //
-                    // `Configuration.screenWidthDp` is the wrong question here: in a
-                    // freeform or desktop window it can report the display rather
-                    // than the window it is actually in, and it lands a beat late
-                    // when that window is dragged. The layout downstream splits in
-                    // two on the strength of this number and sizes both halves from
-                    // it, so a stale one is a player pane sized for a window that no
-                    // longer exists and a page squeezed to a sliver to pay for it.
-                    // A measured constraint cannot be stale — it is the very width
-                    // the split is about to be laid out in.
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
-                        AmeApp(
-                            darkTheme = darkTheme,
-                            windowWidth = maxWidth,
-                            windowHeight = maxHeight,
-                            appBackdrop = appBackdrop,
-                        )
+                    val context = LocalContext.current
+                    val glassStore = remember { com.abhishek.ame.music.data.GlassStore.get(context) }
+                    val glassConfig by glassStore.config.collectAsStateWithLifecycle()
+                    val appBackdrop = rememberLayerBackdrop(onDraw = paintBackdrop)
+                    com.abhishek.ame.music.ui.glass.GlassWarmUp(backdrop = appBackdrop)
+                    CompositionLocalProvider(
+                        LocalOverscrollFactory provides iosOverscrollFactory,
+                        LocalLiquidGlassEnabled provides (liquidGlassEnabled && glassConfig.globalEnabled),
+                        LocalAppBackdrop provides appBackdrop,
+                        com.abhishek.ame.music.ui.components.LocalAppBackdrop provides appBackdrop,
+                        com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig provides glassConfig,
+                    ) {
+                        // The window's width, measured rather than asked for.
+                        //
+                        // `Configuration.screenWidthDp` is the wrong question here: in a
+                        // freeform or desktop window it can report the display rather
+                        // than the window it is actually in, and it lands a beat late
+                        // when that window is dragged. The layout downstream splits in
+                        // two on the strength of this number and sizes both halves from
+                        // it, so a stale one is a player pane sized for a window that no
+                        // longer exists and a page squeezed to a sliver to pay for it.
+                        // A measured constraint cannot be stale — it is the very width
+                        // the split is about to be laid out in.
+                        BoxWithConstraints(Modifier.fillMaxSize()) {
+                            AmeApp(
+                                darkTheme = darkTheme,
+                                windowWidth = maxWidth,
+                                windowHeight = maxHeight,
+                                appBackdrop = appBackdrop,
+                            )
+                        }
                     }
                 }
             }
@@ -583,7 +604,7 @@ private fun AmeApp(
     // What folds [GlassNavBar] between its expanded and inline shapes. Held here
     // rather than inside the bar because the page's scroll is what drives it,
     // and the page is a sibling of the bar rather than a child.
-    val navBarScroll = rememberFloatingTabBarScrollConnection()
+    val navBarScroll = rememberFloatingTabBarScrollConnection(scrollThreshold = 18.dp)
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     // Explore loads the first time it's shown, not at launch beside Home.
     LaunchedEffect(selectedTab) {
@@ -639,6 +660,8 @@ private fun AmeApp(
     // dock or the motion directly.
     val reducePlayerMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
     val liveSkyHomeBackground by AppSettings.liveSkyHomeBackground.collectAsStateWithLifecycle()
+    val homeThemeBackground by AppSettings.homeThemeBackground.collectAsStateWithLifecycle()
+    val customHomeBackgroundPath by AppSettings.customHomeBackgroundPath.collectAsStateWithLifecycle()
     val liveSkySyncToken by AppSettings.liveSkySyncToken.collectAsStateWithLifecycle()
     val skyLocationProvider = remember(context) { AndroidSkyLocationProvider(context) }
     val skyLocationPermissionLauncher = rememberLauncherForActivityResult(
@@ -1267,7 +1290,44 @@ private fun AmeApp(
         }
     }
 
-    val homeListState = rememberLazyListState()
+    // Keep Home starting at the top on cold launches / process restarts instead of
+    // restoring a stale scroll position from savedInstanceState, and snap back to top
+    // if the app returns from background after sitting idle for a few minutes.
+    val homeListState = remember { LazyListState() }
+    val homeVisibleNow = selectedTab == TAB_HOME && route == null && detail == null
+    val latestHomeVisible by rememberUpdatedState(homeVisibleNow)
+    var resetHomeScrollPending by remember { mutableStateOf(false) }
+    val appLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(appLifecycle) {
+        var lastBackgroundedAtMs = 0L
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    lastBackgroundedAtMs = SystemClock.elapsedRealtime()
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (
+                        lastBackgroundedAtMs > 0L &&
+                        SystemClock.elapsedRealtime() - lastBackgroundedAtMs >= HOME_IDLE_RESET_MS &&
+                        latestHomeVisible
+                    ) {
+                        resetHomeScrollPending = true
+                    }
+                    lastBackgroundedAtMs = 0L
+                }
+                else -> Unit
+            }
+        }
+        appLifecycle.addObserver(observer)
+        onDispose { appLifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(resetHomeScrollPending, homeVisibleNow) {
+        if (resetHomeScrollPending && homeVisibleNow) {
+            homeListState.scrollToItem(0, 0)
+            navBarScroll.expand()
+            resetHomeScrollPending = false
+        }
+    }
     val exploreListState = rememberLazyListState()
     val moodGenreListState = rememberLazyListState()
     val libraryListState = rememberLazyListState()
@@ -3454,7 +3514,8 @@ Box(
                                 listState = homeListState,
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
-                                title = stringResource(R.string.listen_now),
+                                title = null,
+                                topHeadroom = 44.dp,
                                 signedIn = signedIn,
                                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                                 onItemClick = { item, shelfTitle ->
@@ -3818,26 +3879,23 @@ Box(
                     // the background, or this page on its way out: each frame of
                     // them redraws the page under the glass, for nobody.
                     val barsMotion = artworkMotion && !isPreview
-                    val showLiveSky = liveSkyHomeBackground &&
-                        !isPreview &&
+                    val isHomeTabPage = !isPreview &&
                         (destination as? AppDestination.Tab)?.index == TAB_HOME
+                    val showLiveSky = homeThemeBackground == HomeThemeBackground.LIVE_SKY && isHomeTabPage
+                    val customBgPath = customHomeBackgroundPath
+                    val showCustomHomeImage = homeThemeBackground == HomeThemeBackground.CUSTOM_IMAGE &&
+                        customBgPath != null &&
+                        isHomeTabPage
+                    val showHomeBackdrop = showLiveSky || showCustomHomeImage
                     CompositionLocalProvider(LocalPlayingBarsMotion provides barsMotion) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(
-                                    if (showLiveSky) Color.Transparent else MaterialTheme.colorScheme.background,
+                                    if (showHomeBackdrop) Color.Transparent else MaterialTheme.colorScheme.background,
                                 ),
                         ) {
-                            if (showLiveSky) {
-                                val skyScrollMetricsState = rememberSkyScrollMetrics(homeListState)
-                                val skyReducedMotion = reducePlayerMotion || !artworkMotion || replayStory != null
-                                val skyConfig = remember(skyReducedMotion) {
-                                    DitheredSkyConfig(reducedMotion = skyReducedMotion)
-                                }
-                                val skyScrolling = remember(homeListState) {
-                                    { homeListState.isScrollInProgress }
-                                }
+                            if (showHomeBackdrop) {
                                 val skyScrimBrush = remember(darkTheme) {
                                     if (darkTheme) {
                                         Brush.verticalGradient(
@@ -3857,13 +3915,30 @@ Box(
                                         )
                                     }
                                 }
-                                DitheredSky(
-                                    modifier = Modifier.fillMaxSize(),
-                                    atmosphereState = liveSkyAtmosphere,
-                                    config = skyConfig,
-                                    scrollMetricsProvider = { skyScrollMetricsState.value },
-                                    isScrolling = skyScrolling,
-                                )
+                                if (showLiveSky) {
+                                    val skyScrollMetricsState = rememberSkyScrollMetrics(homeListState)
+                                    val skyReducedMotion = reducePlayerMotion || !artworkMotion || replayStory != null
+                                    val skyConfig = remember(skyReducedMotion) {
+                                        DitheredSkyConfig(reducedMotion = skyReducedMotion)
+                                    }
+                                    val skyScrolling = remember(homeListState) {
+                                        { homeListState.isScrollInProgress }
+                                    }
+                                    DitheredSky(
+                                        modifier = Modifier.fillMaxSize(),
+                                        atmosphereState = liveSkyAtmosphere,
+                                        config = skyConfig,
+                                        scrollMetricsProvider = { skyScrollMetricsState.value },
+                                        isScrolling = skyScrolling,
+                                    )
+                                } else {
+                                    AsyncImage(
+                                        model = remember(customBgPath) { File(customBgPath!!) },
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -3931,21 +4006,59 @@ Box(
                 val headerListState = artistListState ?: homeListState.takeIf { homeHeadingVisible }
                 val fadeStart = if (artistListState != null) TOP_FADE_START else 0f
                 val fadeRamp = if (artistListState != null) TOP_FADE_RAMP else 1f
-                val topFadeAlphaState = remember(headerListState, fadeStart, fadeRamp) {
+                val maxHomeFadeRampPx = with(LocalDensity.current) { 72.dp.toPx() }
+                val topFadeAlphaState = remember(headerListState, fadeStart, fadeRamp, maxHomeFadeRampPx, artistListState == null) {
                     derivedStateOf {
                         val list = headerListState ?: return@derivedStateOf 1f
                         if (list.firstVisibleItemIndex > 0) return@derivedStateOf 1f
                         val header = list.layoutInfo.visibleItemsInfo
                             .firstOrNull { it.index == 0 }?.size?.toFloat()
                             ?: return@derivedStateOf 0f
+                        val rampPx = if (artistListState == null) {
+                            (header * fadeRamp).coerceAtMost(maxHomeFadeRampPx).coerceAtLeast(1f)
+                        } else {
+                            (header * fadeRamp).coerceAtLeast(1f)
+                        }
                         ((list.firstVisibleItemScrollOffset - header * fadeStart) /
-                            (header * fadeRamp)).coerceIn(0f, 1f)
+                            rampPx).coerceIn(0f, 1f)
                     }
                 }
                 val topFadeVisible by remember(topFadeAlphaState) {
                     derivedStateOf { topFadeAlphaState.value > 0.01f }
                 }
-                val showLiveSkyOnHome = liveSkyHomeBackground && homeHeadingVisible
+                val showHomeBackdropOnHome = (
+                    homeThemeBackground == HomeThemeBackground.LIVE_SKY ||
+                        (homeThemeBackground == HomeThemeBackground.CUSTOM_IMAGE && customHomeBackgroundPath != null)
+                    ) && homeHeadingVisible
+                val homeAtTop by remember(homeListState) {
+                    derivedStateOf {
+                        homeListState.firstVisibleItemIndex == 0 &&
+                            homeListState.firstVisibleItemScrollOffset <= 4
+                    }
+                }
+                val isHomePullingOrRefreshing = homeHeadingVisible && (
+                    MainViewModel.Feed.HOME in refreshing ||
+                        homePull.distanceFraction > 0.01f
+                    )
+                LaunchedEffect(homeHeadingVisible, homeAtTop) {
+                    if (homeHeadingVisible && homeAtTop && navBarScroll.isInline) {
+                        navBarScroll.expand()
+                    }
+                }
+                val topBarVisible = !homeHeadingVisible ||
+                    !navBarScroll.isInline ||
+                    homeAtTop ||
+                    isHomePullingOrRefreshing
+                val topBarRevealState = animateFloatAsState(
+                    targetValue = if (topBarVisible) 1f else 0f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "topBarReveal",
+                )
+                val topBarHeightPx = with(LocalDensity.current) { topBarHeight().toPx() }
+                val downloadState by DownloadSession.state.collectAsStateWithLifecycle()
                 val hasTopBarBackButton = route != null || detail != null ||
                     selectedMoodGenre != null || selectedTab == TAB_SETTINGS
                 val hazeModalOrMenuOpen = showReplayShare ||
@@ -3977,11 +4090,10 @@ Box(
                     blockedAddonSong != null ||
                     addonLeftOutOfDownload != null
 
-                // Only attach Haze's full-screen source recording when a Haze blur
-                // consumer is actually active, avoiding duplicate capture alongside
-                // LayerBackdrop on Home and Live Sky screens.
-                val topFadeUsesHaze = !reduceDynamicBlur && glassActive && progressiveBlur &&
-                    !showLiveSkyOnHome && topFadeVisible
+                // Keep Haze source attached cleanly whenever Progressive Blur or any
+                // Haze consumer can be drawn, avoiding modifier attach/detach churn on
+                // the first scroll pixel while restoring full progressive blur on Home.
+                val topFadeUsesHaze = !reduceDynamicBlur && glassActive && progressiveBlur
                 val hazeSourceNeeded = !reduceDynamicBlur && (
                     !glassActive ||
                         hasTopBarBackButton ||
@@ -4032,16 +4144,16 @@ Box(
                                             },
                                         )
                                         .nestedScroll(flingFreeze)
-                                        .nestedScroll(navBarScroll)
                                 } else {
                                     Modifier
                                 },
-                            ),
+                            )
+                            .nestedScroll(navBarScroll),
                     ) { destination ->
                         renderDestinationPage(destination, false)
                     }
 
-                    if (!showLiveSkyOnHome) {
+                    if (!showHomeBackdropOnHome) {
                         if (reduceDynamicBlur || !glassActive || !progressiveBlur) {
                             BottomFadeScrim(
                                 pageColor = chromePageColor,
@@ -4059,29 +4171,23 @@ Box(
                                     .graphicsLayer { alpha = topFadeAlphaState.value },
                             )
                         }
-                    } else if (topFadeVisible) {
-                        // On Live Sky Home, use a lightweight top edge gradient instead of
-                        // running a second full-screen Haze capture over DitheredSky.
-                        val liveSkyTopFade = remember(darkTheme) {
-                            val edge = if (darkTheme) {
-                                Color.Black.copy(alpha = 0.42f)
-                            } else {
-                                Color.White.copy(alpha = 0.48f)
-                            }
-                            Brush.verticalGradient(
-                                0.00f to edge,
-                                0.58f to edge.copy(alpha = edge.alpha * 0.45f),
-                                1.00f to Color.Transparent,
-                            )
-                        }
-                        Box(
+                    } else if (!reduceDynamicBlur && glassActive && progressiveBlur && topFadeVisible) {
+                        TopFadeBlur(
+                            hazeState = hazeState,
+                            pageColor = Color.Transparent,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .height(topBarHeight() + 24.dp)
-                                .graphicsLayer { alpha = topFadeAlphaState.value }
-                                .background(liveSkyTopFade),
+                                .graphicsLayer { alpha = topFadeAlphaState.value },
                         )
+                    }
+
+                    val openAccountMenu: () -> Unit = {
+                        if (signedIn) {
+                            viewModel.loadChannels()
+                            showAccountSelector = true
+                        } else {
+                            webSession = WebSessionMode.SIGN_IN
+                        }
                     }
 
                     FrostedTopBar(
@@ -4140,7 +4246,39 @@ Box(
                             selectedTab == TAB_SETTINGS -> goBack
                             else -> null
                         },
-                        modifier = Modifier.align(Alignment.TopCenter),
+                        leading = if (homeHeadingVisible) {
+                            {
+                                TopBarAccountButton(
+                                    account = account,
+                                    onClick = { if (topBarVisible) openAccountMenu() },
+                                    onSwipeProfile = { forward ->
+                                        if (topBarVisible) viewModel.stepProfile(forward) else false
+                                    },
+                                )
+                            }
+                        } else null,
+                        center = if (homeHeadingVisible) {
+                            {
+                                HomeTopBarLogo(
+                                    refreshing = MainViewModel.Feed.HOME in refreshing,
+                                    pullFraction = { homePull.distanceFraction },
+                                    onClick = {
+                                        if (topBarVisible) {
+                                            scope.launch { homeListState.animateScrollToItem(0) }
+                                        }
+                                    },
+                                )
+                            }
+                        } else null,
+                        showPullIndicator = !homeHeadingVisible,
+                        showTrailingChrome = !homeHeadingVisible || updateNotice != null || downloadState.visible,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .graphicsLayer {
+                                val reveal = topBarRevealState.value
+                                alpha = reveal
+                                translationY = -(1f - reveal) * topBarHeightPx
+                            },
                         // Only on the Search tab itself, not on anything pushed over it.
                         accessory = if (
                             selectedTab == TAB_SEARCH && route == null && detail == null && selectedMoodGenre == null
@@ -4415,17 +4553,11 @@ Box(
                                 }
                                 // Not on a release page, whose pill already carries
                                 // three of its own controls — Apple Music leaves the
-                                // profile off its album pages too.
-                                if (!isReleaseDetail) TopBarAccountButton(
+                                // profile off its album pages too. On Home the
+                                // profile circle sits in the leading slot instead.
+                                if (!isReleaseDetail && !homeHeadingVisible) TopBarAccountButton(
                                     account = account,
-                                    onClick = {
-                                        if (signedIn) {
-                                            viewModel.loadChannels()
-                                            showAccountSelector = true
-                                        } else {
-                                            webSession = WebSessionMode.SIGN_IN
-                                        }
-                                    },
+                                    onClick = openAccountMenu,
                                     onSwipeProfile = { forward -> viewModel.stepProfile(forward) },
                                 )
                             }
@@ -4433,7 +4565,7 @@ Box(
                     )
 
                     // Drawn before the bars so their own glass reads on top of it.
-                    if (!(liveSkyHomeBackground && homeHeadingVisible)) {
+                    if (!showHomeBackdropOnHome) {
                         BottomFadeScrim(
                             withMiniPlayer = player.song != null,
                             // Not the wash: by the foot of the screen the page has finished
