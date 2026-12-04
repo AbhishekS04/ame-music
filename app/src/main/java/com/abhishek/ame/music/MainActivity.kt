@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Toast
@@ -62,9 +63,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyListState
@@ -100,6 +103,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -112,6 +116,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -131,6 +136,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -276,6 +282,7 @@ import com.abhishek.ame.music.ui.glass.floatingtabbar.FloatingTabBarScrollConnec
 import com.abhishek.ame.music.ui.components.FrostedTopBar
 import com.abhishek.ame.music.ui.components.LastfmLoginAlert
 import com.abhishek.ame.music.ui.glass.LocalAppBackdrop
+import com.abhishek.ame.music.ui.glass.LocalGlassFrozen
 import com.abhishek.ame.music.ui.components.LocalLiquidGlassEnabled
 import com.abhishek.ame.music.ui.glass.backdrop.backdrops.LayerBackdrop
 import com.abhishek.ame.music.ui.glass.backdrop.backdrops.layerBackdrop
@@ -372,6 +379,11 @@ import com.abhishek.ame.music.ui.replay.cards
 import com.abhishek.ame.music.ui.replay.ReplayShareSheet
 import com.abhishek.ame.music.ui.replay.ReplayStories
 import com.abhishek.ame.music.ui.replay.ReplayStoryAudioEngine
+import com.abhishek.ame.music.ui.components.sky.AndroidSkyLocationProvider
+import com.abhishek.ame.music.ui.components.sky.DitheredSky
+import com.abhishek.ame.music.ui.components.sky.DitheredSkyConfig
+import com.abhishek.ame.music.ui.components.sky.rememberSkyScrollMetrics
+import com.abhishek.ame.music.ui.components.sky.rememberSyncedSkyAtmosphereState
 import com.abhishek.ame.music.ui.replay.ReplayStoryPage
 import com.abhishek.ame.music.ui.replay.rememberReplayState
 import com.abhishek.ame.music.ui.theme.AmeTheme
@@ -389,6 +401,7 @@ import dev.chrisbanes.haze.materials.HazeMaterials
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
 
 /** A full first screen of a native YouTube Music radio before AutoPlay tops it up. */
 /** How much of an artist page's header scrolls away before the top fade begins. */
@@ -462,25 +475,25 @@ class MainActivity : AppCompatActivity() {
                     com.abhishek.ame.music.ui.components.LocalAppBackdrop provides appBackdrop,
                     com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig provides glassConfig,
                 ) {
-                // The window's width, measured rather than asked for.
-                //
-                // `Configuration.screenWidthDp` is the wrong question here: in a
-                // freeform or desktop window it can report the display rather
-                // than the window it is actually in, and it lands a beat late
-                // when that window is dragged. The layout downstream splits in
-                // two on the strength of this number and sizes both halves from
-                // it, so a stale one is a player pane sized for a window that no
-                // longer exists and a page squeezed to a sliver to pay for it.
-                // A measured constraint cannot be stale — it is the very width
-                // the split is about to be laid out in.
-                BoxWithConstraints(Modifier.fillMaxSize()) {
-                    AmeApp(
-                        darkTheme = darkTheme,
-                        windowWidth = maxWidth,
-                        windowHeight = maxHeight,
-                        appBackdrop = appBackdrop,
-                    )
-                }
+                    // The window's width, measured rather than asked for.
+                    //
+                    // `Configuration.screenWidthDp` is the wrong question here: in a
+                    // freeform or desktop window it can report the display rather
+                    // than the window it is actually in, and it lands a beat late
+                    // when that window is dragged. The layout downstream splits in
+                    // two on the strength of this number and sizes both halves from
+                    // it, so a stale one is a player pane sized for a window that no
+                    // longer exists and a page squeezed to a sliver to pay for it.
+                    // A measured constraint cannot be stale — it is the very width
+                    // the split is about to be laid out in.
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        AmeApp(
+                            darkTheme = darkTheme,
+                            windowWidth = maxWidth,
+                            windowHeight = maxHeight,
+                            appBackdrop = appBackdrop,
+                        )
+                    }
                 }
             }
         }
@@ -625,6 +638,31 @@ private fun AmeApp(
     // takes part in the docking asks for [activeDock] / this, never for the
     // dock or the motion directly.
     val reducePlayerMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val liveSkyHomeBackground by AppSettings.liveSkyHomeBackground.collectAsStateWithLifecycle()
+    val liveSkySyncToken by AppSettings.liveSkySyncToken.collectAsStateWithLifecycle()
+    val skyLocationProvider = remember(context) { AndroidSkyLocationProvider(context) }
+    val skyLocationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        if (results.values.any { it } || AndroidSkyLocationProvider.hasLocationPermission(context)) {
+            AppSettings.requestLiveSkySync()
+        }
+    }
+    LaunchedEffect(appForeground, liveSkyHomeBackground) {
+        if (appForeground && liveSkyHomeBackground) {
+            if (AndroidSkyLocationProvider.hasLocationPermission(context)) {
+                AppSettings.requestLiveSkySync()
+            } else if (!AppSettings.hasPromptedLiveSkyLocation()) {
+                AppSettings.markLiveSkyLocationPrompted()
+                skyLocationPermissionLauncher.launch(AndroidSkyLocationProvider.PERMISSIONS)
+            }
+        }
+    }
+    val liveSkyAtmosphere by rememberSyncedSkyAtmosphereState(
+        enabled = liveSkyHomeBackground,
+        locationProvider = skyLocationProvider,
+        syncTrigger = liveSkySyncToken,
+    )
     val activeDock = playerDock.takeIf { !reducePlayerMotion }
     playerSheetMotion.flingVelocity = with(LocalDensity.current) { PLAYER_PULL_FLING_VELOCITY.toPx() }
     // How the app takes the player down, whatever for: a back press, or a page
@@ -1246,6 +1284,27 @@ private fun AmeApp(
         else -> searchListState
     }
 
+    // Hoisted so hazeSource gating around PageStackHost can observe active upload conflicts.
+    val uploadConflict by com.abhishek.ame.music.data.webdav.WebDavUploads.conflict.collectAsStateWithLifecycle()
+
+    // Adaptive high-velocity fling freeze: keeps Liquid Glass live on slow drags,
+    // settles, and predictive back gestures while bypassing full-tree recordLayer
+    // during fast 120Hz flings.
+    val flingDensity = LocalDensity.current
+    val flingFreeze = remember(flingDensity) {
+        with(flingDensity) {
+            FlingFreezeController(
+                freezeVelocityPx = FLING_FREEZE_VELOCITY.toPx(),
+                unfreezeVelocityPx = FLING_UNFREEZE_VELOCITY.toPx(),
+            )
+        }
+    }
+    LaunchedEffect(currentListState, flingFreeze) {
+        snapshotFlow { currentListState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) flingFreeze.reset()
+        }
+    }
+
     // Pull-to-refresh: the drag lives with the feed, but the indicator is the
     // line under the top bar, so the state has to be visible to both.
     val homePull = rememberPullToRefreshState()
@@ -1369,7 +1428,6 @@ private fun AmeApp(
     }
 
     val scope = rememberCoroutineScope()
-
     // Copies tracks to the WebDAV server, leaving the local files alone.
     // A clash suspends the batch on WebDavUploads.conflict until the dialog
     // above answers it, so this needs nothing more than the summary.
@@ -2543,8 +2601,8 @@ private fun AmeApp(
     val nowPlaying: @Composable (Song) -> Unit = { song ->
         val effectiveSong = optimisticVersionSong?.takeIf {
             it.videoId == convertedAudioId || it.videoId == convertedVideoId || it.videoId == keepVideoId ||
-            it.videoId == YtMusicRepository.cachedAudioVersion(song.videoId)?.videoId ||
-            it.videoId == YtMusicRepository.cachedVideoVersion(song.videoId)?.videoId
+                it.videoId == YtMusicRepository.cachedAudioVersion(song.videoId)?.videoId ||
+                it.videoId == YtMusicRepository.cachedVideoVersion(song.videoId)?.videoId
         } ?: song
         val displayedSong = activeRadioSeed
             ?.takeIf { (videoId, _) -> effectiveSong.radioName == null && videoId == effectiveSong.videoId }
@@ -2827,7 +2885,7 @@ private fun AmeApp(
         if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_HOME
     }
 
-    Box(
+Box(
         Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
@@ -3645,7 +3703,7 @@ private fun AmeApp(
                                     !SourceRegistry.permitsForPlayback(configId, addonCeiling)
                                 },
                                 onBlockedSongClick = { song -> blockedAddonSong = song },
-                                addonHistory =viewModel.addonSearchHistory.collectAsStateWithLifecycle().value,
+                                addonHistory = viewModel.addonSearchHistory.collectAsStateWithLifecycle().value,
                                 onAddonHistoryClick = { term ->
                                     viewModel.onQueryChange(term)
                                     viewModel.submitSearch()
@@ -3760,12 +3818,58 @@ private fun AmeApp(
                     // the background, or this page on its way out: each frame of
                     // them redraws the page under the glass, for nobody.
                     val barsMotion = artworkMotion && !isPreview
+                    val showLiveSky = liveSkyHomeBackground &&
+                        !isPreview &&
+                        (destination as? AppDestination.Tab)?.index == TAB_HOME
                     CompositionLocalProvider(LocalPlayingBarsMotion provides barsMotion) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.background),
+                                .background(
+                                    if (showLiveSky) Color.Transparent else MaterialTheme.colorScheme.background,
+                                ),
                         ) {
+                            if (showLiveSky) {
+                                val skyScrollMetricsState = rememberSkyScrollMetrics(homeListState)
+                                val skyReducedMotion = reducePlayerMotion || !artworkMotion || replayStory != null
+                                val skyConfig = remember(skyReducedMotion) {
+                                    DitheredSkyConfig(reducedMotion = skyReducedMotion)
+                                }
+                                val skyScrolling = remember(homeListState) {
+                                    { homeListState.isScrollInProgress }
+                                }
+                                val skyScrimBrush = remember(darkTheme) {
+                                    if (darkTheme) {
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = 0.04f),
+                                                Color.Black.copy(alpha = 0.14f),
+                                                Color.Black.copy(alpha = 0.28f),
+                                            ),
+                                        )
+                                    } else {
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = 0.26f),
+                                                Color.White.copy(alpha = 0.36f),
+                                                Color.White.copy(alpha = 0.46f),
+                                            ),
+                                        )
+                                    }
+                                }
+                                DitheredSky(
+                                    modifier = Modifier.fillMaxSize(),
+                                    atmosphereState = liveSkyAtmosphere,
+                                    config = skyConfig,
+                                    scrollMetricsProvider = { skyScrollMetricsState.value },
+                                    isScrolling = skyScrolling,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(skyScrimBrush),
+                                )
+                            }
                             if (destination is AppDestination.Tab || isPreview) {
                                 pageContent()
                             } else {
@@ -3775,7 +3879,6 @@ private fun AmeApp(
                         }
                     }
                 }
-
 
                 val classifyTransition: (AppDestination, AppDestination) -> PageTransition = { initial, target ->
                     val libraryTab = AppDestination.Tab(TAB_LIBRARY)
@@ -3808,38 +3911,6 @@ private fun AmeApp(
                     }
                 }
 
-                // Every page is a real composition inside this one container, so
-                // what a swipe reveals under the page is the page itself — and
-                // the glass and haze, which sample the container, see it.
-                PageStackHost(
-                    state = pageStack,
-                    target = pageSwitcherTarget,
-                    classify = classifyTransition,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .hazeSource(hazeState)
-                        .then(
-                            if (glassActive) {
-                                Modifier
-                                    .then(
-                                        if (glassSamplesBackdrop) {
-                                            // Never frozen for the back gesture: the glass has to
-                                            // sample the pages as they slide, the revealed one
-                                            // included, or it shows the old page until release.
-                                            Modifier.layerBackdrop(appBackdrop)
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .nestedScroll(navBarScroll)
-                            } else {
-                                Modifier
-                            },
-                        ),
-                ) { destination ->
-                    renderDestinationPage(destination, false)
-                }
-
                 // The top-bar footprint is transparent on every page so the
                 // shared app-level gradient is continuous; its controls float
                 // as separate circles in both the glass and blur materials.
@@ -3853,22 +3924,6 @@ private fun AmeApp(
                 } else {
                     MaterialTheme.colorScheme.background
                 }
-                // Apple's scroll edge: what passes up under the status bar and the
-                // controls is blurred — hardest at the top, none just below the
-                // controls — rather than faded out to the page colour. It is a
-                // Liquid Glass option: with glass off, the Progressive Blur setting
-                // off, or under reduce dynamic blur, the bottom floor's own fade
-                // stands in, turned upside down, so both edges share its curve
-                // and colour.
-                // On an artist page the photograph and logo run up under the status
-                // bar, and either across them would only muddy them. It comes in as
-                // the page scrolls past that header, when content starts passing
-                // under the bar and needs the cover.
-                //
-                // Home's wordmark sits up there too, lifted under the bar by
-                // HOME_TITLE_LIFT, and at rest the fade washed it out. It is held
-                // off the same way, from the first pixel of scroll rather than
-                // partway through, since the wordmark is the top of its heading.
                 val artistListState = detail
                     ?.takeIf { isDetailVisible && it.type == BrowseType.ARTIST }
                     ?.let { detailListStates.getOrPut(it.browseId) { LazyListState() } }
@@ -3876,7 +3931,7 @@ private fun AmeApp(
                 val headerListState = artistListState ?: homeListState.takeIf { homeHeadingVisible }
                 val fadeStart = if (artistListState != null) TOP_FADE_START else 0f
                 val fadeRamp = if (artistListState != null) TOP_FADE_RAMP else 1f
-                val topFadeAlpha by remember(headerListState, fadeStart, fadeRamp) {
+                val topFadeAlphaState = remember(headerListState, fadeStart, fadeRamp) {
                     derivedStateOf {
                         val list = headerListState ?: return@derivedStateOf 1f
                         if (list.firstVisibleItemIndex > 0) return@derivedStateOf 1f
@@ -3887,463 +3942,552 @@ private fun AmeApp(
                             (header * fadeRamp)).coerceIn(0f, 1f)
                     }
                 }
-                if (reduceDynamicBlur || !glassActive || !progressiveBlur) {
-                    BottomFadeScrim(
-                        pageColor = chromePageColor,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .rotate(180f)
-                            .graphicsLayer { alpha = topFadeAlpha },
+                val topFadeVisible by remember(topFadeAlphaState) {
+                    derivedStateOf { topFadeAlphaState.value > 0.01f }
+                }
+                val showLiveSkyOnHome = liveSkyHomeBackground && homeHeadingVisible
+                val hasTopBarBackButton = route != null || detail != null ||
+                    selectedMoodGenre != null || selectedTab == TAB_SETTINGS
+                val hazeModalOrMenuOpen = showReplayShare ||
+                    songActions != null ||
+                    browseActions != null ||
+                    showSpotifyImportDialog ||
+                    (showUpdateDialog && onboardingComplete && selectedTab != TAB_SETTINGS && updateNotice != null) ||
+                    (announcement != null && onboardingComplete && !showUpdateDialog) ||
+                    (showCrashReport && pendingCrashReport != null && onboardingComplete && !showUpdateDialog && announcement == null) ||
+                    showLyricsSources ||
+                    songSortMenuOpen ||
+                    (folderMenuOpen && isLocalDetail) ||
+                    showAccountSelector ||
+                    showAppLanguage ||
+                    showTranslationLanguage ||
+                    showListenBrainzLogin ||
+                    showLastfmLogin ||
+                    showWebDavEditor ||
+                    showSmbEditor ||
+                    uploadConflict != null ||
+                    discordDialog != null ||
+                    editingPartyServer ||
+                    editingSignatureApi ||
+                    editingSource != null ||
+                    confirmJioSaavn ||
+                    confirmDisableYouTube ||
+                    confirmBitPerfect != null ||
+                    confirmFixedVolume ||
+                    blockedAddonSong != null ||
+                    addonLeftOutOfDownload != null
+
+                // Only attach Haze's full-screen source recording when a Haze blur
+                // consumer is actually active, avoiding duplicate capture alongside
+                // LayerBackdrop on Home and Live Sky screens.
+                val topFadeUsesHaze = !reduceDynamicBlur && glassActive && progressiveBlur &&
+                    !showLiveSkyOnHome && topFadeVisible
+                val hazeSourceNeeded = !reduceDynamicBlur && (
+                    !glassActive ||
+                        hasTopBarBackButton ||
+                        topFadeUsesHaze ||
+                        hazeModalOrMenuOpen
                     )
-                } else {
-                    TopFadeBlur(
-                        hazeState = hazeState,
-                        pageColor = chromePageColor,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .graphicsLayer { alpha = topFadeAlpha },
-                    )
+                val backdropFrozen: () -> Boolean = remember(pageStack, flingFreeze) {
+                    { !pageStack.isBusy && flingFreeze.isFastFling }
+                }
+                val backdropCaptureIntervalMs = when {
+                    pageStack.isBusy -> 0L
+                    homeHeadingVisible -> HOME_BACKDROP_CAPTURE_INTERVAL_MS
+                    else -> DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS
                 }
 
-                FrostedTopBar(
-                    title = when (route) {
-                        AppRoute.Spotify -> stringResource(R.string.spotify)
-                        AppRoute.Downloads -> stringResource(R.string.downloads)
-                        AppRoute.Discord -> "Discord"
-                        AppRoute.History -> stringResource(R.string.history)
-                        is AppRoute.LibraryShowAll -> route.shelf.title
-                        is AppRoute.ArtistShelf -> route.shelf.title
-                        AppRoute.Moods -> stringResource(R.string.find_your_mood)
-                        AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
-                        AppRoute.Sources -> stringResource(R.string.sources)
-                        AppRoute.ListenTogether -> stringResource(R.string.listen_together)
-                        AppRoute.Equalizer -> stringResource(R.string.equalizer)
-                        AppRoute.Settings -> stringResource(R.string.settings)
-                        is AppRoute.SettingsSection -> stringResource(route.category.title)
-                        is AppRoute.SettingsChoice -> stringResource(route.choice.title)
-                        AppRoute.EqualizerPresets -> stringResource(R.string.equalizer_preset)
-                        AppRoute.Replay -> stringResource(R.string.replay)
-                        null -> when {
-                            detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()
-                            detail != null -> detail.title
-                            selectedMoodGenre != null -> selectedMoodGenre?.title.orEmpty()
-                            else -> tabs[selectedTab].let {
-                                if (it.label == "Play") stringResource(R.string.listen_now) else it.label
-                            }
-                        }
-                    },
-                    // Every page, in either material, uses separated floating
-                    // circles over the shared gradient — no full-width pane.
-                    transparentBackdrop = true,
-                    artworkPageChrome = true,
-                    backButtonHazeState = hazeState,
-                    trailingTitle = if (detail != null && detailActiveShelf != null) detail.title else null,
-                    // Search has no large in-list header to hand the title back to —
-                    // the field takes that space — so its bar title is always up.
-                    scrolled = {
-                        when {
-                            // The page leads with its own large "Replay", so the bar
-                            // stays out of the way until that has been scrolled off.
-                            route == AppRoute.Replay -> replayScrolled
-                            route != null -> true
-                            detail != null && detailActiveShelf != null -> true
-                            detail != null -> detailScrolled
-                            selectedMoodGenre != null -> true
-                            else -> scrolled || selectedTab == TAB_SEARCH || selectedTab == TAB_SETTINGS
-                        }
-                    },
-                    refreshing = currentFeed != null && currentFeed in refreshing,
-                    pullFraction = { currentPull?.distanceFraction ?: 0f },
-                    // The same step the back gesture takes — see [goBack] —
-                    // offered on anything pushed over a tab.
-                    onBack = when {
-                        route != null || detail != null || selectedMoodGenre != null -> goBack
-                        selectedTab == TAB_SETTINGS -> goBack
-                        else -> null
-                    },
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    // Only on the Search tab itself, not on anything pushed over it.
-                    accessory = if (
-                        selectedTab == TAB_SEARCH && route == null && detail == null && selectedMoodGenre == null
-                    ) {
-                        {
-                            // The search field lives up here in the bar, beside the
-                            // account photo, so it answers the nav bar's Search tap
-                            // itself: focus and keyboard, the way the page used to.
-                            val keyboard = LocalSoftwareKeyboardController.current
-                            LaunchedEffect(searchFocusRequested) {
-                                if (searchFocusRequested) {
-                                    searchFieldFocus.requestFocus()
-                                    keyboard?.show()
-                                    searchFocusRequested = false
-                                }
-                            }
-                            SearchField(
-                                query = query,
-                                onQueryChange = viewModel::onQueryChange,
-                                onSubmit = viewModel::submitSearch,
-                                focusRequester = searchFieldFocus,
-                                placeholder = org.jetbrains.compose.resources.stringResource(
-                                    if (searchSource == SearchSource.LIBRARY) {
-                                        SharedRes.string.search_library_hint
-                                    } else if (searchSource == SearchSource.ADDONS) {
-                                        SharedRes.string.search_addons_hint
-                                    } else {
-                                        SharedRes.string.search_hint
-                                    },
-                                ),
+                CompositionLocalProvider(LocalGlassFrozen provides backdropFrozen) {
+                    // Every page is a real composition inside this one container, so
+                    // what a swipe reveals under the page is the page itself — and
+                    // the glass and haze, which sample the container, see it.
+                    PageStackHost(
+                        state = pageStack,
+                        target = pageSwitcherTarget,
+                        classify = classifyTransition,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (hazeSourceNeeded) {
+                                    Modifier.hazeSource(hazeState)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .then(
+                                if (glassActive) {
+                                    Modifier
+                                        .then(
+                                            if (glassSamplesBackdrop) {
+                                                // Never frozen for the back gesture (`pageStack.isBusy`):
+                                                // glass samples sliding pages live at 0ms interval,
+                                                // paces ambient ticks, and freezes only during fast flings.
+                                                Modifier.layerBackdrop(
+                                                    backdrop = appBackdrop,
+                                                    frozen = backdropFrozen,
+                                                    minCaptureIntervalMs = backdropCaptureIntervalMs,
+                                                )
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .nestedScroll(flingFreeze)
+                                        .nestedScroll(navBarScroll)
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) { destination ->
+                        renderDestinationPage(destination, false)
+                    }
+
+                    if (!showLiveSkyOnHome) {
+                        if (reduceDynamicBlur || !glassActive || !progressiveBlur) {
+                            BottomFadeScrim(
+                                pageColor = chromePageColor,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .rotate(180f)
+                                    .graphicsLayer { alpha = topFadeAlphaState.value },
+                            )
+                        } else if (topFadeVisible) {
+                            TopFadeBlur(
+                                hazeState = hazeState,
+                                pageColor = chromePageColor,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .graphicsLayer { alpha = topFadeAlphaState.value },
                             )
                         }
-                    } else null,
-                    actions = {
-                        // This is intentionally scoped to Listen together: the
-                        // round-trip time is meaningful while coordinating a
-                        // party, but would be noise in the rest of the app.
-                        if (route == AppRoute.ListenTogether) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp),
-                            ) {
-                                when (val state = partyServerStatus) {
-                                    is ServerConnectionState.CustomFallback -> {
-                                        Icon(
-                                            Icons.Rounded.CloudOff,
-                                            contentDescription = stringResource(R.string.listen_together_top_bar_fallback, stringResource(R.string.listen_together_ping, state.latencyMs)),
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.error,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    is ServerConnectionState.CustomOnline -> {
-                                        Text(
-                                            text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    is ServerConnectionState.DefaultOnline -> {
-                                        Text(
-                                            text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    ServerConnectionState.Checking -> {
-                                        Text(
-                                            text = stringResource(R.string.listen_together_server_checking),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    ServerConnectionState.Offline -> {
-                                        Text(
-                                            text = stringResource(R.string.listen_together_server_offline_dash),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.error,
-                                            maxLines = 1,
-                                        )
-                                    }
+                    } else if (topFadeVisible) {
+                        // On Live Sky Home, use a lightweight top edge gradient instead of
+                        // running a second full-screen Haze capture over DitheredSky.
+                        val liveSkyTopFade = remember(darkTheme) {
+                            val edge = if (darkTheme) {
+                                Color.Black.copy(alpha = 0.42f)
+                            } else {
+                                Color.White.copy(alpha = 0.48f)
+                            }
+                            Brush.verticalGradient(
+                                0.00f to edge,
+                                0.58f to edge.copy(alpha = edge.alpha * 0.45f),
+                                1.00f to Color.Transparent,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(topBarHeight() + 24.dp)
+                                .graphicsLayer { alpha = topFadeAlphaState.value }
+                                .background(liveSkyTopFade),
+                        )
+                    }
+
+                    FrostedTopBar(
+                        title = when (route) {
+                            AppRoute.Spotify -> stringResource(R.string.spotify)
+                            AppRoute.Downloads -> stringResource(R.string.downloads)
+                            AppRoute.Discord -> "Discord"
+                            AppRoute.History -> stringResource(R.string.history)
+                            is AppRoute.LibraryShowAll -> route.shelf.title
+                            is AppRoute.ArtistShelf -> route.shelf.title
+                            AppRoute.Moods -> stringResource(R.string.find_your_mood)
+                            AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
+                            AppRoute.Sources -> stringResource(R.string.sources)
+                            AppRoute.ListenTogether -> stringResource(R.string.listen_together)
+                            AppRoute.Equalizer -> stringResource(R.string.equalizer)
+                            AppRoute.Settings -> stringResource(R.string.settings)
+                            is AppRoute.SettingsSection -> stringResource(route.category.title)
+                            is AppRoute.SettingsChoice -> stringResource(route.choice.title)
+                            AppRoute.EqualizerPresets -> stringResource(R.string.equalizer_preset)
+                            AppRoute.Replay -> stringResource(R.string.replay)
+                            null -> when {
+                                detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()
+                                detail != null -> detail.title
+                                selectedMoodGenre != null -> selectedMoodGenre?.title.orEmpty()
+                                else -> tabs[selectedTab].let {
+                                    if (it.label == "Play") stringResource(R.string.listen_now) else it.label
                                 }
                             }
-                        }
-                        // Only worth surfacing where there's room for it and it won't
-                        // be mistaken for a per-page action — Home, at rest.
-                        if (route == null && detail == null && selectedTab == TAB_HOME) {
-                            updateNotice?.let { update ->
-                                IconButton(onClick = { showUpdateDialog = true }) {
-                                    Icon(
-                                        // An arrow rising out of a bar, not the
-                                        // little phone-with-an-arrow: at 24dp the
-                                        // handset outline is mush, and the glyph
-                                        // has to read as "newer version" rather
-                                        // than as "something about your device".
-                                        Icons.Rounded.Upgrade,
-                                        contentDescription = stringResource(R.string.update_available, update.version),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
+                        },
+                        // Every page, in either material, uses separated floating
+                        // circles over the shared gradient — no full-width pane.
+                        transparentBackdrop = true,
+                        artworkPageChrome = true,
+                        backButtonHazeState = hazeState,
+                        trailingTitle = if (detail != null && detailActiveShelf != null) detail.title else null,
+                        // Search has no large in-list header to hand the title back to —
+                        // the field takes that space — so its bar title is always up.
+                        scrolled = {
+                            when {
+                                // The page leads with its own large "Replay", so the bar
+                                // stays out of the way until that has been scrolled off.
+                                route == AppRoute.Replay -> replayScrolled
+                                route != null -> true
+                                detail != null && detailActiveShelf != null -> true
+                                detail != null -> detailScrolled
+                                selectedMoodGenre != null -> true
+                                else -> scrolled || selectedTab == TAB_SEARCH || selectedTab == TAB_SETTINGS
                             }
-                        }
-                        // None on Settings or the pages opened from it: those are
-                        // about the account, and the photo would only reopen them.
-                        if (!(route != null && AppRoute.Settings in navigator)) {
-                            // Left of the account photo, and only on Library itself:
-                            // a history is a record of what was played, which reads
-                            // as that tab's business rather than every tab's.
-                            if (route == null && detail == null && selectedTab == TAB_LIBRARY) {
-                                IconButton(
-                                    onClick = {
-                                        navigator.push(AppRoute.History)
-                                        viewModel.loadHistory()
-                                    },
+                        },
+                        refreshing = currentFeed != null && currentFeed in refreshing,
+                        pullFraction = { currentPull?.distanceFraction ?: 0f },
+                        // The same step the back gesture takes — see [goBack] —
+                        // offered on anything pushed over a tab.
+                        onBack = when {
+                            route != null || detail != null || selectedMoodGenre != null -> goBack
+                            selectedTab == TAB_SETTINGS -> goBack
+                            else -> null
+                        },
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        // Only on the Search tab itself, not on anything pushed over it.
+                        accessory = if (
+                            selectedTab == TAB_SEARCH && route == null && detail == null && selectedMoodGenre == null
+                        ) {
+                            {
+                                // The search field lives up here in the bar, beside the
+                                // account photo, so it answers the nav bar's Search tap
+                                // itself: focus and keyboard, the way the page used to.
+                                val keyboard = LocalSoftwareKeyboardController.current
+                                LaunchedEffect(searchFocusRequested) {
+                                    if (searchFocusRequested) {
+                                        searchFieldFocus.requestFocus()
+                                        keyboard?.show()
+                                        searchFocusRequested = false
+                                    }
+                                }
+                                SearchField(
+                                    query = query,
+                                    onQueryChange = viewModel::onQueryChange,
+                                    onSubmit = viewModel::submitSearch,
+                                    focusRequester = searchFieldFocus,
+                                    placeholder = org.jetbrains.compose.resources.stringResource(
+                                        if (searchSource == SearchSource.LIBRARY) {
+                                            SharedRes.string.search_library_hint
+                                        } else if (searchSource == SearchSource.ADDONS) {
+                                            SharedRes.string.search_addons_hint
+                                        } else {
+                                            SharedRes.string.search_hint
+                                        },
+                                    ),
+                                )
+                            }
+                        } else null,
+                        actions = {
+                            // This is intentionally scoped to Listen together: the
+                            // round-trip time is meaningful while coordinating a
+                            // party, but would be noise in the rest of the app.
+                            if (route == AppRoute.ListenTogether) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.History,
-                                        contentDescription = stringResource(R.string.listening_history),
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                            }
-                            // Left of the account photo, and only on a Library
-                            // "Show all" grid — the same control the Downloads
-                            // folder offers (see `LocalSearchField`), adapted to
-                            // the one thing a playlist or album card carries: a
-                            // title.
-                            if (route is AppRoute.LibraryShowAll) {
-                                Box {
-                                    IconButton(onClick = { librarySortMenuOpen = true }) {
-                                        Icon(
-                                            Icons.Rounded.Sort,
-                                            contentDescription = stringResource(R.string.sort_library),
-                                            tint = MaterialTheme.colorScheme.onSurface,
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = librarySortMenuOpen,
-                                        onDismissRequest = { librarySortMenuOpen = false },
-                                    ) {
-                                        LibrarySort.entries.forEach { option ->
-                                            DropdownMenuItem(
-                                                text = { Text(option.localizedLabel()) },
-                                                trailingIcon = if (option == librarySort) {
-                                                    { Icon(Icons.Rounded.Check, contentDescription = null) }
-                                                } else null,
-                                                onClick = {
-                                                    AppSettings.setLibrarySort(option)
-                                                    librarySortMenuOpen = false
-                                                },
+                                    when (val state = partyServerStatus) {
+                                        is ServerConnectionState.CustomFallback -> {
+                                            Icon(
+                                                Icons.Rounded.CloudOff,
+                                                contentDescription = stringResource(R.string.listen_together_top_bar_fallback, stringResource(R.string.listen_together_ping, state.latencyMs)),
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        is ServerConnectionState.CustomOnline -> {
+                                            Text(
+                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        is ServerConnectionState.DefaultOnline -> {
+                                            Text(
+                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        ServerConnectionState.Checking -> {
+                                            Text(
+                                                text = stringResource(R.string.listen_together_server_checking),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        ServerConnectionState.Offline -> {
+                                            Text(
+                                                text = stringResource(R.string.listen_together_server_offline_dash),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 1,
                                             )
                                         }
                                     }
                                 }
                             }
-                            // Sort, only on an album or playlist page or a device
-                            // folder — an artist page has no single track list to
-                            // reorder. A folder's opens its own menu: its sort
-                            // orders, and list or grid for its tabs.
-                            //
-                            // Search and the overflow flank it, as the share and
-                            // "…" pair do on Apple Music's album page: the header
-                            // below is left with just the sleeve, the title and
-                            // Shuffle / Play / Add.
-                            if ((isReleaseDetail || isLocalDetail) && detail != null) {
-                                val releaseSongs = (detail.songs as? UiState.Success)?.data.orEmpty()
-                                if (releaseSongs.isNotEmpty()) {
-                                    IconButton(onClick = { detailSearching = !detailSearching }) {
+                            // Only worth surfacing where there's room for it and it won't
+                            // be mistaken for a per-page action — Home, at rest.
+                            if (route == null && detail == null && selectedTab == TAB_HOME) {
+                                updateNotice?.let { update ->
+                                    IconButton(onClick = { showUpdateDialog = true }) {
                                         Icon(
-                                            if (detailSearching) Icons.Rounded.Close else AmeIcons.Search,
+                                            // An arrow rising out of a bar, not the
+                                            // little phone-with-an-arrow: at 24dp the
+                                            // handset outline is mush, and the glyph
+                                            // has to read as "newer version" rather
+                                            // than as "something about your device".
+                                            Icons.Rounded.Upgrade,
+                                            contentDescription = stringResource(R.string.update_available, update.version),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                            }
+                            // None on Settings or the pages opened from it: those are
+                            // about the account, and the photo would only reopen them.
+                            if (!(route != null && AppRoute.Settings in navigator)) {
+                                // Left of the account photo, and only on Library itself:
+                                // a history is a record of what was played, which reads
+                                // as that tab's business rather than every tab's.
+                                if (route == null && detail == null && selectedTab == TAB_LIBRARY) {
+                                    IconButton(
+                                        onClick = {
+                                            navigator.push(AppRoute.History)
+                                            viewModel.loadHistory()
+                                        },
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.History,
+                                            contentDescription = stringResource(R.string.listening_history),
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                                // Left of the account photo, and only on a Library
+                                // "Show all" grid — the same control the Downloads
+                                // folder offers (see `LocalSearchField`), adapted to
+                                // the one thing a playlist or album card carries: a
+                                // title.
+                                if (route is AppRoute.LibraryShowAll) {
+                                    Box {
+                                        IconButton(onClick = { librarySortMenuOpen = true }) {
+                                            Icon(
+                                                Icons.Rounded.Sort,
+                                                contentDescription = stringResource(R.string.sort_library),
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = librarySortMenuOpen,
+                                            onDismissRequest = { librarySortMenuOpen = false },
+                                        ) {
+                                            LibrarySort.entries.forEach { option ->
+                                                DropdownMenuItem(
+                                                    text = { Text(option.localizedLabel()) },
+                                                    trailingIcon = if (option == librarySort) {
+                                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                                    } else null,
+                                                    onClick = {
+                                                        AppSettings.setLibrarySort(option)
+                                                        librarySortMenuOpen = false
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                // Sort, only on an album or playlist page or a device
+                                // folder — an artist page has no single track list to
+                                // reorder. A folder's opens its own menu: its sort
+                                // orders, and list or grid for its tabs.
+                                //
+                                // Search and the overflow flank it, as the share and
+                                // "…" pair do on Apple Music's album page: the header
+                                // below is left with just the sleeve, the title and
+                                // Shuffle / Play / Add.
+                                if ((isReleaseDetail || isLocalDetail) && detail != null) {
+                                    val releaseSongs = (detail.songs as? UiState.Success)?.data.orEmpty()
+                                    if (releaseSongs.isNotEmpty()) {
+                                        IconButton(onClick = { detailSearching = !detailSearching }) {
+                                            Icon(
+                                                if (detailSearching) Icons.Rounded.Close else AmeIcons.Search,
+                                                contentDescription = stringResource(
+                                                    if (detailSearching) R.string.close_search else R.string.search_this_list,
+                                                ),
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                    }
+                                    // The menu itself is [FrostedSortMenu], composed
+                                    // with the app's other frosted overlays further
+                                    // down — in the main hierarchy, where the haze
+                                    // can see the content it blurs.
+                                    IconButton(
+                                        onClick = { if (isLocalDetail) folderMenuOpen = true else songSortMenuOpen = true },
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Sort,
                                             contentDescription = stringResource(
-                                                if (detailSearching) R.string.close_search else R.string.search_this_list,
+                                                if (isLocalDetail) R.string.sort_music else R.string.sort_songs,
                                             ),
                                             tint = MaterialTheme.colorScheme.onSurface,
                                         )
                                     }
+                                    if (isReleaseDetail && releaseSongs.isNotEmpty()) {
+                                        // The page's own tracks, in the order the page
+                                        // shows them, so the sheet has them already and
+                                        // Play, Shuffle and Open are the buttons beside
+                                        // the one that opened it rather than rows on it.
+                                        // Download lives in the sheet too — and the
+                                        // tracks arrive stamped with the album they came
+                                        // off, which is what the download record groups
+                                        // them under.
+                                        IconButton(
+                                            modifier = Modifier.menuAnchor(),
+                                            onClick = {
+                                                openBrowseMenu(BrowseTarget(
+                                                    browseId = detail.browseId,
+                                                    title = detail.title,
+                                                    subtitle = detail.subtitle,
+                                                    thumbnailUrl = detail.thumbnailUrl,
+                                                    type = detail.type,
+                                                    songs = releaseSongs.sortedForDetail(songSort).map { song ->
+                                                        if (detail.type == BrowseType.ALBUM) {
+                                                            song.copy(albumName = song.albumName ?: detail.title)
+                                                        } else {
+                                                            song
+                                                        }
+                                                    },
+                                                    fromCard = false,
+                                                    downloadId = downloadIdFor(detail.browseId),
+                                                ))
+                                            },
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.MoreHoriz,
+                                                contentDescription = stringResource(R.string.more),
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                    }
                                 }
-                                // The menu itself is [FrostedSortMenu], composed
-                                // with the app's other frosted overlays further
-                                // down — in the main hierarchy, where the haze
-                                // can see the content it blurs.
-                                IconButton(
-                                    onClick = { if (isLocalDetail) folderMenuOpen = true else songSortMenuOpen = true },
+                                // Left of the account photo, on an artist page: iOS's
+                                // share glyph, sending the artist's channel link — the
+                                // one YouTube Music itself shares for an artist.
+                                if (detail != null && !isLocalDetail && detail.type == BrowseType.ARTIST &&
+                                    detailActiveShelf == null && detail.browseId.startsWith("UC")
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.Sort,
-                                        contentDescription = stringResource(
-                                            if (isLocalDetail) R.string.sort_music else R.string.sort_songs,
-                                        ),
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                                if (isReleaseDetail && releaseSongs.isNotEmpty()) {
-                                    // The page's own tracks, in the order the page
-                                    // shows them, so the sheet has them already and
-                                    // Play, Shuffle and Open are the buttons beside
-                                    // the one that opened it rather than rows on it.
-                                    // Download lives in the sheet too — and the
-                                    // tracks arrive stamped with the album they came
-                                    // off, which is what the download record groups
-                                    // them under.
                                     IconButton(
-                                        modifier = Modifier.menuAnchor(),
                                         onClick = {
-                                            openBrowseMenu(BrowseTarget(
-                                                browseId = detail.browseId,
-                                                title = detail.title,
-                                                subtitle = detail.subtitle,
-                                                thumbnailUrl = detail.thumbnailUrl,
-                                                type = detail.type,
-                                                songs = releaseSongs.sortedForDetail(songSort).map { song ->
-                                                    if (detail.type == BrowseType.ALBUM) {
-                                                        song.copy(albumName = song.albumName ?: detail.title)
-                                                    } else {
-                                                        song
-                                                    }
-                                                },
-                                                fromCard = false,
-                                                downloadId = downloadIdFor(detail.browseId),
-                                            ))
+                                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(
+                                                    Intent.EXTRA_TEXT,
+                                                    "https://music.youtube.com/channel/${detail.browseId}",
+                                                )
+                                            }
+                                            context.startActivity(Intent.createChooser(sendIntent, detail.title))
                                         },
                                     ) {
                                         Icon(
-                                            Icons.Rounded.MoreHoriz,
-                                            contentDescription = stringResource(R.string.more),
+                                            Icons.Rounded.IosShare,
+                                            contentDescription = stringResource(R.string.share),
                                             tint = MaterialTheme.colorScheme.onSurface,
                                         )
                                     }
                                 }
-                            }
-                            // Left of the account photo, on an artist page: iOS's
-                            // share glyph, sending the artist's channel link — the
-                            // one YouTube Music itself shares for an artist.
-                            if (detail != null && !isLocalDetail && detail.type == BrowseType.ARTIST &&
-                                detailActiveShelf == null && detail.browseId.startsWith("UC")
-                            ) {
-                                IconButton(
-                                    onClick = {
-                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(
-                                                Intent.EXTRA_TEXT,
-                                                "https://music.youtube.com/channel/${detail.browseId}",
-                                            )
-                                        }
-                                        context.startActivity(Intent.createChooser(sendIntent, detail.title))
-                                    },
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.IosShare,
-                                        contentDescription = stringResource(R.string.share),
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                    )
+                                // Left of the account photo, and only there while
+                                // there is a batch to report on — see
+                                // [TopBarDownloadButton], which decides that for
+                                // itself rather than being told. Not on the page it
+                                // opens, where it would only lead back to itself.
+                                if (route != AppRoute.Downloads) {
+                                    TopBarDownloadButton(onClick = { navigator.push(AppRoute.Downloads) })
                                 }
+                                // Not on a release page, whose pill already carries
+                                // three of its own controls — Apple Music leaves the
+                                // profile off its album pages too.
+                                if (!isReleaseDetail) TopBarAccountButton(
+                                    account = account,
+                                    onClick = {
+                                        if (signedIn) {
+                                            viewModel.loadChannels()
+                                            showAccountSelector = true
+                                        } else {
+                                            webSession = WebSessionMode.SIGN_IN
+                                        }
+                                    },
+                                    onSwipeProfile = { forward -> viewModel.stepProfile(forward) },
+                                )
                             }
-                            // Left of the account photo, and only there while
-                            // there is a batch to report on — see
-                            // [TopBarDownloadButton], which decides that for
-                            // itself rather than being told. Not on the page it
-                            // opens, where it would only lead back to itself.
-                            if (route != AppRoute.Downloads) {
-                                TopBarDownloadButton(onClick = { navigator.push(AppRoute.Downloads) })
-                            }
-                            // Not on a release page, whose pill already carries
-                            // three of its own controls — Apple Music leaves the
-                            // profile off its album pages too.
-                            if (!isReleaseDetail) TopBarAccountButton(
-                                account = account,
-                                onClick = {
-                                    if (signedIn) {
-                                        viewModel.loadChannels()
-                                        showAccountSelector = true
-                                    } else {
-                                        webSession = WebSessionMode.SIGN_IN
-                                    }
-                                },
-                                onSwipeProfile = { forward -> viewModel.stepProfile(forward) },
-                            )
-                        }
-                    },
-                )
-
-                // Drawn before the bars so their own glass reads on top of it.
-                BottomFadeScrim(
-                    withMiniPlayer = player.song != null,
-                    // Not the wash: by the foot of the screen the page has finished
-                    // easing out of it and into this, so this is what is actually
-                    // under the tab bar.
-                    pageColor = chromePageColor,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-
-                // Whichever bar is drawing reports its height here, for the
-                // guard to read at layout — never in composition, see the guard.
-                val floatingBarsHeight = remember { mutableIntStateOf(0) }
-                FloatingBarsTapGuard(
-                    barsHeight = { floatingBarsHeight.intValue },
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-
-                // One tab handler, whichever bar is drawing it.
-                // A tab is a fresh start: everything pushed over the old one —
-                // routes and release pages alike — goes with it.
-                val onTabSelected: (Int) -> Unit = { index ->
-                    navigator.clear()
-                    viewModel.closeMoodGenre()
-                    selectedTab = index
-
-                    // Every search tab tap resets the field, focuses it, and opens
-                    // the keyboard through SearchScreen's focus request.
-                    if (index == TAB_SEARCH) {
-                        viewModel.onQueryChange("")
-                        searchFocusRequested = true
-                    }
-                }
-
-                if (glassActive) Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .widthIn(max = FLOATING_BAR_MAX_WIDTH)
-                        .fillMaxWidth()
-                        .onSizeChanged { floatingBarsHeight.intValue = it.height },
-                ) {
-                    QueueActionNoticeHost(queueNotice)
-                    // Liquid glass replaces the two stacked bars with the single
-                    // component they are stacked to imitate: the now playing
-                    // controls dock into the tab bar rather than riding above it,
-                    // and the pair folds together on scroll. See [GlassNavBar].
-                    GlassNavBar(
-                        tabs = tabs,
-                        selectedIndex = selectedTab,
-                        onTabSelected = onTabSelected,
-                        scrollConnection = navBarScroll,
-                        song = player.song,
-                        isPlaying = player.isPlaying,
-                        isLoading = playPauseBusy,
-                        onPlayPause = {
-                            togglePlayPause()
                         },
-                        onNext = { controller?.seekToNextMediaItem() },
-                        onPrevious = { controller?.seekToPrevious() },
-                        onExpand = if (reducePlayerMotion) {
-                            { showNowPlaying = true }
-                        } else {
-                            playerSheetMotion::open
-                        },
-                        controlsLocked = controlsLocked,
-                        onBlockedControl = showHostOnlyNotice,
-                        dock = activeDock,
-                        pull = playerSheetMotion.takeIf { !reducePlayerMotion },
-                        modifier = Modifier.fillMaxWidth(),
                     )
-                } else Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        // Capped and centred rather than run to the page's edges
-                        // — see [FLOATING_BAR_MAX_WIDTH]. It sits on the Column
-                        // rather than on each bar so the two are held to the same
-                        // width and keep the shared left and right edge they have
-                        // on a phone. Before fillMaxWidth, so the fill has
-                        // already been bounded by the time it is applied.
-                        .widthIn(max = FLOATING_BAR_MAX_WIDTH)
-                        .fillMaxWidth()
-                        .onSizeChanged { floatingBarsHeight.intValue = it.height },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    QueueActionNoticeHost(queueNotice)
-                    player.song?.let { song ->
-                        MiniPlayer(
-                            song = song,
+
+                    // Drawn before the bars so their own glass reads on top of it.
+                    if (!(liveSkyHomeBackground && homeHeadingVisible)) {
+                        BottomFadeScrim(
+                            withMiniPlayer = player.song != null,
+                            // Not the wash: by the foot of the screen the page has finished
+                            // easing out of it and into this, so this is what is actually
+                            // under the tab bar.
+                            pageColor = chromePageColor,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
+
+                    // Whichever bar is drawing reports its height here, for the
+                    // guard to read at layout — never in composition, see the guard.
+                    val floatingBarsHeight = remember { mutableIntStateOf(0) }
+                    FloatingBarsTapGuard(
+                        barsHeight = { floatingBarsHeight.intValue },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+
+                    // One tab handler, whichever bar is drawing it.
+                    // A tab is a fresh start: everything pushed over the old one —
+                    // routes and release pages alike — goes with it.
+                    val onTabSelected: (Int) -> Unit = { index ->
+                        navigator.clear()
+                        viewModel.closeMoodGenre()
+                        selectedTab = index
+
+                        // Every search tab tap resets the field, focuses it, and opens
+                        // the keyboard through SearchScreen's focus request.
+                        if (index == TAB_SEARCH) {
+                            viewModel.onQueryChange("")
+                            searchFocusRequested = true
+                        }
+                    }
+
+                    if (glassActive) Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .widthIn(max = FLOATING_BAR_MAX_WIDTH)
+                            .fillMaxWidth()
+                            .onSizeChanged { floatingBarsHeight.intValue = it.height },
+                    ) {
+                        QueueActionNoticeHost(queueNotice)
+                        // Liquid glass replaces the two stacked bars with the single
+                        // component they are stacked to imitate: the now playing
+                        // controls dock into the tab bar rather than riding above it,
+                        // and the pair folds together on scroll. See [GlassNavBar].
+                        GlassNavBar(
+                            tabs = tabs,
+                            selectedIndex = selectedTab,
+                            onTabSelected = onTabSelected,
+                            scrollConnection = navBarScroll,
+                            song = player.song,
                             isPlaying = player.isPlaying,
                             isLoading = playPauseBusy,
-                            hazeState = hazeState,
                             onPlayPause = {
                                 togglePlayPause()
                             },
@@ -4360,19 +4504,57 @@ private fun AmeApp(
                             pull = playerSheetMotion.takeIf { !reducePlayerMotion },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Spacer(Modifier.height(8.dp))
+                    } else Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            // Capped and centred rather than run to the page's edges
+                            // — see [FLOATING_BAR_MAX_WIDTH]. It sits on the Column
+                            // rather than on each bar so the two are held to the same
+                            // width and keep the shared left and right edge they have
+                            // on a phone. Before fillMaxWidth, so the fill has
+                            // already been bounded by the time it is applied.
+                            .widthIn(max = FLOATING_BAR_MAX_WIDTH)
+                            .fillMaxWidth()
+                            .onSizeChanged { floatingBarsHeight.intValue = it.height },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        QueueActionNoticeHost(queueNotice)
+                        player.song?.let { song ->
+                            MiniPlayer(
+                                song = song,
+                                isPlaying = player.isPlaying,
+                                isLoading = playPauseBusy,
+                                hazeState = hazeState,
+                                onPlayPause = {
+                                    togglePlayPause()
+                                },
+                                onNext = { controller?.seekToNextMediaItem() },
+                                onPrevious = { controller?.seekToPrevious() },
+                                onExpand = if (reducePlayerMotion) {
+                                    { showNowPlaying = true }
+                                } else {
+                                    playerSheetMotion::open
+                                },
+                                controlsLocked = controlsLocked,
+                                onBlockedControl = showHostOnlyNotice,
+                                dock = activeDock,
+                                pull = playerSheetMotion.takeIf { !reducePlayerMotion },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        FloatingBottomBar(
+                            tabs = tabs,
+                            selectedIndex = selectedTab,
+                            hazeState = hazeState,
+                            onTabSelected = onTabSelected,
+                        )
                     }
-                    FloatingBottomBar(
-                        tabs = tabs,
-                        selectedIndex = selectedTab,
-                        hazeState = hazeState,
-                        onTabSelected = onTabSelected,
-                    )
                 }
             }
 
         }
-
+        
         val playerRaised = showNowPlaying && playerSong != null
 
         // ---- The page's still, for a menu hung over it ----
@@ -5547,9 +5729,9 @@ private fun AmeApp(
                             if (pageReady) {
                                 Text(
                                     text = if (captureFailed) {
-                                         stringResource(R.string.profile_unavailable)
-                                     } else {
-                                         stringResource(R.string.switch_profile_hint)
+                                        stringResource(R.string.profile_unavailable)
+                                    } else {
+                                        stringResource(R.string.switch_profile_hint)
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -5940,7 +6122,6 @@ private fun AmeApp(
         // and mini player like every other alert. Backing out is a skip —
         // leaving the batch suspended on a dismissed dialog would hang the
         // upload with no way to reach the question again.
-        val uploadConflict by com.abhishek.ame.music.data.webdav.WebDavUploads.conflict.collectAsStateWithLifecycle()
         uploadConflict?.let { req ->
             var applyToAll by remember(req) { mutableStateOf(false) }
             val answer: (com.abhishek.ame.music.data.webdav.WebDavUploads.Choice) -> Unit = { choice ->
@@ -6038,7 +6219,7 @@ private fun AmeApp(
         if (showSpotifyCanvasAuth) {
             BackHandler { showSpotifyCanvasAuth = false }
             SpotifyCanvasAuthScreen(
-                onNavigateUp = { showSpotifyCanvasAuth = false }
+                onNavigateUp = { showSpotifyCanvasAuth = false },
             )
         }
 
@@ -6480,6 +6661,67 @@ private object PlayerSheetShape : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline =
         Outline.Rectangle(Rect(0f, -size.height, size.width, size.height))
 }
+
+/**
+ * Tracks vertical scroll speed to freeze backdrop re-recording during fast
+ * flings without affecting slow drags, settling frames, or predictive back.
+ * Reading [isFastFling] inside draw/layer scopes triggers zero recompositions
+ * and automatically schedules a settle capture when the fling decelerates.
+ */
+@Stable
+private class FlingFreezeController(
+    private val freezeVelocityPx: Float,
+    private val unfreezeVelocityPx: Float,
+) : NestedScrollConnection {
+    var isFastFling by mutableStateOf(false)
+        private set
+
+    private var lastScrollUptimeMs: Long = 0L
+
+    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        val dy = abs(available.y)
+        if (dy > 0.5f) {
+            val now = SystemClock.uptimeMillis()
+            val dtMs = (now - lastScrollUptimeMs).coerceIn(8L, 100L)
+            lastScrollUptimeMs = now
+            val speedPxPerSec = dy * 1000f / dtMs
+            if (speedPxPerSec >= freezeVelocityPx) {
+                isFastFling = true
+            } else if (isFastFling && speedPxPerSec <= unfreezeVelocityPx) {
+                isFastFling = false
+            }
+        }
+        return Offset.Zero
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        if (abs(available.y) >= freezeVelocityPx) {
+            isFastFling = true
+        }
+        return Velocity.Zero
+    }
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+        isFastFling = false
+        return Velocity.Zero
+    }
+
+    fun reset() {
+        isFastFling = false
+    }
+}
+
+/** Vertical scroll speed above which Liquid Glass holds its last capture mid-fling. */
+private val FLING_FREEZE_VELOCITY = 1_400.dp
+
+/** Vertical scroll speed below which Liquid Glass resumes live captures as a fling settles. */
+private val FLING_UNFREEZE_VELOCITY = 420.dp
+
+/** Minimum interval between full-tree LayerBackdrop captures on Home (~20 FPS max). */
+private const val HOME_BACKDROP_CAPTURE_INTERVAL_MS = 48L
+
+/** Minimum interval between full-tree LayerBackdrop captures on other tabs (~40 FPS max). */
+private const val DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS = 24L
 
 private const val TAB_HOME = 0
 private const val TAB_EXPLORE = 1

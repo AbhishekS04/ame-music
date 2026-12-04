@@ -1,13 +1,15 @@
 package com.abhishek.ame.music.ui.screens
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,27 +19,61 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AcUnit
+import androidx.compose.material.icons.rounded.BeachAccess
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.Celebration
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.Eco
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FitnessCenter
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.HeartBroken
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Landscape
+import androidx.compose.material.icons.rounded.NightsStay
+import androidx.compose.material.icons.rounded.Restaurant
+import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.SelfImprovement
+import androidx.compose.material.icons.rounded.Spa
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.WaterDrop
+import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material.icons.rounded.WbTwilight
+import androidx.compose.material.icons.rounded.Weekend
+import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.foundation.lazy.LazyListLayoutInfo
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -45,55 +81,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.foundation.gestures.ScrollableState
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import com.abhishek.ame.music.data.canvas.CanvasArtwork
-import com.abhishek.ame.music.ui.AppUi
-import com.abhishek.ame.music.ui.graphics.rememberSkyShader
-import com.abhishek.ame.music.ui.graphics.rememberPrismShader
-import com.abhishek.ame.music.ui.player.CanvasArtworkPlayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.BlendMode
-import com.abhishek.ame.music.ui.components.libraryGrid
-import com.abhishek.ame.music.ui.components.MOTION_FRAME_GAP_MS
-import com.abhishek.ame.music.ui.components.LIBRARY_GRID_SPACING
-import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.GridCells
-import com.abhishek.ame.music.ui.components.SHELF_CARD_WIDTH
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.clickable
-import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.PathOperation
-import kotlin.math.exp
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.CornerRadius
-import kotlin.math.hypot
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.PathMeasure
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,6 +102,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import com.abhishek.ame.music.data.canvas.CanvasArtwork
 import com.abhishek.ame.music.data.model.CARD_ART_PX
 import com.abhishek.ame.music.data.model.HEADER_ART_PX
 import com.abhishek.ame.music.data.model.TopPick
@@ -108,14 +110,24 @@ import com.abhishek.ame.music.data.model.TopPickKind
 import com.abhishek.ame.music.data.model.TopPickMood
 import com.abhishek.ame.music.data.model.artworkAt
 import com.abhishek.ame.music.sharedui.resources.*
+import com.abhishek.ame.music.ui.AppUi
+import com.abhishek.ame.music.ui.components.LIBRARY_GRID_SPACING
+import com.abhishek.ame.music.ui.components.MOTION_FRAME_GAP_MS
 import com.abhishek.ame.music.ui.components.PAGE_GUTTER
-import com.abhishek.ame.music.ui.components.rememberBlurredBackdrop
-import com.abhishek.ame.music.ui.components.ShelfRow
+import com.abhishek.ame.music.ui.components.SHELF_CARD_WIDTH
 import com.abhishek.ame.music.ui.components.SectionHeaderSkeleton
+import com.abhishek.ame.music.ui.components.ShelfRow
 import com.abhishek.ame.music.ui.components.ShimmerBox
 import com.abhishek.ame.music.ui.components.contextClick
+import com.abhishek.ame.music.ui.components.libraryGrid
 import com.abhishek.ame.music.ui.components.longPressMenuClickable
+import com.abhishek.ame.music.ui.components.rememberBlurredBackdrop
 import com.abhishek.ame.music.ui.components.thumbnailBorder
+import com.abhishek.ame.music.ui.graphics.rememberPrismShader
+import com.abhishek.ame.music.ui.graphics.rememberSkyShader
+import com.abhishek.ame.music.ui.player.CanvasArtworkPlayer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.PI
@@ -123,7 +135,6 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
-import kotlin.math.pow
 import kotlin.math.sin
 
 /*
@@ -150,6 +161,13 @@ private val TopPickShape = RoundedCornerShape(12.dp)
 
 private fun topPickWidth(available: Dp): Dp = minOf(available * TOP_PICK_FRACTION, TOP_PICK_MAX_WIDTH)
 
+private fun TopPick.usesContinuousClock(): Boolean = when (kind) {
+    TopPickKind.PERSONAL_STATION,
+    TopPickKind.DISCOVERY_STATION,
+    TopPickKind.MOOD -> true
+    else -> false
+}
+
 @Composable
 internal fun TopPicksShelf(
     picks: List<TopPick>,
@@ -169,13 +187,24 @@ internal fun TopPicksShelf(
         snapshotFlow { rowState.isScrollInProgress to clipOwner(rowState.layoutInfo, hasClip) }
             .collect { (scrolling, next) -> if (!scrolling) owner = next }
     }
-    val timeState = rememberContinuousTime()
-    CompositionLocalProvider(LocalContinuousTime provides timeState) {
-        Column(Modifier.padding(bottom = 26.dp)) {
-            SectionHeader(stringResource(Res.string.top_picks_for_you))
-            BoxWithConstraints {
-                val cardWidth = topPickWidth(maxWidth)
-                PausedWhileScrolling(rowState) {
+
+    // Only tick the continuous shader clock while at least one animated card is
+    // actually visible in the row's viewport, and pause on both Home and row scrolls.
+    val hasVisibleAnimatedCard = remember(rowState, picks) {
+        {
+            rowState.layoutInfo.visibleItemsInfo.any { info ->
+                picks.getOrNull(info.index)?.usesContinuousClock() == true
+            }
+        }
+    }
+
+    PausedWhileScrolling(rowState) {
+        val timeState = rememberContinuousTime(isActive = hasVisibleAnimatedCard)
+        CompositionLocalProvider(LocalContinuousTime provides timeState) {
+            Column(Modifier.padding(bottom = 26.dp)) {
+                SectionHeader(stringResource(Res.string.top_picks_for_you))
+                BoxWithConstraints {
+                    val cardWidth = topPickWidth(maxWidth)
                     ShelfRow(
                         contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -278,6 +307,12 @@ private fun cardText(pick: TopPick, listenerName: String?): CardText {
     }
 }
 
+private val FeaturedArtistFootScrim = Brush.verticalGradient(
+    0.45f to Color.Transparent,
+    0.72f to Color.Black.copy(alpha = 0.45f),
+    1f to Color.Black.copy(alpha = 0.82f),
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TopPickCard(
@@ -350,13 +385,7 @@ private fun TopPickCard(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.45f to Color.Transparent,
-                                0.72f to Color.Black.copy(alpha = 0.45f),
-                                1f to Color.Black.copy(alpha = 0.82f),
-                            ),
-                        ),
+                        .background(FeaturedArtistFootScrim),
                 )
                 eyebrowColor = PhotoEyebrow
                 branded = false
@@ -418,6 +447,16 @@ private fun CardCaption(text: CardText, eyebrowColor: Color, modifier: Modifier)
 /** The line above the title on a photo card: white, let through, as on Apple Music's phone app. */
 private val PhotoEyebrow = Color.White.copy(alpha = 0.62f)
 
+private val ReleaseFootScrim = Brush.verticalGradient(
+    0.6f to Color.Black.copy(alpha = 0.08f),
+    1f to Color.Black.copy(alpha = 0.38f),
+)
+
+private val ReleaseCoverFadeMask = Brush.verticalGradient(
+    0.78f to Color.Black,
+    1f to Color.Transparent,
+)
+
 /**
  * A release's card, as Apple Music draws one: the cover whole, as a square at
  * the top, and under it the cover's lower edge running on out of focus,
@@ -452,12 +491,7 @@ private fun ReleaseArt(url: String?, modifier: Modifier, motion: CardMotionSourc
         Box(
             Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.6f to Color.Black.copy(alpha = 0.08f),
-                        1f to Color.Black.copy(alpha = 0.38f),
-                    ),
-                ),
+                .background(ReleaseFootScrim),
         )
         AsyncImage(
             model = url.croppedAt(HEADER_ART_PX).whenArtworkReady(),
@@ -477,7 +511,7 @@ private fun ReleaseArt(url: String?, modifier: Modifier, motion: CardMotionSourc
                 .drawWithContent {
                     drawContent()
                     drawRect(
-                        Brush.verticalGradient(0.78f to Color.Black, 1f to Color.Transparent),
+                        brush = ReleaseCoverFadeMask,
                         blendMode = BlendMode.DstIn,
                     )
                 },
@@ -694,29 +728,39 @@ private fun loopPhase(periodMs: Int): State<Float> {
     return phase
 }
 
-/** Shared continuous monotonic time counter for shelf animations, tied directly to VSYNC. */
+/** Shared continuous monotonic time counter for shelf animations, throttled by [MOTION_FRAME_GAP_MS]. */
 private val LocalContinuousTime = compositionLocalOf<State<Float>> { mutableFloatStateOf(0f) }
 
 @Composable
-private fun rememberContinuousTime(): State<Float> {
+private fun rememberContinuousTime(
+    isActive: () -> Boolean = { true },
+): State<Float> {
     val timeState = remember { mutableFloatStateOf(0f) }
     val running = LocalArtworkMotion.current
     val scrolling = LocalArtworkScrolling.current
+    val currentIsActive by rememberUpdatedState(isActive)
     LaunchedEffect(running, scrolling) {
         if (!running) return@LaunchedEffect
         var last = Long.MIN_VALUE
         while (true) {
-            if (scrolling()) {
-                snapshotFlow { scrolling() }.first { !it }
+            if (scrolling() || !currentIsActive()) {
+                snapshotFlow { !scrolling() && currentIsActive() }.first { it }
                 last = Long.MIN_VALUE
             }
             withFrameNanos { now ->
-                if (last != Long.MIN_VALUE) {
-                    val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    timeState.floatValue += dt
+                if (!scrolling() && currentIsActive()) {
+                    if (last != Long.MIN_VALUE) {
+                        val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.06f)
+                        timeState.floatValue += dt
+                    }
+                    last = now
+                } else {
+                    last = Long.MIN_VALUE
                 }
-                last = now
             }
+            // Match loopPhase cadence so slow organic shaders don't spin at 120Hz
+            // and force full-screen backdrop/haze re-recordings every VSYNC.
+            delay(MOTION_FRAME_GAP_MS)
         }
     }
     return timeState
@@ -790,40 +834,47 @@ private fun PersonalStationArt(modifier: Modifier = Modifier) {
         swirl = 28f,
     )
     val timeState = LocalContinuousTime.current
-    Canvas(modifier.then(RetainedArt)) {
-        if (skyShader != null) {
-            val t = timeState.value * (14f / 100f) * 1.2f + 26.09f
-            skyShader.updateTimeAndSize(t, size.width, size.height)
-            drawRect(skyShader.brush)
-        } else {
-            // Base Stratified Celestial Atmosphere Gradient (fallback)
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.00f to Color(0xFF91A0DA),
-                    0.08f to Color(0xFFAFBEE8),
-                    0.15f to Color(0xFFB9C8F2),
-                    0.22f to Color(0xFFB4C3F0),
-                    0.30f to Color(0xFF8C9BD7),
-                    0.36f to Color(0xFF6470B4),
-                    0.42f to Color(0xFF414887),
-                    0.48f to Color(0xFF2D325E),
-                    0.55f to Color(0xFF191C41),
-                    0.65f to Color(0xFF111339),
-                    0.75f to Color(0xFF0A0C32),
-                    0.85f to NightSkyMidnight,
-                    1.00f to NightSkyMidnight,
+    Spacer(
+        modifier
+            .then(RetainedArt)
+            .drawWithCache {
+                val fallbackBrush = if (skyShader == null) {
+                    Brush.verticalGradient(
+                        0.00f to Color(0xFF91A0DA),
+                        0.08f to Color(0xFFAFBEE8),
+                        0.15f to Color(0xFFB9C8F2),
+                        0.22f to Color(0xFFB4C3F0),
+                        0.30f to Color(0xFF8C9BD7),
+                        0.36f to Color(0xFF6470B4),
+                        0.42f to Color(0xFF414887),
+                        0.48f to Color(0xFF2D325E),
+                        0.55f to Color(0xFF191C41),
+                        0.65f to Color(0xFF111339),
+                        0.75f to Color(0xFF0A0C32),
+                        0.85f to NightSkyMidnight,
+                        1.00f to NightSkyMidnight,
+                    )
+                } else {
+                    null
+                }
+                val footScrimBrush = Brush.verticalGradient(
+                    0.60f to Color.Transparent,
+                    1.00f to NightSkyMidnight.copy(alpha = 0.82f),
                 )
-            )
-        }
+                onDrawBehind {
+                    if (skyShader != null) {
+                        val t = timeState.value * (14f / 100f) * 1.2f + 26.09f
+                        skyShader.updateTimeAndSize(t, size.width, size.height)
+                        drawRect(skyShader.brush)
+                    } else if (fallbackBrush != null) {
+                        drawRect(brush = fallbackBrush)
+                    }
 
-        // Contrast foot scrim for crystal clear typography legibility
-        drawRect(
-            brush = Brush.verticalGradient(
-                0.60f to Color.Transparent,
-                1.00f to NightSkyMidnight.copy(alpha = 0.82f),
-            )
-        )
-    }
+                    // Contrast foot scrim for crystal clear typography legibility
+                    drawRect(brush = footScrimBrush)
+                }
+            },
+    )
 }
 
 /**
@@ -869,76 +920,81 @@ private fun DiscoveryStationArt(modifier: Modifier = Modifier) {
     val prismShader = rememberPrismShader()
     val timeState = LocalContinuousTime.current
 
-    Canvas(modifier.then(RetainedArt)) {
-        val w = size.width
-        val h = size.height
-        val oTime = timeState.value * (40f / 100f) * 1.2f + 20.75f
+    Spacer(
+        modifier
+            .then(RetainedArt)
+            .drawWithCache {
+                val footScrimBrush = Brush.verticalGradient(
+                    0.60f to Color.Transparent,
+                    1.00f to Color(0xFF1E0713).copy(alpha = 0.52f),
+                )
+                onDrawBehind {
+                    val w = size.width
+                    val h = size.height
+                    val oTime = timeState.value * (40f / 100f) * 1.2f + 20.75f
 
-        if (prismShader != null) {
-            prismShader.updateTimeAndSize(oTime, w, h)
-            drawRect(prismShader.brush)
-        } else {
-            // 1. Deep Ink Purple base field
-            drawRect(CherryPopStops[0])
+                    if (prismShader != null) {
+                        prismShader.updateTimeAndSize(oTime, w, h)
+                        drawRect(prismShader.brush)
+                    } else {
+                        // 1. Deep Ink Purple base field
+                        drawRect(CherryPopStops[0])
 
-            // 2. FeralUI Prism Valley slats (fallback)
-            val a = 11f
-            val c = oTime * 0.48f
-            val pFloor = floor(-c).toInt()
-            val gCeil = ceil(a - c).toInt()
-            val en = 24
+                        // 2. FeralUI Prism Valley slats (fallback)
+                        val a = 11f
+                        val c = oTime * 0.48f
+                        val pFloor = floor(-c).toInt()
+                        val gCeil = ceil(a - c).toInt()
+                        val en = 24
 
-            for (ySign in intArrayOf(-1, 1)) {
-                for (b in pFloor until gCeil) {
-                    val bFloat = b.toFloat()
-                    val F = ((bFloat + c) / a).coerceAtLeast(0f)
-                    val C = ((bFloat + 1f + c) / a).coerceAtMost(1f)
-                    if (C <= F) continue
+                        for (ySign in intArrayOf(-1, 1)) {
+                            for (b in pFloor until gCeil) {
+                                val bFloat = b.toFloat()
+                                val F = ((bFloat + c) / a).coerceAtLeast(0f)
+                                val C = ((bFloat + 1f + c) / a).coerceAtMost(1f)
+                                if (C <= F) continue
 
-                    val E = if (ySign < 0) (1f - C) / 2f else (1f + F) / 2f
-                    val L = if (ySign < 0) (1f - F) / 2f else (1f + C) / 2f
-                    val D = (E + L) / 2f
-                    val P = (D - 0.5f) * 2f
-                    val m = 0.5f - 0.5f * cos(abs(P).coerceAtMost(1f) * PI.toFloat())
-                    val S = 1f - m // valley shape
-                    val v = 0.015f * sin(oTime * 0.32f)
-                    val R = 0.28f + S * 0.36f + v
-                    val I = 0.025f * sin(bFloat * 1.8f) + 0.012f * sin(bFloat * 0.73f + oTime * 0.24f)
-                    val T = 0.74f
+                                val E = if (ySign < 0) (1f - C) / 2f else (1f + F) / 2f
+                                val L = if (ySign < 0) (1f - F) / 2f else (1f + C) / 2f
+                                val D = (E + L) / 2f
+                                val P = (D - 0.5f) * 2f
+                                val m = 0.5f - 0.5f * cos(abs(P).coerceAtMost(1f) * PI.toFloat())
+                                val S = 1f - m // valley shape
+                                val v = 0.015f * sin(oTime * 0.32f)
+                                val R = 0.28f + S * 0.36f + v
+                                val I = 0.025f * sin(bFloat * 1.8f) + 0.012f * sin(bFloat * 0.73f + oTime * 0.24f)
+                                val T = 0.74f
 
-                    val slatColors = List(en) { le ->
-                        val O = le / (en - 1f)
-                        val underscore = smoothstep((O - R + 0.22f) / T)
-                        val W = 0.02f
-                        val H = (W + (0.98f - W) * underscore + I).coerceIn(0f, 1f)
-                        sampleCherryPop(H)
+                                val slatColors = List(en) { le ->
+                                    val O = le / (en - 1f)
+                                    val underscore = smoothstep((O - R + 0.22f) / T)
+                                    val W = 0.02f
+                                    val H = (W + (0.98f - W) * underscore + I).coerceIn(0f, 1f)
+                                    sampleCherryPop(H)
+                                }
+
+                                val slatBrush = Brush.verticalGradient(
+                                    colors = slatColors,
+                                    startY = 0f,
+                                    endY = h,
+                                )
+
+                                val slatLeft = E * w
+                                val slatW = (L - E) * w + 0.75f // Overlap by 0.75px to ensure no seam gaps
+                                drawRect(
+                                    brush = slatBrush,
+                                    topLeft = Offset(slatLeft, 0f),
+                                    size = Size(slatW, h),
+                                )
+                            }
+                        }
                     }
 
-                    val slatBrush = Brush.verticalGradient(
-                        colors = slatColors,
-                        startY = 0f,
-                        endY = h,
-                    )
-
-                    val slatLeft = E * w
-                    val slatW = (L - E) * w + 0.75f // Overlap by 0.75px to ensure no seam gaps
-                    drawRect(
-                        brush = slatBrush,
-                        topLeft = Offset(slatLeft, 0f),
-                        size = Size(slatW, h),
-                    )
+                    // Subtle foot scrim to ensure caption text is crisp and readable over peach silk
+                    drawRect(brush = footScrimBrush)
                 }
-            }
-        }
-
-        // Subtle foot scrim to ensure caption text is crisp and readable over peach silk
-        drawRect(
-            brush = Brush.verticalGradient(
-                0.60f to Color.Transparent,
-                1.00f to Color(0xFF1E0713).copy(alpha = 0.52f),
-            )
-        )
-    }
+            },
+    )
 }
 
 // ---- Mood for You -------------------------------------------------------------
@@ -1119,19 +1175,16 @@ private fun TopPickMood.lineRes() = when (this) {
 }
 
 /**
- * A mood's artwork — animated FeralUI Sky gradient backdrop.
- * Smooth undulating organic clouds, completely free of SVGs/emblems.
- * [square] is a Find Your Mood tile; otherwise it's a tall Top Picks card.
+ * A mood's artwork for Top Picks ("Mood for You") — animated FeralUI Sky gradient backdrop.
+ * Smooth undulating organic clouds for tall Top Picks cards.
  */
 @Composable
 private fun MoodArt(
     mood: TopPickMood,
     style: MoodStyle,
     modifier: Modifier = Modifier,
-    square: Boolean = false,
-    still: Boolean = false,
 ) {
-    val skyShader = if (still) null else rememberSkyShader(
+    val skyShader = rememberSkyShader(
         tonesHigh = style.tonesHigh,
         tonesMain = style.tonesMain,
         tonesMid  = style.tonesMid,
@@ -1142,59 +1195,98 @@ private fun MoodArt(
     )
     val timeState = LocalContinuousTime.current
 
-    Canvas(if (still) modifier else modifier.graphicsLayer()) {
-        if (skyShader != null) {
-            val baseT = if (still) 0f else timeState.value
-            val t = baseT * (style.speed / 100f) * 1.2f + (mood.ordinal * 7.3f) % 30f
-            skyShader.updateTimeAndSize(t, size.width, size.height)
-            drawRect(skyShader.brush)
-        } else {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.00f to style.tonesHigh,
-                    0.35f to style.tonesMain,
-                    0.65f to style.tonesMid,
-                    1.00f to style.tonesLow,
+    Spacer(
+        modifier
+            .then(RetainedArt)
+            .drawWithCache {
+                val fallbackBrush = if (skyShader == null) {
+                    Brush.verticalGradient(
+                        0.00f to style.tonesHigh,
+                        0.35f to style.tonesMain,
+                        0.65f to style.tonesMid,
+                        1.00f to style.tonesLow,
+                    )
+                } else {
+                    null
+                }
+                val footScrimBrush = Brush.verticalGradient(
+                    0.60f to Color.Transparent,
+                    1.00f to style.tonesLow.copy(alpha = 0.55f),
                 )
-            )
-        }
+                val speedFactor = (style.speed / 100f) * 1.2f
+                val moodPhaseOffset = (mood.ordinal * 7.3f) % 30f
+                onDrawBehind {
+                    if (skyShader != null) {
+                        val t = timeState.value * speedFactor + moodPhaseOffset
+                        skyShader.updateTimeAndSize(t, size.width, size.height)
+                        drawRect(skyShader.brush)
+                    } else if (fallbackBrush != null) {
+                        drawRect(brush = fallbackBrush)
+                    }
 
-        // Contrast foot scrim for crystal clear legibility
-        drawRect(
-            brush = Brush.verticalGradient(
-                0.60f to Color.Transparent,
-                1.00f to style.tonesLow.copy(alpha = 0.55f),
-            )
-        )
-    }
+                    // Contrast foot scrim for crystal clear legibility
+                    drawRect(brush = footScrimBrush)
+                }
+            },
+    )
 }
 
 
 // ---- Find Your Mood -----------------------------------------------------------
 
+private data class MoodTileVisual(
+    val color: Color,
+    val icon: ImageVector,
+)
+
+private fun TopPickMood.tileVisual(): MoodTileVisual = when (this) {
+    TopPickMood.ENERGY -> MoodTileVisual(Color(0xFF16A34A), Icons.Rounded.Bolt)
+    TopPickMood.RELAX -> MoodTileVisual(Color(0xFF0284C7), Icons.Rounded.Spa)
+    TopPickMood.FEELING_BLUE -> MoodTileVisual(Color(0xFF3B5998), Icons.Rounded.WaterDrop)
+    TopPickMood.FEEL_GOOD -> MoodTileVisual(Color(0xFFD97706), Icons.Rounded.WbSunny)
+    TopPickMood.FOCUS -> MoodTileVisual(Color(0xFF475569), Icons.Rounded.CenterFocusStrong)
+    TopPickMood.HEARTBREAK -> MoodTileVisual(Color(0xFFB91C1C), Icons.Rounded.HeartBroken)
+    TopPickMood.LOVE -> MoodTileVisual(Color(0xFFDB2777), Icons.Rounded.Favorite)
+    TopPickMood.AFTER_HOURS -> MoodTileVisual(Color(0xFF312E81), Icons.Rounded.DarkMode)
+    TopPickMood.ALONE_TIME -> MoodTileVisual(Color(0xFF0F766E), Icons.Rounded.SelfImprovement)
+    TopPickMood.CHILL -> MoodTileVisual(Color(0xFF2563EB), Icons.Rounded.AcUnit)
+    TopPickMood.COMMUTING -> MoodTileVisual(Color(0xFF1D4ED8), Icons.Rounded.DirectionsCar)
+    TopPickMood.EATING_COOKING -> MoodTileVisual(Color(0xFFC2410C), Icons.Rounded.Restaurant)
+    TopPickMood.EVENING -> MoodTileVisual(Color(0xFF5B21B6), Icons.Rounded.NightsStay)
+    TopPickMood.FITNESS -> MoodTileVisual(Color(0xFFEA580C), Icons.Rounded.FitnessCenter)
+    TopPickMood.GAMING -> MoodTileVisual(Color(0xFF7C3AED), Icons.Rounded.SportsEsports)
+    TopPickMood.HOME -> MoodTileVisual(Color(0xFF2F855A), Icons.Rounded.Home)
+    TopPickMood.MORNING -> MoodTileVisual(Color(0xFFE08E00), Icons.Rounded.WbTwilight)
+    TopPickMood.MOTIVATION -> MoodTileVisual(Color(0xFF059669), Icons.Rounded.RocketLaunch)
+    TopPickMood.OUTDOORS -> MoodTileVisual(Color(0xFF15803D), Icons.Rounded.Landscape)
+    TopPickMood.PARTY -> MoodTileVisual(Color(0xFFC026D3), Icons.Rounded.Celebration)
+    TopPickMood.SLEEP -> MoodTileVisual(Color(0xFF1E293B), Icons.Rounded.Bedtime)
+    TopPickMood.SOCIAL -> MoodTileVisual(Color(0xFFE11D48), Icons.Rounded.Groups)
+    TopPickMood.SPORTS -> MoodTileVisual(Color(0xFFDC2626), Icons.Rounded.EmojiEvents)
+    TopPickMood.SUMMERTIME -> MoodTileVisual(Color(0xFFE86A17), Icons.Rounded.BeachAccess)
+    TopPickMood.HOLIDAY -> MoodTileVisual(Color(0xFF9F1239), Icons.Rounded.CardGiftcard)
+    TopPickMood.WEEKEND -> MoodTileVisual(Color(0xFF9333EA), Icons.Rounded.Weekend)
+    TopPickMood.WELLBEING -> MoodTileVisual(Color(0xFF0D9488), Icons.Rounded.Eco)
+    TopPickMood.WORK -> MoodTileVisual(Color(0xFF334155), Icons.Rounded.Work)
+}
+
 /**
- * Apple Music's Find Your Mood shelf: its seven moods as square tiles, each
- * named under it, and Show all on the heading for the activities as well —
- * the grid [MoodGridPage] lays out. A tile plays that mood's station, the same
- * queue a Mood for You card starts.
+ * Apple Music's Find Your Mood shelf: its seven moods as square static-color tiles
+ * with a centered mood SVG icon, each named under it, and Show all on the heading
+ * for the activities as well — the grid [MoodGridPage] lays out.
  */
 @Composable
 internal fun FindYourMoodShelf(onClick: (TopPickMood, String) -> Unit, onShowAll: () -> Unit) {
     val rowState = rememberLazyListState()
-    val timeState = rememberContinuousTime()
-    CompositionLocalProvider(LocalContinuousTime provides timeState) {
-        PausedWhileScrolling(rowState) {
-            Column(Modifier.padding(bottom = 26.dp)) {
-                SectionHeader(stringResource(Res.string.find_your_mood), onShowAll = onShowAll)
-                ShelfRow(
-                    contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    state = rowState,
-                ) {
-                    items(TopPickMood.entries.filter { it.isCoreMood }, key = { it.name }) { mood ->
-                        MoodTile(mood, onClick, Modifier.width(SHELF_CARD_WIDTH))
-                    }
-                }
+    Column(Modifier.padding(bottom = 26.dp)) {
+        SectionHeader(stringResource(Res.string.find_your_mood), onShowAll = onShowAll)
+        ShelfRow(
+            contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            state = rowState,
+        ) {
+            items(TopPickMood.entries.filter { it.isCoreMood }, key = { it.name }) { mood ->
+                MoodTile(mood, onClick, Modifier.width(SHELF_CARD_WIDTH))
             }
         }
     }
@@ -1211,46 +1303,49 @@ fun MoodGridPage(
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
-    val timeState = rememberContinuousTime()
-    CompositionLocalProvider(LocalContinuousTime provides timeState) {
-        PausedWhileScrolling(gridState) {
-            BoxWithConstraints(modifier.fillMaxSize()) {
-                val grid = libraryGrid(maxWidth - PAGE_GUTTER * 2)
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(grid.columns),
-                    state = gridState,
-                    contentPadding = contentPadding,
-                    horizontalArrangement = Arrangement.spacedBy(LIBRARY_GRID_SPACING),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.padding(horizontal = PAGE_GUTTER),
-                ) {
-                    gridItems(TopPickMood.entries, key = { it.name }) { mood ->
-                        MoodTile(mood, onClick, Modifier.fillMaxWidth(), still = false)
-                    }
-                }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val grid = libraryGrid(maxWidth - PAGE_GUTTER * 2)
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(grid.columns),
+            state = gridState,
+            contentPadding = contentPadding,
+            horizontalArrangement = Arrangement.spacedBy(LIBRARY_GRID_SPACING),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+            modifier = Modifier.padding(horizontal = PAGE_GUTTER),
+        ) {
+            gridItems(TopPickMood.entries, key = { it.name }) { mood ->
+                MoodTile(mood, onClick, Modifier.fillMaxWidth())
             }
         }
     }
 }
 
-/** A mood's square tile and its name under it, sized like a [ShelfCard]. */
+/** A mood's square static-color tile with a centered SVG icon and its name under it. */
 @Composable
 private fun MoodTile(
     mood: TopPickMood,
     onClick: (TopPickMood, String) -> Unit,
     modifier: Modifier = Modifier,
-    still: Boolean = false,
 ) {
     val title = stringResource(mood.titleRes())
+    val visual = mood.tileVisual()
     Column(modifier.clickable { onClick(mood, title) }) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
                 .clip(RoundedCornerShape(12.dp))
+                .background(visual.color)
                 .thumbnailBorder(RoundedCornerShape(12.dp)),
         ) {
-            MoodArt(mood, mood.style(), Modifier.fillMaxSize(), square = true, still = still)
+            Icon(
+                imageVector = visual.icon,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.94f),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(maxWidth * 0.42f),
+            )
             Icon(
                 painter = painterResource(Res.drawable.ic_logo),
                 contentDescription = null,
@@ -1303,8 +1398,11 @@ private fun ArtistCollageArt(
     palette: CollagePalette,
     modifier: Modifier,
 ) {
+    val backgroundBrush = remember(palette) {
+        Brush.verticalGradient(listOf(palette.top, palette.bottom))
+    }
     BoxWithConstraints(
-        modifier.background(Brush.verticalGradient(listOf(palette.top, palette.bottom))),
+        modifier.background(backgroundBrush),
     ) {
         val w = maxWidth
         val h = maxHeight

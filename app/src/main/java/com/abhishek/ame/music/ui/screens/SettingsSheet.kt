@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.LocalOffer
 import androidx.compose.material.icons.rounded.MusicOff
 import androidx.compose.material.icons.rounded.MotionPhotosOff
+import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Person
@@ -87,6 +88,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
 import com.abhishek.ame.music.data.AppUpdateChecker
 import com.abhishek.ame.music.data.lyrics.translationLanguageName
+import com.abhishek.ame.music.ui.components.sky.AndroidSkyLocationProvider
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -245,6 +247,7 @@ fun SettingsScreen(
     val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
     val listenTogetherButton by AppSettings.showListenTogetherButton.collectAsStateWithLifecycle()
     val showTabBarLabels by AppSettings.showTabBarLabels.collectAsStateWithLifecycle()
+    val liveSkyHomeBackground by AppSettings.liveSkyHomeBackground.collectAsStateWithLifecycle()
     val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val liquidGlass by AppSettings.liquidGlass.collectAsStateWithLifecycle()
@@ -344,6 +347,18 @@ fun SettingsScreen(
     var showPerformanceConfirmation by remember { mutableStateOf(false) }
     val backupScope = rememberCoroutineScope()
 
+    var hasLocationPermission by remember(context) {
+        mutableStateOf(AndroidSkyLocationProvider.hasLocationPermission(context))
+    }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val granted = results.values.any { it } || AndroidSkyLocationProvider.hasLocationPermission(context)
+        hasLocationPermission = granted
+        if (granted) {
+            AppSettings.requestLiveSkySync()
+        }
+    }
     val batterySettingsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
@@ -1000,6 +1015,37 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { AppSettings.setShowTabBarLabels(!showTabBarLabels) },
+                )
+            }
+            row("Live Sky Home Background", "sky", "dither", "clock", "weather", "gps", "location", "background", "home", "clouds", "stars") {
+                val toggleLiveSky: (Boolean) -> Unit = { enabled ->
+                    AppSettings.setLiveSkyHomeBackground(enabled)
+                    if (enabled) {
+                        val granted = AndroidSkyLocationProvider.hasLocationPermission(context)
+                        hasLocationPermission = granted
+                        if (!granted) {
+                            AppSettings.markLiveSkyLocationPrompted()
+                            locationPermissionLauncher.launch(AndroidSkyLocationProvider.PERMISSIONS)
+                        } else {
+                            AppSettings.requestLiveSkySync()
+                        }
+                    }
+                }
+                SettingsRow(
+                    icon = Icons.Rounded.NightsStay,
+                    title = "Live Sky Background",
+                    subtitle = when {
+                        !liveSkyHomeBackground -> "Live GPS weather & clock-synced dithered sky on Home"
+                        hasLocationPermission -> "Syncing with GPS location, weather & local clock"
+                        else -> "Syncing with local clock · Enable location for live weather"
+                    },
+                    trailing = {
+                        IosSwitch(
+                            checked = liveSkyHomeBackground,
+                            onCheckedChange = toggleLiveSky,
+                        )
+                    },
+                    onClick = { toggleLiveSky(!liveSkyHomeBackground) },
                 )
             }
             val liquidGlassTitle = stringResource(R.string.liquid_glass)

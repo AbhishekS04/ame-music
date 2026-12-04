@@ -1,18 +1,9 @@
 package com.abhishek.ame.music.ui.screens
 
-import com.abhishek.ame.music.ui.components.trackArtSize
-import com.abhishek.ame.music.ui.components.contextClick
-import com.abhishek.ame.music.ui.AppUi
-import com.abhishek.ame.music.sharedui.resources.*
-import org.jetbrains.compose.resources.painterResource
-import org.jetbrains.compose.resources.DrawableResource
-import androidx.compose.foundation.Image
-import org.jetbrains.compose.resources.stringResource
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import com.abhishek.ame.music.ui.components.longPressMenuClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,21 +19,29 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import com.abhishek.ame.music.ui.components.ShelfRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -54,15 +53,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Cached
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Storage
-import com.abhishek.ame.music.ui.icons.AmeIcons
 import coil3.compose.AsyncImage
 import com.abhishek.ame.music.data.model.CARD_ART_PX
 import com.abhishek.ame.music.data.model.HEADER_ART_PX
@@ -74,43 +67,68 @@ import com.abhishek.ame.music.data.model.Song
 import com.abhishek.ame.music.data.model.TopPick
 import com.abhishek.ame.music.data.model.TopPickMood
 import com.abhishek.ame.music.data.model.UiState
-import java.util.Locale
 import com.abhishek.ame.music.data.model.artworkAt
+import com.abhishek.ame.music.sharedui.resources.*
 import com.abhishek.ame.music.ui.components.HERO_CARD_RATIO
 import com.abhishek.ame.music.ui.components.MessageState
 import com.abhishek.ame.music.ui.components.PAGE_GUTTER
-import com.abhishek.ame.music.ui.components.RowMoreButton
 import com.abhishek.ame.music.ui.components.PullToRefresh
+import com.abhishek.ame.music.ui.components.RowMoreButton
 import com.abhishek.ame.music.ui.components.SHELF_CARD_WIDTH
 import com.abhishek.ame.music.ui.components.SearchPlayingBars
+import com.abhishek.ame.music.ui.components.ShelfRow
 import com.abhishek.ame.music.ui.components.SignInBanner
+import com.abhishek.ame.music.ui.components.contextClick
 import com.abhishek.ame.music.ui.components.feedMoreSkeleton
 import com.abhishek.ame.music.ui.components.feedSkeleton
-import com.abhishek.ame.music.ui.components.recentlyPlayedSkeleton
 import com.abhishek.ame.music.ui.components.heroCardWidth
+import com.abhishek.ame.music.ui.components.longPressMenuClickable
+import com.abhishek.ame.music.ui.components.recentlyPlayedSkeleton
 import com.abhishek.ame.music.ui.components.thumbnailBorder
+import com.abhishek.ame.music.ui.components.trackArtSize
 import com.abhishek.ame.music.ui.components.trackColumnWidth
+import com.abhishek.ame.music.ui.icons.AmeIcons
 import com.abhishek.ame.music.ui.player.MeshGradientBackground
 import com.abhishek.ame.music.ui.player.MeshPalette
+import org.jetbrains.compose.resources.DrawableResource
+import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.stringResource
 
 /** How far the Listen now heading and feed sit above the shared top inset. */
 private val HOME_TITLE_LIFT = 28.dp
 
 private const val RECENTS_TITLE = "Recents"
 private const val RECENT_TRACKS_PER_COLUMN = 4
+private const val CARD_SUBTITLE_DELIMITER = " • "
 
 private val TrackThumbShape = RoundedCornerShape(7.dp)
 private val ShelfCardShape = RoundedCornerShape(12.dp)
 private val HeroCardShape = RoundedCornerShape(18.dp)
+private val HeroCardScrim = Brush.verticalGradient(
+    listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
+)
 
-private fun List<ShelfItem>.playingItemMatcher(song: Song?): (ShelfItem) -> Boolean {
-    song ?: return { false }
+@Immutable
+private sealed interface PlayingMatch {
+    data object None : PlayingMatch
+    data class ByVideoId(val videoId: String) : PlayingMatch
+    data class ByItem(val item: ShelfItem) : PlayingMatch
+
+    fun matches(candidate: ShelfItem): Boolean = when (this) {
+        None -> false
+        is ByVideoId -> candidate.videoId == videoId
+        is ByItem -> candidate == item
+    }
+}
+
+private fun List<ShelfItem>.resolvePlayingMatch(song: Song?): PlayingMatch {
+    song ?: return PlayingMatch.None
     // The card that was played, when the shelf holds it, and only that one —
     // see [com.abhishek.ame.music.data.model.playingRowMatcher], which rows use.
-    if (any { it.videoId == song.videoId }) return { it.videoId == song.videoId }
+    if (any { it.videoId == song.videoId }) return PlayingMatch.ByVideoId(song.videoId)
     val byName = firstOrNull { it.videoId != null && it.title == song.title && it.subtitle == song.artist }
-        ?: return { false }
-    return { it == byName }
+        ?: return PlayingMatch.None
+    return PlayingMatch.ByItem(byName)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -167,102 +185,120 @@ fun HomeScreen(
     /** Whether the Top Picks and mood artwork may animate — see [LocalArtworkMotion]. */
     artworkMotion: Boolean = true,
 ) {
+    // Isolate playback state reads inside individual item slots so changing the
+    // current song or toggling play/pause never recomposes unaffected shelves.
+    val currentSongState = rememberUpdatedState(currentSong)
+    val isPlayingState = rememberUpdatedState(isPlaying)
+
+    // Stabilize callback references so shelves and cards skip cleanly on parent recompositions.
+    val latestOnItemClick by rememberUpdatedState(onItemClick)
+    val latestOnItemLongPress by rememberUpdatedState(onItemLongPress)
+    val hasLongPress = onItemLongPress != null
+    val stableOnItemClick: (ShelfItem, String) -> Unit = remember {
+        { item, shelfTitle -> latestOnItemClick(item, shelfTitle) }
+    }
+    val stableOnItemLongPress: ((ShelfItem) -> Unit)? = remember(hasLongPress) {
+        if (hasLongPress) { item -> latestOnItemLongPress?.invoke(item) } else null
+    }
+
+    val feedContentPadding = remember(contentPadding, title) {
+        if (title != null) {
+            PaddingValues(
+                top = (contentPadding.calculateTopPadding() - HOME_TITLE_LIFT).coerceAtLeast(0.dp),
+                bottom = contentPadding.calculateBottomPadding(),
+            )
+        } else {
+            contentPadding
+        }
+    }
+
     // Top Picks' pictures and motion wait for the feed — see LocalArtworkImages.
     val feedReady = state !is UiState.Loading
     CompositionLocalProvider(
         LocalArtworkMotion provides (artworkMotion && feedReady),
         LocalArtworkImages provides feedReady,
     ) {
-    // The loops also hold still while the feed is being scrolled — see
-    // LocalArtworkScrolling for why that is asked rather than provided.
-    PausedWhileScrolling(listState) {
-
-    PullToRefresh(
-        refreshing = refreshing,
-        onRefresh = onRefresh,
-        state = pullState,
-        modifier = modifier,
-    ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            // The heading sits higher than the other tabs' first row: pull the
-            // whole feed up by [HOME_TITLE_LIFT] with it.
-            contentPadding = if (title != null) {
-                PaddingValues(
-                    top = (contentPadding.calculateTopPadding() - HOME_TITLE_LIFT).coerceAtLeast(0.dp),
-                    bottom = contentPadding.calculateBottomPadding(),
-                )
-            } else {
-                contentPadding
-            },
-        ) {
-            if (title != null) {
-                item { HomeTitle(title) }
-            }
-            if (!signedIn && onSignIn != null) {
-                item {
-                    // Read in this item, so a scroll starting or ending
-                    // recomposes the banner alone.
-                    SignInBanner(
-                        onSignIn = onSignIn,
-                        modifier = Modifier.padding(bottom = 8.dp),
-                        motion = LocalArtworkMotion.current && !listState.isScrollInProgress,
-                    )
-                }
-            }
-            if (onTopPickClick != null) {
-                when {
-                    !topPicks.isNullOrEmpty() -> item(key = "top-picks") {
-                        TopPicksShelf(
-                            picks = topPicks,
-                            listenerName = listenerName,
-                            onClick = onTopPickClick,
-                            onLongPress = onTopPickLongPress,
-                        )
+        // The loops also hold still while the feed is being scrolled — see
+        // LocalArtworkScrolling for why that is asked rather than provided.
+        PausedWhileScrolling(listState) {
+            PullToRefresh(
+                refreshing = refreshing,
+                onRefresh = onRefresh,
+                state = pullState,
+                modifier = modifier,
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    // The heading sits higher than the other tabs' first row: pull the
+                    // whole feed up by [HOME_TITLE_LIFT] with it.
+                    contentPadding = feedContentPadding,
+                ) {
+                    if (title != null) {
+                        item(key = "home-title") { HomeTitle(title) }
                     }
-                    topPicks == null && topPicksLoading -> topPicksSkeleton()
-                }
-            }
-            when (state) {
-                is UiState.Loading -> {
-                    if (recentlyPlayedLoading) {
-                        recentlyPlayedSkeleton()
-                        // Recents owns the leading layout while its request is
-                        // pending, so the feed behind it starts with ordinary
-                        // shelf placeholders rather than another hero card.
-                        feedSkeleton(firstIsHero = false)
-                    } else {
-                        feedSkeleton(firstIsHero = leadHero)
+                    if (!signedIn && onSignIn != null) {
+                        item(key = "sign-in-banner") {
+                            // Read in this item, so a scroll starting or ending
+                            // recomposes the banner alone.
+                            SignInBanner(
+                                onSignIn = onSignIn,
+                                modifier = Modifier.padding(bottom = 8.dp),
+                                motion = LocalArtworkMotion.current && !listState.isScrollInProgress,
+                            )
+                        }
                     }
-                }
-                is UiState.Error -> item {
-                    MessageState(state.message, actionLabel = stringResource(Res.string.retry), onAction = onRetry)
-                }
-                is UiState.Success -> {
-                    if (recentlyPlayedLoading) {
-                        recentlyPlayedSkeleton()
+                    if (onTopPickClick != null) {
+                        when {
+                            !topPicks.isNullOrEmpty() -> item(key = "top-picks") {
+                                TopPicksShelf(
+                                    picks = topPicks,
+                                    listenerName = listenerName,
+                                    onClick = onTopPickClick,
+                                    onLongPress = onTopPickLongPress,
+                                )
+                            }
+                            topPicks == null && topPicksLoading -> topPicksSkeleton()
+                        }
                     }
-                    // The loading skeleton already owns the hero slot. Until
-                    // Recently Played lands, every real shelf must retain its
-                    // compact-card layout instead of briefly becoming a hero.
-                    itemsIndexedShelves(
-                        shelves = state.data,
-                        onMoodClick = onMoodClick,
-                        onMoodsShowAll = onMoodsShowAll,
-                        onItemClick = onItemClick,
-                        onItemLongPress = onItemLongPress,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        firstIsHero = leadHero && !recentlyPlayedLoading,
-                    )
-                    if (loadingMore) feedMoreSkeleton()
+                    when (state) {
+                        is UiState.Loading -> {
+                            if (recentlyPlayedLoading) {
+                                recentlyPlayedSkeleton()
+                                // Recents owns the leading layout while its request is
+                                // pending, so the feed behind it starts with ordinary
+                                // shelf placeholders rather than another hero card.
+                                feedSkeleton(firstIsHero = false)
+                            } else {
+                                feedSkeleton(firstIsHero = leadHero)
+                            }
+                        }
+                        is UiState.Error -> item(key = "home-error") {
+                            MessageState(state.message, actionLabel = stringResource(Res.string.retry), onAction = onRetry)
+                        }
+                        is UiState.Success -> {
+                            if (recentlyPlayedLoading) {
+                                recentlyPlayedSkeleton()
+                            }
+                            // The loading skeleton already owns the hero slot. Until
+                            // Recently Played lands, every real shelf must retain its
+                            // compact-card layout instead of briefly becoming a hero.
+                            itemsIndexedShelves(
+                                shelves = state.data,
+                                onMoodClick = onMoodClick,
+                                onMoodsShowAll = onMoodsShowAll,
+                                onItemClick = stableOnItemClick,
+                                onItemLongPress = stableOnItemLongPress,
+                                currentSongState = currentSongState,
+                                isPlayingState = isPlayingState,
+                                firstIsHero = leadHero && !recentlyPlayedLoading,
+                            )
+                            if (loadingMore) feedMoreSkeleton()
+                        }
+                    }
                 }
             }
         }
-    }
-
-    }
     }
 
     if (onLoadMore != null && state is UiState.Success) {
@@ -289,12 +325,12 @@ fun HomeScreen(
  * Recents mirrors the artist page's top-tracks pager. Any other lead shelf keeps
  * Apple's full-bleed treatment, while the remaining shelves use square cards.
  */
-private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
+private fun LazyListScope.itemsIndexedShelves(
     shelves: List<HomeShelf>,
     onItemClick: (ShelfItem, String) -> Unit,
     onItemLongPress: ((ShelfItem) -> Unit)?,
-    currentSong: Song?,
-    isPlaying: Boolean,
+    currentSongState: State<Song?>,
+    isPlayingState: State<Boolean>,
     firstIsHero: Boolean = true,
     onMoodClick: ((TopPickMood, String) -> Unit)? = null,
     onMoodsShowAll: () -> Unit = {},
@@ -302,10 +338,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
     shelves.forEachIndexed { index, shelf ->
         // Find Your Mood follows the lead shelf, as on Apple Music's Home.
         if (index == 1 && onMoodClick != null) {
-            item(key = "find-your-mood", contentType = "find_your_mood") { FindYourMoodShelf(onMoodClick, onMoodsShowAll) }
+            item(key = "find-your-mood", contentType = "find_your_mood") {
+                FindYourMoodShelf(onMoodClick, onMoodsShowAll)
+            }
         }
-        item(key = shelf.title + index, contentType = "shelf") {
-            val openItem: (ShelfItem) -> Unit = { item -> onItemClick(item, shelf.title) }
+        item(key = "${shelf.title}#$index", contentType = "shelf") {
+            val openItem: (ShelfItem) -> Unit = remember(onItemClick, shelf.title) {
+                { item -> onItemClick(item, shelf.title) }
+            }
             // Listen again and Quick picks are lists on the web player, as
             // Recents is here: one pager for all three.
             if (shelf.layout == ShelfLayout.LIST ||
@@ -315,24 +355,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
                     shelf = shelf,
                     onItemClick = openItem,
                     onItemLongPress = onItemLongPress,
-                    currentSong = currentSong,
-                    isPlaying = isPlaying,
+                    currentSongState = currentSongState,
+                    isPlayingState = isPlayingState,
                 )
             } else if (index == 0 && firstIsHero && shelf.layout == ShelfLayout.CARDS) {
                 HeroShelf(
                     shelf = shelf,
                     onItemClick = openItem,
                     onItemLongPress = onItemLongPress,
-                    currentSong = currentSong,
-                    isPlaying = isPlaying,
+                    currentSongState = currentSongState,
+                    isPlayingState = isPlayingState,
                 )
             } else {
-                Shelf(
+                ShelfImpl(
                     shelf = shelf,
                     onItemClick = openItem,
                     onItemLongPress = onItemLongPress,
-                    currentSong = currentSong,
-                    isPlaying = isPlaying,
+                    leadingCard = null,
+                    currentSongState = currentSongState,
+                    isPlayingState = isPlayingState,
                 )
             }
         }
@@ -345,31 +386,39 @@ private fun RecentShelf(
     shelf: HomeShelf,
     onItemClick: (ShelfItem) -> Unit,
     onItemLongPress: ((ShelfItem) -> Unit)?,
-    currentSong: Song?,
-    isPlaying: Boolean,
+    currentSongState: State<Song?>,
+    isPlayingState: State<Boolean>,
 ) {
+    val columns = remember(shelf.items) { shelf.items.chunked(RECENT_TRACKS_PER_COLUMN) }
+    val playingMatchState = remember(shelf.items, currentSongState) {
+        derivedStateOf { shelf.items.resolvePlayingMatch(currentSongState.value) }
+    }
+
     Column(Modifier.padding(bottom = 26.dp)) {
         RecentSectionHeader(title = localizeShelfTitle(shelf.title), subtitle = localizeShelfSubtitle(shelf.subtitle))
-        val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
         BoxWithConstraints {
             val columnWidth = trackColumnWidth(maxWidth)
             ShelfRow(
                 contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(
-                    items = shelf.items.chunked(RECENT_TRACKS_PER_COLUMN),
-                    key = { col -> (col.firstOrNull()?.videoId ?: col.firstOrNull()?.browseId ?: col.firstOrNull()?.title ?: "") + col.hashCode() },
-                    contentType = { "recent_column" },
-                ) { column ->
+                itemsIndexed(
+                    items = columns,
+                    key = { colIndex, col ->
+                        val lead = col.firstOrNull()
+                        val leadId = lead?.videoId ?: lead?.browseId ?: lead?.title ?: ""
+                        "$colIndex:$leadId"
+                    },
+                    contentType = { _, _ -> "recent_column" },
+                ) { _, column ->
                     Column(Modifier.width(columnWidth)) {
                         column.forEach { item ->
-                            RecentTrackRow(
+                            RecentTrackRowSlot(
                                 item = item,
-                                onClick = { onItemClick(item) },
-                                onLongPress = onItemLongPress?.let { { it(item) } },
-                                isCurrent = isCurrentItem(item),
-                                isPlaying = isCurrentItem(item) && isPlaying,
+                                onItemClick = onItemClick,
+                                onItemLongPress = onItemLongPress,
+                                playingMatchState = playingMatchState,
+                                isPlayingState = isPlayingState,
                             )
                         }
                     }
@@ -377,6 +426,33 @@ private fun RecentShelf(
             }
         }
     }
+}
+
+@Composable
+private fun RecentTrackRowSlot(
+    item: ShelfItem,
+    onItemClick: (ShelfItem) -> Unit,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    playingMatchState: State<PlayingMatch>,
+    isPlayingState: State<Boolean>,
+) {
+    val onClick = remember(item, onItemClick) { { onItemClick(item) } }
+    val onLongPress = remember(item, onItemLongPress) {
+        onItemLongPress?.let { cb -> { cb(item) } }
+    }
+    val isCurrent by remember(item, playingMatchState) {
+        derivedStateOf { playingMatchState.value.matches(item) }
+    }
+    val itemPlaying by remember(item, playingMatchState, isPlayingState) {
+        derivedStateOf { isPlayingState.value && playingMatchState.value.matches(item) }
+    }
+    RecentTrackRow(
+        item = item,
+        onClick = onClick,
+        onLongPress = onLongPress,
+        isCurrent = isCurrent,
+        isPlaying = itemPlaying,
+    )
 }
 
 @Composable
@@ -563,8 +639,8 @@ internal fun SectionHeader(title: String, subtitle: String = "", onShowAll: (() 
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        indication = androidx.compose.material3.ripple(bounded = true),
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = ripple(bounded = true),
                         onClick = onShowAll,
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -579,6 +655,7 @@ internal fun SectionHeader(title: String, subtitle: String = "", onShowAll: (() 
         }
     }
 }
+
 @Composable
 internal fun localizeShelfTitle(title: String): String {
     val trimmed = title.trim()
@@ -686,6 +763,7 @@ internal fun localizeShelfTitle(title: String): String {
         else -> title
     }
 }
+
 @Composable
 internal fun localizeShelfSubtitle(subtitle: String): String {
     val trimmed = subtitle.trim()
@@ -707,59 +785,152 @@ internal fun localizeShelfSubtitle(subtitle: String): String {
     }
 }
 
-@Composable
-internal fun localizeCardSubtitle(subtitle: String): String {
-    if (subtitle.isBlank()) return subtitle
-    val delimiter = " • "
-    val parts = subtitle.split(delimiter)
-    val songLabel = stringResource(Res.string.shelf_song_item)
-    val singleLabel = stringResource(Res.string.shelf_single)
-    val chartLabel = stringResource(Res.string.shelf_chart)
-    val playlistLabel = stringResource(Res.string.playlist)
-    val localizedParts = parts.map { part ->
-        val trimmed = part.trim()
-        val lower = trimmed.lowercase(Locale.ROOT)
-        when {
-            trimmed.equals("Song", ignoreCase = true) || trimmed.equals("Titre", ignoreCase = true) ||
-                trimmed.equals("Bài hát", ignoreCase = true) || trimmed.equals("曲", ignoreCase = true) -> songLabel
-            trimmed.equals("Single", ignoreCase = true) || trimmed.equals("Đĩa đơn", ignoreCase = true) ||
-                trimmed.equals("シングル", ignoreCase = true) -> singleLabel
-            trimmed.equals("Chart", ignoreCase = true) || trimmed.equals("Bảng xếp hạng", ignoreCase = true) ||
-                trimmed.equals("チャート", ignoreCase = true) -> chartLabel
-            trimmed.equals("Playlist", ignoreCase = true) || trimmed.equals("Danh sách phát", ignoreCase = true) ||
-                trimmed.equals("再生リスト", ignoreCase = true) -> playlistLabel
-            lower.endsWith(" views") || lower.endsWith(" view") || lower.endsWith(" lượt xem") ||
-                lower.endsWith(" 回視聴") || lower.endsWith("回視聴") -> {
-                val count = trimmed.substringBeforeLast(' ', "").trim()
-                if (count.any { it.isDigit() }) stringResource(Res.string.card_views_format, count) else part
-            }
-            lower.endsWith(" plays") || lower.endsWith(" play") || lower.endsWith(" lượt phát") ||
-                lower.endsWith(" 回再生") || lower.endsWith("回再生") -> {
-                val count = trimmed.substringBeforeLast(' ', "").trim()
-                if (count.any { it.isDigit() }) stringResource(Res.string.card_plays_format, count) else part
-            }
-            lower.endsWith(" songs") || lower.endsWith(" song") || lower.endsWith(" bài hát") ||
-                lower.endsWith(" 曲") || lower.endsWith("曲") -> {
-                val count = trimmed.substringBeforeLast(' ', "").trim()
-                if (count.any { it.isDigit() }) stringResource(Res.string.card_songs_format, count) else part
-            }
-            else -> part
+private enum class SubtitleTokenKind {
+    SONG,
+    SINGLE,
+    CHART,
+    PLAYLIST,
+    VIEWS,
+    PLAYS,
+    SONGS,
+}
+
+private class SubtitleSegment(
+    val raw: String,
+    val kind: SubtitleTokenKind?,
+    val count: String? = null,
+)
+
+private fun extractDigitCount(trimmed: String): String? {
+    val spaceIdx = trimmed.lastIndexOf(' ')
+    if (spaceIdx <= 0) return null
+    var end = spaceIdx
+    while (end > 0 && trimmed[end - 1].isWhitespace()) end--
+    var start = 0
+    while (start < end && trimmed[start].isWhitespace()) start++
+    if (start >= end) return null
+    var hasDigit = false
+    for (i in start until end) {
+        if (trimmed[i].isDigit()) {
+            hasDigit = true
+            break
         }
     }
-    return localizedParts.joinToString(delimiter)
+    return if (hasDigit) trimmed.substring(start, end) else null
+}
+
+private fun parseSubtitleSegment(part: String): SubtitleSegment {
+    val trimmed = part.trim()
+    if (trimmed.isEmpty()) return SubtitleSegment(part, null)
+
+    val exactKind = when {
+        trimmed.equals("Song", ignoreCase = true) ||
+            trimmed.equals("Titre", ignoreCase = true) ||
+            trimmed.equals("Bài hát", ignoreCase = true) ||
+            trimmed == "曲" -> SubtitleTokenKind.SONG
+        trimmed.equals("Single", ignoreCase = true) ||
+            trimmed.equals("Đĩa đơn", ignoreCase = true) ||
+            trimmed == "シングル" -> SubtitleTokenKind.SINGLE
+        trimmed.equals("Chart", ignoreCase = true) ||
+            trimmed.equals("Bảng xếp hạng", ignoreCase = true) ||
+            trimmed == "チャート" -> SubtitleTokenKind.CHART
+        trimmed.equals("Playlist", ignoreCase = true) ||
+            trimmed.equals("Danh sách phát", ignoreCase = true) ||
+            trimmed == "再生リスト" -> SubtitleTokenKind.PLAYLIST
+        else -> null
+    }
+    if (exactKind != null) return SubtitleSegment(part, exactKind)
+
+    val countKind = when {
+        trimmed.endsWith(" views", ignoreCase = true) ||
+            trimmed.endsWith(" view", ignoreCase = true) ||
+            trimmed.endsWith(" lượt xem", ignoreCase = true) ||
+            trimmed.endsWith(" 回視聴") ||
+            trimmed.endsWith("回視聴") -> SubtitleTokenKind.VIEWS
+        trimmed.endsWith(" plays", ignoreCase = true) ||
+            trimmed.endsWith(" play", ignoreCase = true) ||
+            trimmed.endsWith(" lượt phát", ignoreCase = true) ||
+            trimmed.endsWith(" 回再生") ||
+            trimmed.endsWith("回再生") -> SubtitleTokenKind.PLAYS
+        trimmed.endsWith(" songs", ignoreCase = true) ||
+            trimmed.endsWith(" song", ignoreCase = true) ||
+            trimmed.endsWith(" bài hát", ignoreCase = true) ||
+            trimmed.endsWith(" 曲") ||
+            trimmed.endsWith("曲") -> SubtitleTokenKind.SONGS
+        else -> null
+    }
+    if (countKind != null) {
+        val count = extractDigitCount(trimmed)
+        if (count != null) return SubtitleSegment(part, countKind, count)
+    }
+    return SubtitleSegment(part, null)
+}
+
+/**
+ * Returns `null` whenever no part of [subtitle] requires localization so plain
+ * artist/album subtitles bypass list splitting and `stringResource` lookups.
+ */
+private fun parseCardSubtitle(subtitle: String): List<SubtitleSegment>? {
+    if (subtitle.isBlank()) return null
+    val firstDelim = subtitle.indexOf(CARD_SUBTITLE_DELIMITER)
+    if (firstDelim < 0) {
+        val seg = parseSubtitleSegment(subtitle)
+        return if (seg.kind != null) listOf(seg) else null
+    }
+    var start = 0
+    var anyLocalized = false
+    val segments = ArrayList<SubtitleSegment>(3)
+    while (true) {
+        val delim = subtitle.indexOf(CARD_SUBTITLE_DELIMITER, start)
+        val raw = if (delim < 0) subtitle.substring(start) else subtitle.substring(start, delim)
+        val seg = parseSubtitleSegment(raw)
+        if (seg.kind != null) anyLocalized = true
+        segments.add(seg)
+        if (delim < 0) break
+        start = delim + CARD_SUBTITLE_DELIMITER.length
+    }
+    return if (anyLocalized) segments else null
+}
+
+@Composable
+private fun resolveSubtitleSegment(segment: SubtitleSegment): String = when (segment.kind) {
+    SubtitleTokenKind.SONG -> stringResource(Res.string.shelf_song_item)
+    SubtitleTokenKind.SINGLE -> stringResource(Res.string.shelf_single)
+    SubtitleTokenKind.CHART -> stringResource(Res.string.shelf_chart)
+    SubtitleTokenKind.PLAYLIST -> stringResource(Res.string.playlist)
+    SubtitleTokenKind.VIEWS -> stringResource(Res.string.card_views_format, segment.count.orEmpty())
+    SubtitleTokenKind.PLAYS -> stringResource(Res.string.card_plays_format, segment.count.orEmpty())
+    SubtitleTokenKind.SONGS -> stringResource(Res.string.card_songs_format, segment.count.orEmpty())
+    null -> segment.raw
+}
+
+@Composable
+internal fun localizeCardSubtitle(subtitle: String): String {
+    val segments = remember(subtitle) { parseCardSubtitle(subtitle) } ?: return subtitle
+    if (segments.size == 1) {
+        return resolveSubtitleSegment(segments[0])
+    }
+    val sb = StringBuilder(subtitle.length + 8)
+    for (i in 0 until segments.size) {
+        if (i > 0) sb.append(CARD_SUBTITLE_DELIMITER)
+        sb.append(resolveSubtitleSegment(segments[i]))
+    }
+    return sb.toString()
 }
 
 @Composable
 private fun HeroShelf(
     shelf: HomeShelf,
     onItemClick: (ShelfItem) -> Unit,
-    onItemLongPress: ((ShelfItem) -> Unit)? = null,
-    currentSong: Song? = null,
-    isPlaying: Boolean = false,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    currentSongState: State<Song?>,
+    isPlayingState: State<Boolean>,
 ) {
+    val playingMatchState = remember(shelf.items, currentSongState) {
+        derivedStateOf { shelf.items.resolvePlayingMatch(currentSongState.value) }
+    }
     Column(Modifier.padding(bottom = 26.dp)) {
         SectionHeader(shelf.title, shelf.subtitle)
-        val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
         // Measured rather than taken as a share of the parent, because the card
         // has a ceiling as well as a fraction — see [heroCardWidth]. A fixed
         // width is also the only one of the two the aspect ratio below can turn
@@ -776,18 +947,47 @@ private fun HeroShelf(
                     key = { item -> item.videoId ?: item.browseId ?: item.title },
                     contentType = { "hero_card" },
                 ) { item ->
-                    HeroCard(
+                    HeroCardSlot(
                         item = item,
-                        onClick = { onItemClick(item) },
-                        onLongPress = onItemLongPress?.let { { it(item) } },
+                        onItemClick = onItemClick,
+                        onItemLongPress = onItemLongPress,
                         modifier = Modifier.width(cardWidth),
-                        isCurrent = isCurrentItem(item),
-                        isPlaying = isCurrentItem(item) && isPlaying,
+                        playingMatchState = playingMatchState,
+                        isPlayingState = isPlayingState,
                     )
                 }
             }
         }
     }
+}
+
+@Composable
+private fun HeroCardSlot(
+    item: ShelfItem,
+    onItemClick: (ShelfItem) -> Unit,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    modifier: Modifier,
+    playingMatchState: State<PlayingMatch>,
+    isPlayingState: State<Boolean>,
+) {
+    val onClick = remember(item, onItemClick) { { onItemClick(item) } }
+    val onLongPress = remember(item, onItemLongPress) {
+        onItemLongPress?.let { cb -> { cb(item) } }
+    }
+    val isCurrent by remember(item, playingMatchState) {
+        derivedStateOf { playingMatchState.value.matches(item) }
+    }
+    val itemPlaying by remember(item, playingMatchState, isPlayingState) {
+        derivedStateOf { isPlayingState.value && playingMatchState.value.matches(item) }
+    }
+    HeroCard(
+        item = item,
+        onClick = onClick,
+        onLongPress = onLongPress,
+        modifier = modifier,
+        isCurrent = isCurrent,
+        isPlaying = itemPlaying,
+    )
 }
 
 /** Big card: artwork with the caption laid over a scrim, as on Listen Now. */
@@ -821,11 +1021,7 @@ private fun HeroCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomStart)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
-                    ),
-                )
+                .background(HeroCardScrim)
                 .padding(start = 16.dp, end = 16.dp, top = 34.dp, bottom = 14.dp),
         ) {
             Text(
@@ -866,9 +1062,34 @@ internal fun Shelf(
     currentSong: Song? = null,
     isPlaying: Boolean = false,
 ) {
+    val currentSongState = rememberUpdatedState(currentSong)
+    val isPlayingState = rememberUpdatedState(isPlaying)
+    ShelfImpl(
+        shelf = shelf,
+        onItemClick = onItemClick,
+        onItemLongPress = onItemLongPress,
+        leadingCard = leadingCard,
+        currentSongState = currentSongState,
+        isPlayingState = isPlayingState,
+    )
+}
+
+@Composable
+private fun ShelfImpl(
+    shelf: HomeShelf,
+    onItemClick: (ShelfItem) -> Unit,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    leadingCard: (@Composable () -> Unit)?,
+    currentSongState: State<Song?>,
+    isPlayingState: State<Boolean>,
+) {
+    val playingMatchState = remember(shelf.items, currentSongState) {
+        derivedStateOf { shelf.items.resolvePlayingMatch(currentSongState.value) }
+    }
+    val isVideoLayout = shelf.layout == ShelfLayout.VIDEO
+
     Column(Modifier.padding(bottom = 26.dp)) {
         SectionHeader(shelf.title, shelf.subtitle)
-        val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
         ShelfRow(
             contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -877,27 +1098,56 @@ internal fun Shelf(
             items(
                 items = shelf.items,
                 key = { item -> item.videoId ?: item.browseId ?: item.title },
-                contentType = { if (shelf.layout == ShelfLayout.VIDEO) "video_card" else "shelf_card" },
+                contentType = { if (isVideoLayout) "video_card" else "shelf_card" },
             ) { item ->
-                if (shelf.layout == ShelfLayout.VIDEO) {
-                    VideoShelfCard(
-                        item = item,
-                        onClick = { onItemClick(item) },
-                        onLongPress = onItemLongPress?.let { { it(item) } },
-                        isCurrent = isCurrentItem(item),
-                        isPlaying = isCurrentItem(item) && isPlaying,
-                    )
-                } else {
-                    ShelfCard(
-                        item = item,
-                        onClick = { onItemClick(item) },
-                        onLongPress = onItemLongPress?.let { { it(item) } },
-                        isCurrent = isCurrentItem(item),
-                        isPlaying = isCurrentItem(item) && isPlaying,
-                    )
-                }
+                ShelfItemSlot(
+                    item = item,
+                    isVideoLayout = isVideoLayout,
+                    onItemClick = onItemClick,
+                    onItemLongPress = onItemLongPress,
+                    playingMatchState = playingMatchState,
+                    isPlayingState = isPlayingState,
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun ShelfItemSlot(
+    item: ShelfItem,
+    isVideoLayout: Boolean,
+    onItemClick: (ShelfItem) -> Unit,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    playingMatchState: State<PlayingMatch>,
+    isPlayingState: State<Boolean>,
+) {
+    val onClick = remember(item, onItemClick) { { onItemClick(item) } }
+    val onLongPress = remember(item, onItemLongPress) {
+        onItemLongPress?.let { cb -> { cb(item) } }
+    }
+    val isCurrent by remember(item, playingMatchState) {
+        derivedStateOf { playingMatchState.value.matches(item) }
+    }
+    val itemPlaying by remember(item, playingMatchState, isPlayingState) {
+        derivedStateOf { isPlayingState.value && playingMatchState.value.matches(item) }
+    }
+    if (isVideoLayout) {
+        VideoShelfCard(
+            item = item,
+            onClick = onClick,
+            onLongPress = onLongPress,
+            isCurrent = isCurrent,
+            isPlaying = itemPlaying,
+        )
+    } else {
+        ShelfCard(
+            item = item,
+            onClick = onClick,
+            onLongPress = onLongPress,
+            isCurrent = isCurrent,
+            isPlaying = itemPlaying,
+        )
     }
 }
 
@@ -1131,7 +1381,7 @@ internal fun ShelfCard(
                     AsyncImage(
                         model = item.thumbnailUrl.artworkAt(CARD_ART_PX),
                         contentDescription = null,
-                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (isCurrent && isPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))

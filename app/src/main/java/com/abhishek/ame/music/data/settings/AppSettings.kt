@@ -422,6 +422,10 @@ object AppSettings {
     val appFont = MutableStateFlow(AppFont.DEFAULT)
     /** Show text labels under bottom navigation bar icons. Default is false (icons only). */
     val showTabBarLabels = MutableStateFlow(false)
+    /** Render the live GPS weather & clock-synced DitheredSky behind the Home tab. */
+    val liveSkyHomeBackground = MutableStateFlow(false)
+    /** Monotonic signal bumped when location permission is granted or sync is requested. */
+    val liveSkySyncToken = MutableStateFlow(0)
 
     /** Keep playing similar music once the queue runs out. */
     val autoplay = MutableStateFlow(true)
@@ -1000,6 +1004,7 @@ object AppSettings {
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
         showListenTogetherButton.value = prefs.getBoolean(KEY_LISTEN_TOGETHER_BUTTON, false)
         showTabBarLabels.value = prefs.getBoolean(KEY_SHOW_TAB_BAR_LABELS, false)
+        liveSkyHomeBackground.value = prefs.getBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, false)
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
         onboardingComplete.value = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
         lastSeenAnnouncementId.value = prefs.getInt(KEY_LAST_SEEN_ANNOUNCEMENT_ID, 0)
@@ -1390,6 +1395,23 @@ object AppSettings {
     fun setShowTabBarLabels(value: Boolean) {
         showTabBarLabels.value = value
         prefs.edit().putBoolean(KEY_SHOW_TAB_BAR_LABELS, value).apply()
+    }
+
+    fun setLiveSkyHomeBackground(value: Boolean) {
+        liveSkyHomeBackground.value = value
+        prefs.edit().putBoolean(KEY_LIVE_SKY_HOME_BACKGROUND, value).apply()
+        if (value) liveSkySyncToken.value += 1
+    }
+
+    fun requestLiveSkySync() {
+        liveSkySyncToken.value += 1
+    }
+
+    fun hasPromptedLiveSkyLocation(): Boolean =
+        prefs.getBoolean(KEY_LIVE_SKY_LOCATION_PROMPTED, false)
+
+    fun markLiveSkyLocationPrompted() {
+        prefs.edit().putBoolean(KEY_LIVE_SKY_LOCATION_PROMPTED, true).apply()
     }
 
     fun setOnboardingComplete() {
@@ -2242,6 +2264,8 @@ object AppSettings {
     private const val KEY_CACHE_LIMIT = "audio_cache_limit_bytes"
     private const val KEY_REDUCE_ANIMATION = "reduce_animation"
     private const val KEY_SHOW_TAB_BAR_LABELS = "show_tab_bar_labels"
+    private const val KEY_LIVE_SKY_HOME_BACKGROUND = "live_sky_home_background"
+    private const val KEY_LIVE_SKY_LOCATION_PROMPTED = "live_sky_location_prompted"
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_LAST_SEEN_ANNOUNCEMENT_ID = "last_seen_notice_id"
     private const val KEY_HIGH_PERFORMANCE_MODE = "high_performance_mode"

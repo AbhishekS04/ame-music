@@ -59,6 +59,19 @@ float2 rot2(float2 p) {
     return float2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
+// Range-matched 3-octave fBM for smooth domain-warp offsets (normalized to 4-octave range)
+float fbm3(float2 x) {
+    float v = 0.0;
+    float a = 0.5;
+    float2 shift = float2(100.0, 100.0);
+    for (int i = 0; i < 3; i++) {
+        v += a * noise2(x);
+        x = rot2(x) * 2.0 + shift;
+        a *= 0.5;
+    }
+    return v * 1.0714286;
+}
+
 float fbm4(float2 x) {
     float v = 0.0;
     float a = 0.5;
@@ -166,10 +179,10 @@ half4 main(float2 fragCoord) {
     uv += d0;
 
     float2 stF = uv * u_nscale;
-    float qv = fbm4(stF * 0.5 + float2(u_wind * time, u_wind * time));
+    float qv = fbm3(stF * 0.5 + float2(u_wind * time, u_wind * time));
     float2 q = float2(qv, qv);
-    float2 r = float2(fbm4(stF + q + float2(0.3, 9.2) + float2(0.15 * time, 0.15 * time)),
-                      fbm4(stF + q + float2(8.3, 0.8) + float2(0.126 * time, 0.126 * time)));
+    float2 r = float2(fbm3(stF + q + float2(0.3, 9.2) + float2(0.15 * time, 0.15 * time)),
+                      fbm3(stF + q + float2(8.3, 0.8) + float2(0.126 * time, 0.126 * time)));
     float fv = fbm4(stF + r - q);
     float full = (fv + 0.6 * fv * fv + 0.7 * fv + 0.5) * 0.5;
     full = pow(full, 0.55) * 0.912;
@@ -276,6 +289,7 @@ half4 main(float2 fragCoord) {
 private class AndroidSkyShader(private val runtimeShader: RuntimeShader) : SkyShader {
     private var lastW = -1f
     private var lastH = -1f
+    private var lastTime = Float.NaN
 
     override val brush: Brush = object : ShaderBrush() {
         override fun createShader(size: Size): Shader {
@@ -291,7 +305,10 @@ private class AndroidSkyShader(private val runtimeShader: RuntimeShader) : SkySh
     }
 
     override fun updateTimeAndSize(time: Float, width: Float, height: Float) {
-        runtimeShader.setFloatUniform("u_t", time)
+        if (time != lastTime) {
+            lastTime = time
+            runtimeShader.setFloatUniform("u_t", time)
+        }
         val w = if (width > 0f) width else 1f
         val h = if (height > 0f) height else 1f
         if (w != lastW || h != lastH) {
