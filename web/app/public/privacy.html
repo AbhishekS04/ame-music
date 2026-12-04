@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Ame — Privacy Policy</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --card: #f4f4f6;
+        --fg: #111318;
+        --muted: #525866;
+        --link: #0a84ff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111216;
+          --card: #1b1d23;
+          --fg: #f5f6f8;
+          --muted: #a1a7b3;
+          --link: #4da3ff;
+        }
+      }
+      body {
+        margin: 0;
+        padding: 40px 20px 80px;
+        font-family: -apple-system, BlinkMacSystemFont, "DM Sans", "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+        line-height: 1.6;
+      }
+      main {
+        max-width: 680px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 2rem;
+        margin: 0 0 6px;
+      }
+      .meta {
+        color: var(--muted);
+        font-size: 0.92rem;
+        margin-bottom: 28px;
+      }
+      h2 {
+        font-size: 0.82rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 28px 0 8px;
+      }
+      section {
+        background: var(--card);
+        border-radius: 12px;
+        padding: 16px 18px;
+      }
+      section p,
+      section li {
+        color: var(--muted);
+        margin: 0 0 10px;
+      }
+      section p:last-child,
+      section li:last-child {
+        margin-bottom: 0;
+      }
+      strong {
+        color: var(--fg);
+      }
+      a {
+        color: var(--link);
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="meta">
+        Ame (Ame Music) · Last updated: December 5, 2026 · Contact:
+        <a href="mailto:abhi3hekk@gmail.com">abhi3hekk@gmail.com</a>
+      </p>
+
+      <h2>Overview</h2>
+      <section>
+        <p>
+          Ame (<strong>Ame Music</strong>) is an open-source YouTube Music client released under the GNU General Public
+          License v3.0 (GPL-3.0). Ame includes no third-party advertising SDKs, does not sell or rent user data, and only
+          communicates with external services you choose to connect.
+        </p>
+      </section>
+
+      <h2>Google Account &amp; Google Drive Backup</h2>
+      <section>
+        <p>
+          When you enable <strong>Google Drive Backup</strong> in Ame, the app requests strictly minimal Google OAuth
+          permissions:
+        </p>
+        <ul>
+          <li>
+            <strong>https://www.googleapis.com/auth/drive.appdata</strong>: Used solely to read and save Ame backup
+            files inside your private, hidden Google Drive Application Data folder. Ame cannot view, list, modify, or
+            delete any other files in your Google Drive.
+          </li>
+          <li>
+            <strong>userinfo.email &amp; userinfo.profile</strong>: Used solely to display your Google account name,
+            email address, and profile avatar inside Settings and keep Drive sync tied to your chosen account.
+          </li>
+        </ul>
+        <p>
+          Backups store your Ame settings, playlists, offline collections, listening history statistics, and Listening
+          Age data so you can restore them across devices. You may sign out or stop syncing at any time in Settings.
+        </p>
+        <p>
+          Ame&apos;s use and transfer of information received from Google APIs adheres to the Google API Services User
+          Data Policy, including the Limited Use requirements.
+        </p>
+      </section>
+
+      <h2>Optional Features &amp; Integrations</h2>
+      <section>
+        <p>
+          <strong>YouTube Music, Spotify, Last.fm, ListenBrainz &amp; Discord:</strong> Authentication tokens stay on
+          your device. Playback details are sent to scrobbling services or Discord Rich Presence only when explicitly
+          enabled by you.
+        </p>
+        <p>
+          <strong>Listen Together:</strong> Your chosen nickname and playback state are shared only with the party server
+          you join.
+        </p>
+        <p>
+          <strong>Live Sky Location:</strong> Location access is requested only if you select Live Sky Background in
+          Themes to determine local weather/solar phase, falling back to your device clock if denied.
+        </p>
+        <p>
+          <strong>Crash Reporting:</strong> Crash reporting is off by default and runs only if explicitly enabled in
+          Settings.
+        </p>
+      </section>
+
+      <p class="meta" style="margin-top: 28px">
+        <a href="/">Open Ame Web Player</a> · <a href="/terms.html">Terms of Service</a>
+      </p>
+    </main>
+  </body>
+</html>

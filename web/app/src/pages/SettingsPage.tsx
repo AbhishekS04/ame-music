@@ -210,6 +210,12 @@ export default function SettingsPage() {
             {present ? <LyricSourcesAccess /> : <span className={settingsUi.value}>Needs the extension</span>}
           </div>
         </section>
+
+        <h2 className={settingsUi.sectionHeader}>About</h2>
+        <section className={settingsUi.group}>
+          <LinkRow to="/privacy" title="Privacy Policy" />
+          <LinkRow to="/terms" title="Terms of Service" />
+        </section>
       </div>
       {lyrics && (
         <Suspense fallback={null}>
