@@ -246,6 +246,10 @@ double FindMixOutTime(
     if (silence_duration >= 0.3 && silence_end <= duration - 4.0) {
       const size_t before_start = index > context_windows ? index - context_windows : 0;
       const size_t after_end = std::min(levels.size(), end + context_windows);
+      if (before_start >= index || end >= after_end) {
+        index = end;
+        continue;
+      }
       const double before_peak = *std::max_element(levels.begin() + before_start, levels.begin() + index);
       const double after_peak = *std::max_element(levels.begin() + end, levels.begin() + after_end);
       const double quiet_level = Average(levels, index, end);
@@ -587,8 +591,12 @@ AnalysisResult AnalyzeAudio(
   double supplied_duration
 ) {
   AnalysisResult result;
-  result.duration = supplied_duration > 0 ? supplied_duration : samples.size() / sample_rate;
-  if (samples.empty() || sample_rate < 1000 || result.duration <= 0) return result;
+  if (samples.empty() || !std::isfinite(sample_rate) || sample_rate < 1000.0) return result;
+  const double inferred_duration = static_cast<double>(samples.size()) / sample_rate;
+  result.duration = (std::isfinite(supplied_duration) && supplied_duration > 0.0)
+    ? supplied_duration
+    : inferred_duration;
+  if (!std::isfinite(result.duration) || result.duration <= 0.0) return result;
   const auto envelope = AnalyzeEnvelope(samples, sample_rate, result.duration);
   result.audible_start_time = envelope.audible_start;
   result.pickup_time = envelope.audible_start;
@@ -609,13 +617,21 @@ AnalysisResult AnalyzeAudio(
   // the envelope percentile spread supplies the companion dynamics estimate.
   double square_sum = 0;
   double peak = 0;
-  const size_t content_start = std::min(samples.size(), static_cast<size_t>(envelope.audible_start * sample_rate));
-  const size_t content_end = std::min(samples.size(), static_cast<size_t>(envelope.content_end * sample_rate));
+  const size_t content_start = std::min(
+    samples.size(),
+    static_cast<size_t>(std::max(0.0, envelope.audible_start * sample_rate))
+  );
+  const size_t content_end = std::min(
+    samples.size(),
+    static_cast<size_t>(std::max(0.0, envelope.content_end * sample_rate))
+  );
   for (size_t index = content_start; index < content_end; ++index) {
-    square_sum += samples[index] * samples[index];
-    peak = std::max(peak, std::abs(static_cast<double>(samples[index])));
+    const double s = std::isfinite(samples[index]) ? static_cast<double>(samples[index]) : 0.0;
+    square_sum += s * s;
+    peak = std::max(peak, std::abs(s));
   }
-  const double rms = std::sqrt(square_sum / std::max<size_t>(1, content_end - content_start));
+  const size_t span = content_end > content_start ? (content_end - content_start) : 1;
+  const double rms = std::sqrt(square_sum / static_cast<double>(span));
   result.loudness_lufs = std::max(-70.0, ToDb(rms) - 0.691);
   result.peak_dbfs = ToDb(peak);
   result.dynamic_range_db = Clamp(

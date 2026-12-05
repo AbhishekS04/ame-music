@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import com.abhishek.ame.music.BuildConfig
+import com.abhishek.ame.music.data.GlassStore
 import com.abhishek.ame.music.data.OfflinePlaylist
 import com.abhishek.ame.music.data.OfflinePlaylists
 import com.abhishek.ame.music.data.model.Song
@@ -11,6 +12,9 @@ import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.SearchHistory
 import com.abhishek.ame.music.data.spotify.LocalPlaylist
 import com.abhishek.ame.music.data.spotify.LocalPlaylistStore
+import com.abhishek.ame.music.playback.AudioEffects
+import com.abhishek.ame.music.playback.EffectPreset
+import com.abhishek.ame.music.playback.EffectPresetStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -28,7 +32,7 @@ import java.time.format.DateTimeFormatter
  */
 object Backup {
 
-    private val json = Json {
+    internal val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
         prettyPrint = true
@@ -62,15 +66,23 @@ object Backup {
         val listeningMinutes: Long,
     )
 
-    suspend fun exportPayload(): Result<ExportPayload> = withContext(Dispatchers.IO) {
+    private fun encodePrefsMap(prefs: Map<String, Any?>): Map<String, PrefValue> =
+        prefs.mapNotNull { (key, value) -> PrefValue.of(value)?.let { key to it } }.toMap()
+
+    private fun decodePrefsMap(stored: Map<String, PrefValue>): Map<String, Any?> =
+        stored.mapValues { it.value.decoded() }
+
+    suspend fun exportPayload(context: Context? = null): Result<ExportPayload> = withContext(Dispatchers.IO) {
         runCatching {
             val buckets = ListeningStats.exportAll()
             val localPlaylists = LocalPlaylistStore.exportAll()
             val offlinePlaylists = OfflinePlaylists.exportAll()
             val listeningAge = ListeningAgeStore.exportAll()
-            val settingsMap = AppSettings.exportPrefs().mapNotNull { (key, value) ->
-                PrefValue.of(value)?.let { key to it }
-            }.toMap()
+            val settingsMap = encodePrefsMap(AppSettings.exportPrefs())
+            val appCtx = context?.applicationContext
+            val glassMap = appCtx?.let { encodePrefsMap(GlassStore.get(it).exportPrefs()) }
+            val effectMap = appCtx?.let { encodePrefsMap(AudioEffects.exportPrefs(it)) }
+            val customPresets = appCtx?.let { EffectPresetStore.exportCustomPresets(it) }
             val deviceId = AppSettings.getOrCreateDriveDeviceId()
             val deviceName = currentDeviceName()
             val exportedAt = Instant.now().toString()
@@ -81,6 +93,9 @@ object Backup {
                 deviceId = deviceId,
                 deviceName = deviceName,
                 settings = settingsMap,
+                glassSettings = glassMap,
+                effectSettings = effectMap,
+                effectPresets = customPresets,
                 listening = buckets,
                 localPlaylists = localPlaylists.map { it.toStored() },
                 offlinePlaylists = offlinePlaylists.map { it.toStored() },
@@ -92,7 +107,7 @@ object Backup {
                 deviceName = deviceName,
                 exportedAt = exportedAt,
                 months = buckets.size,
-                settings = settingsMap.size,
+                settings = settingsMap.size + (glassMap?.size ?: 0) + (effectMap?.size ?: 0),
                 playlists = localPlaylists.size + offlinePlaylists.count { it.songs.isNotEmpty() || !it.isLiked },
                 listeningMinutes = totalListeningMs / 60_000L,
             )
@@ -103,7 +118,7 @@ object Backup {
      * Writes a backup to [target], a document the user picked.
      */
     suspend fun exportTo(context: Context, target: Uri): Result<Int> = withContext(Dispatchers.IO) {
-        exportPayload().mapCatching { payload ->
+        exportPayload(context).mapCatching { payload ->
             context.contentResolver.openOutputStream(target, "wt")
                 ?.use { it.write(payload.jsonText.toByteArray()) }
                 ?: error("Couldn't open that file for writing")
@@ -120,11 +135,11 @@ object Backup {
                 ?.use { it.readBytes().decodeToString() }
                 ?: error("Couldn't open that file")
         }.mapCatching { text ->
-            importJson(text).getOrThrow()
+            importJson(text, context).getOrThrow()
         }
     }
 
-    suspend fun importJson(text: String): Result<Summary> = withContext(Dispatchers.IO) {
+    suspend fun importJson(text: String, context: Context? = null): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
             val file = runCatching { json.decodeFromString(BackupFile.serializer(), text) }
                 .getOrElse { error("That doesn't look like a Ame backup") }
@@ -141,11 +156,17 @@ object Backup {
             if (file.version >= 2 || file.offlinePlaylists.isNotEmpty()) {
                 OfflinePlaylists.importAll(file.offlinePlaylists.map { it.toOfflinePlaylist() })
             }
-            AppSettings.importPrefs(file.settings.mapValues { it.value.decoded() })
+            AppSettings.importPrefs(decodePrefsMap(file.settings))
+            val appCtx = context?.applicationContext
+            if (appCtx != null) {
+                file.glassSettings?.let { GlassStore.get(appCtx).importPrefs(decodePrefsMap(it)) }
+                file.effectSettings?.let { AudioEffects.importPrefs(appCtx, decodePrefsMap(it)) }
+                file.effectPresets?.let { EffectPresetStore.importCustomPresets(appCtx, it) }
+            }
             SearchHistory.reload()
             Summary(
                 months = file.listening.size,
-                settings = file.settings.size,
+                settings = file.settings.size + (file.glassSettings?.size ?: 0) + (file.effectSettings?.size ?: 0),
                 playlists = file.localPlaylists.size + file.offlinePlaylists.count { it.songs.isNotEmpty() || it.id != OfflinePlaylists.LIKED_ID },
                 from = file.versionName,
                 at = file.exportedAt,
@@ -183,6 +204,9 @@ object Backup {
         val deviceId: String = "",
         val deviceName: String = "",
         val settings: Map<String, PrefValue> = emptyMap(),
+        val glassSettings: Map<String, PrefValue>? = null,
+        val effectSettings: Map<String, PrefValue>? = null,
+        val effectPresets: List<EffectPreset>? = null,
         val listening: List<StoredBucket> = emptyList(),
         val localPlaylists: List<StoredLocalPlaylist> = emptyList(),
         val offlinePlaylists: List<StoredOfflinePlaylist> = emptyList(),

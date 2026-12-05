@@ -6,9 +6,10 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.abhishek.ame.music.playback.audio.AudioBlock
-import com.abhishek.ame.music.playback.audio.FloatAudioProcessor
 import com.abhishek.ame.music.playback.audio.PcmBoundary
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
@@ -36,7 +37,10 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     private var channelCount = 0
     private var sampleRate = 0
 
+    @Volatile
     private var currentLowPassHz = OPEN_HZ
+
+    @Volatile
     private var currentHighPassHz = OFF_HZ
 
     /** Two integrator states per second-order section, per channel. */
@@ -51,8 +55,9 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     private val highA3 = FloatArray(STAGES)
     private val highK = FloatArray(STAGES)
 
-    /** Whether the integrators hold anything since they were last cleared. */
-    private var filterStateDirty = false
+    /** Whether each filter's integrators hold state since they were last cleared. */
+    private var lowStateDirty = false
+    private var highStateDirty = false
 
     /**
      * How far ahead of the speaker this filter is running, in media
@@ -90,7 +95,7 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     @Volatile private var echoSeconds = 0f
 
     /** Bumped for every new echo; the audio thread clears its ring when it sees a new one. */
-    @Volatile private var echoGeneration = 0
+    private val echoGeneration = AtomicInteger(0)
 
     /** A ring allocated off the audio thread, waiting to be adopted by it. */
     @Volatile private var pendingEchoRing: FloatArray? = null
@@ -99,7 +104,7 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     @Volatile private var echoFormatRate = 0
     @Volatile private var echoFormatChannels = 0
 
-    private var echoRing = FloatArray(0)
+    @Volatile private var echoRing = FloatArray(0)
     private var echoSeenGeneration = 0
     private var echoDelayFrames = 0
     private var echoPosition = 0
@@ -113,11 +118,11 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     /**
      * Aims the filter. [lowPassHz] at or above [OPEN_HZ] and [highPassHz] at or
      * below [OFF_HZ] mean "not filtering", which is the state this returns to
-     * between transitions.
+     * between transitions. Non-finite inputs safely park the corresponding band.
      */
     fun setCutoffs(lowPassHz: Float, highPassHz: Float) {
-        targetLowPassHz = lowPassHz.coerceIn(MIN_HZ, OPEN_HZ)
-        targetHighPassHz = highPassHz.coerceIn(OFF_HZ, MAX_HIGH_PASS_HZ)
+        targetLowPassHz = if (lowPassHz.isFinite()) lowPassHz.coerceIn(MIN_HZ, OPEN_HZ) else OPEN_HZ
+        targetHighPassHz = if (highPassHz.isFinite()) highPassHz.coerceIn(OFF_HZ, MAX_HIGH_PASS_HZ) else OFF_HZ
     }
 
     /** Parks both filters. Glided, not snapped. */
@@ -138,15 +143,28 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
      * hears an echo out never holds one.
      */
     fun setEcho(delaySeconds: Float, send: Float, dry: Float) {
-        if (delaySeconds != echoSeconds || !echoEngaged) {
-            val frames = (delaySeconds.coerceIn(0f, MAX_ECHO_SECONDS) * echoFormatRate).toInt()
-            val needed = frames * echoFormatChannels
-            if (needed > echoRing.size) pendingEchoRing = FloatArray(needed)
-            echoSeconds = delaySeconds
-            echoGeneration++
+        val safeDelay = if (delaySeconds.isFinite()) delaySeconds.coerceIn(0f, MAX_ECHO_SECONDS) else 0f
+        val safeSend = if (send.isFinite()) send.coerceIn(0f, 1f) else 0f
+        val safeDry = if (dry.isFinite()) dry.coerceIn(0f, 1f) else 1f
+        if (safeDelay != echoSeconds || !echoEngaged) {
+            val rate = echoFormatRate
+            val channels = echoFormatChannels
+            if (rate > 0 && channels > 0) {
+                val frames = (safeDelay * rate).toInt().coerceAtLeast(0)
+                val neededLong = frames.toLong() * channels.toLong()
+                if (neededLong > 0L && neededLong <= Int.MAX_VALUE) {
+                    val needed = neededLong.toInt()
+                    val existingCapacity = maxOf(echoRing.size, pendingEchoRing?.size ?: 0)
+                    if (needed > existingCapacity) {
+                        pendingEchoRing = FloatArray(needed)
+                    }
+                }
+            }
+            echoSeconds = safeDelay
+            echoGeneration.incrementAndGet()
         }
-        echoTargetSend = send.coerceIn(0f, 1f)
-        echoTargetDry = dry.coerceIn(0f, 1f)
+        echoTargetSend = safeSend
+        echoTargetDry = safeDry
         echoEngaged = true
     }
 
@@ -165,25 +183,41 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
      * Configures the Float32 DSP engine for [sampleRate] and [channelCount].
      */
     fun configure(sampleRate: Int, channelCount: Int) {
+        if (sampleRate <= 0 || channelCount < 1) {
+            this.sampleRate = 0
+            this.channelCount = 0
+            echoFormatRate = 0
+            echoFormatChannels = 0
+            return
+        }
+        val formatChanged = this.sampleRate != sampleRate || this.channelCount != channelCount
         this.sampleRate = sampleRate
         this.channelCount = channelCount
         val requiredSize = channelCount * STAGES * 2
         if (lowState.size != requiredSize) {
             lowState = FloatArray(requiredSize)
             highState = FloatArray(requiredSize)
+        } else if (formatChanged) {
+            lowState.fill(0f)
+            highState.fill(0f)
         }
+        lowStateDirty = false
+        highStateDirty = false
         currentLowPassHz = targetLowPassHz
         currentHighPassHz = targetHighPassHz
         if (echoLow.size != channelCount) {
             echoLow = FloatArray(channelCount)
             echoHigh = FloatArray(channelCount)
+        } else if (formatChanged) {
+            echoLow.fill(0f)
+            echoHigh.fill(0f)
         }
         echoLowCoefficient = onePole(ECHO_LOW_PASS_HZ, sampleRate)
         echoHighCoefficient = onePole(ECHO_HIGH_PASS_HZ, sampleRate)
         // A new format invalidates the ring's length in frames.
         echoFormatRate = sampleRate
         echoFormatChannels = channelCount
-        echoSeenGeneration = echoGeneration - 1
+        echoSeenGeneration = echoGeneration.get() - 1
     }
 
     /**
@@ -193,6 +227,7 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     fun process(block: AudioBlock) {
         val frameCount = block.frameCount
         if (frameCount == 0 || channelCount < 1 || sampleRate <= 0) return
+        if (block.channelCount != channelCount) return
         filter(block, frameCount)
         if (echoEngaged) echo(block, frameCount)
     }
@@ -200,38 +235,56 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     private fun filter(block: AudioBlock, frameCount: Int) {
         val targetLow = targetLowPassHz
         val targetHigh = targetHighPassHz
+        var curLow = currentLowPassHz
+        var curHigh = currentHighPassHz
         val parked = targetLow >= OPEN_HZ && targetHigh <= OFF_HZ &&
-            currentLowPassHz >= OPEN_HZ - SETTLED_HZ && currentHighPassHz <= OFF_HZ + SETTLED_HZ
+            curLow >= OPEN_HZ - SETTLED_HZ && curHigh <= OFF_HZ + SETTLED_HZ
         if (parked) {
-            clearStateIfNeeded()
+            clearLowStateIfNeeded()
+            clearHighStateIfNeeded()
             return
         }
-        filterStateDirty = true
 
+        val samples = block.samples
+        val channels = channelCount
         var remaining = frameCount
         var frameOffset = 0
         while (remaining > 0) {
             val subBlock = min(remaining, GLIDE_FRAMES)
-            currentLowPassHz = glide(currentLowPassHz, targetLow)
-            currentHighPassHz = glide(currentHighPassHz, targetHigh)
-            val lowOn = currentLowPassHz < OPEN_HZ - SETTLED_HZ
-            val highOn = currentHighPassHz > OFF_HZ + SETTLED_HZ
-            if (lowOn) updateLowCoefficients()
-            if (highOn) updateHighCoefficients()
+            curLow = glide(curLow, targetLow, subBlock)
+            curHigh = glide(curHigh, targetHigh, subBlock)
+            val lowOn = curLow < OPEN_HZ - SETTLED_HZ
+            val highOn = curHigh > OFF_HZ + SETTLED_HZ
+            if (lowOn) {
+                lowStateDirty = true
+                updateLowCoefficients(curLow)
+            } else {
+                clearLowStateIfNeeded()
+            }
+            if (highOn) {
+                highStateDirty = true
+                updateHighCoefficients(curHigh)
+            } else {
+                clearHighStateIfNeeded()
+            }
 
-            for (f in 0 until subBlock) {
-                val baseIdx = (frameOffset + f) * channelCount
-                for (channel in 0 until channelCount) {
-                    var sample = block.samples[baseIdx + channel]
-                    if (lowOn) sample = lowPass(channel, sample)
-                    if (highOn) sample = highPass(channel, sample)
-                    // Headroom preserved: no clamping to [-1.0f, +1.0f]
-                    block.samples[baseIdx + channel] = sample
+            if (lowOn || highOn) {
+                for (f in 0 until subBlock) {
+                    val baseIdx = (frameOffset + f) * channels
+                    for (channel in 0 until channels) {
+                        var sample = samples[baseIdx + channel]
+                        if (lowOn) sample = lowPass(channel, sample)
+                        if (highOn) sample = highPass(channel, sample)
+                        // Headroom preserved: no clamping to [-1.0f, +1.0f]
+                        samples[baseIdx + channel] = sample
+                    }
                 }
             }
             frameOffset += subBlock
             remaining -= subBlock
         }
+        currentLowPassHz = curLow
+        currentHighPassHz = curHigh
     }
 
     /**
@@ -250,44 +303,66 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         return inputAudioFormat
     }
 
+    @Suppress("OVERRIDE_DEPRECATION")
     override fun onFlush() {
         lowState.fill(0f)
         highState.fill(0f)
+        lowStateDirty = false
+        highStateDirty = false
         currentLowPassHz = targetLowPassHz
         currentHighPassHz = targetHighPassHz
         // Whatever the ring holds is from before the seek; start it clean.
-        echoSeenGeneration = echoGeneration - 1
+        echoSeenGeneration = echoGeneration.get() - 1
     }
 
     override fun onReset() {
         parkEcho()
-        echoSeenGeneration = echoGeneration - 1
+        echoSeenGeneration = echoGeneration.get() - 1
         targetLowPassHz = OPEN_HZ
         targetHighPassHz = OFF_HZ
+        currentLowPassHz = OPEN_HZ
+        currentHighPassHz = OFF_HZ
+        lowStateDirty = false
+        highStateDirty = false
         lowState = FloatArray(0)
         highState = FloatArray(0)
+        echoRing = FloatArray(0)
+        pendingEchoRing = null
+        echoLow = FloatArray(0)
+        echoHigh = FloatArray(0)
+        echoDelayFrames = 0
+        echoPosition = 0
+        echoFormatRate = 0
+        echoFormatChannels = 0
+        leadUs = 0L
         channelCount = 0
         sampleRate = 0
     }
 
     override fun queueInput(inputBuffer: java.nio.ByteBuffer) {
         val bytesPerFrame = BYTES_PER_SAMPLE * channelCount
-        if (bytesPerFrame == 0) return
+        if (bytesPerFrame <= 0 || sampleRate <= 0) return
         val frameCount = inputBuffer.remaining() / bytesPerFrame
         if (frameCount == 0) return
-        val outputBuffer = replaceOutputBuffer(frameCount * bytesPerFrame)
+        val bytesToProcess = frameCount * bytesPerFrame
+        val outputBuffer = replaceOutputBuffer(bytesToProcess)
 
         val targetLow = targetLowPassHz
         val targetHigh = targetHighPassHz
+        var curLow = currentLowPassHz
+        var curHigh = currentHighPassHz
         val parked = targetLow >= OPEN_HZ && targetHigh <= OFF_HZ &&
-            currentLowPassHz >= OPEN_HZ - SETTLED_HZ && currentHighPassHz <= OFF_HZ + SETTLED_HZ
+            curLow >= OPEN_HZ - SETTLED_HZ && curHigh <= OFF_HZ + SETTLED_HZ
         if (parked) {
-            clearStateIfNeeded()
+            clearLowStateIfNeeded()
+            clearHighStateIfNeeded()
+            val savedLimit = inputBuffer.limit()
+            inputBuffer.limit(inputBuffer.position() + bytesToProcess)
             outputBuffer.put(inputBuffer)
+            inputBuffer.limit(savedLimit)
             outputBuffer.flip()
             return
         }
-        filterStateDirty = true
 
         inputBuffer.order(ByteOrder.nativeOrder())
         outputBuffer.order(ByteOrder.nativeOrder())
@@ -296,12 +371,22 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         var remaining = frameCount
         while (remaining > 0) {
             val subBlock = min(remaining, GLIDE_FRAMES)
-            currentLowPassHz = glide(currentLowPassHz, targetLow)
-            currentHighPassHz = glide(currentHighPassHz, targetHigh)
-            val lowOn = currentLowPassHz < OPEN_HZ - SETTLED_HZ
-            val highOn = currentHighPassHz > OFF_HZ + SETTLED_HZ
-            if (lowOn) updateLowCoefficients()
-            if (highOn) updateHighCoefficients()
+            curLow = glide(curLow, targetLow, subBlock)
+            curHigh = glide(curHigh, targetHigh, subBlock)
+            val lowOn = curLow < OPEN_HZ - SETTLED_HZ
+            val highOn = curHigh > OFF_HZ + SETTLED_HZ
+            if (lowOn) {
+                lowStateDirty = true
+                updateLowCoefficients(curLow)
+            } else {
+                clearLowStateIfNeeded()
+            }
+            if (highOn) {
+                highStateDirty = true
+                updateHighCoefficients(curHigh)
+            } else {
+                clearHighStateIfNeeded()
+            }
 
             repeat(subBlock) {
                 for (channel in 0 until channelCount) {
@@ -313,23 +398,25 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
             }
             remaining -= subBlock
         }
+        currentLowPassHz = curLow
+        currentHighPassHz = curHigh
         outputBuffer.flip()
     }
 
     /**
-     * Forgets the integrators once the filter parks.
-     *
-     * Parking skips the filter without running it, so whatever the integrators
-     * held when the last transition ended would otherwise sit there until the
-     * next one — minutes later — and be the first thing that transition's
-     * filter output: a step of stale signal at the head of the blend, heard as
-     * a click. Zeroed state is a filter at rest, which is what an unused one is.
+     * Forgets the integrators once a band parks, so stale filter energy from an
+     * earlier transition cannot produce a click when the band re-engages.
      */
-    private fun clearStateIfNeeded() {
-        if (!filterStateDirty) return
+    private fun clearLowStateIfNeeded() {
+        if (!lowStateDirty) return
         lowState.fill(0f)
+        lowStateDirty = false
+    }
+
+    private fun clearHighStateIfNeeded() {
+        if (!highStateDirty) return
         highState.fill(0f)
-        filterStateDirty = false
+        highStateDirty = false
     }
 
     // ---- Echo ----------------------------------------------------------------
@@ -347,7 +434,8 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
      * never heard as a step.
      */
     private fun echo(block: AudioBlock, frameCount: Int) {
-        if (echoSeenGeneration != echoGeneration) startEcho()
+        val gen = echoGeneration.get()
+        if (echoSeenGeneration != gen) startEcho(gen)
         val channels = channelCount
         val delay = echoDelayFrames
         val ring = echoRing
@@ -358,7 +446,7 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         val dryStep = (targetDry - echoDry) / frameCount
         var send = echoSend
         var dry = echoDry
-        if (delay <= 0) {
+        if (delay <= 0 || ring.size < delay * channels) {
             // No ring to run: honour the dry gain alone, so the track still leaves.
             for (f in 0 until frameCount) {
                 dry += dryStep
@@ -374,19 +462,23 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         val low = echoLow
         val high = echoHigh
         var position = echoPosition
+        if (position < 0 || position >= delay) position = 0
         for (f in 0 until frameCount) {
             send += sendStep
             dry += dryStep
             val base = f * channels
             val ringBase = position * channels
             for (c in 0 until channels) {
-                val input = samples[base + c]
+                val input = samples[base + c].let { if (it.isFinite()) it else 0f }
                 val delayed = ring[ringBase + c]
                 val darker = low[c] + lowCoefficient * (delayed - low[c])
-                low[c] = darker
-                val rumble = high[c] + highCoefficient * (darker - high[c])
-                high[c] = rumble
-                ring[ringBase + c] = input * send + (darker - rumble) * ECHO_FEEDBACK
+                val safeDarker = if (darker.isFinite()) darker else 0f
+                low[c] = safeDarker
+                val rumble = high[c] + highCoefficient * (safeDarker - high[c])
+                val safeRumble = if (rumble.isFinite()) rumble else 0f
+                high[c] = safeRumble
+                val feedback = input * send + (safeDarker - safeRumble) * ECHO_FEEDBACK
+                ring[ringBase + c] = if (feedback.isFinite()) feedback else 0f
                 samples[base + c] = input * dry + delayed * ECHO_WET
             }
             if (++position == delay) position = 0
@@ -397,15 +489,20 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     }
 
     /** A new echo, on the audio thread: adopt any ring waiting for it and clear what it will use. */
-    private fun startEcho() {
-        echoSeenGeneration = echoGeneration
-        pendingEchoRing?.let {
-            echoRing = it
+    private fun startEcho(generation: Int) {
+        echoSeenGeneration = generation
+        pendingEchoRing?.let { candidate ->
+            if (candidate.size > echoRing.size) {
+                echoRing = candidate
+            }
             pendingEchoRing = null
         }
         val channels = channelCount.coerceAtLeast(1)
-        echoDelayFrames = (echoSeconds * sampleRate).toInt().coerceIn(0, echoRing.size / channels)
-        echoRing.fill(0f, 0, echoDelayFrames * channels)
+        val requestedFrames = (echoSeconds * sampleRate).toInt().coerceAtLeast(0)
+        echoDelayFrames = requestedFrames.coerceIn(0, echoRing.size / channels)
+        if (echoDelayFrames > 0) {
+            echoRing.fill(0f, 0, echoDelayFrames * channels)
+        }
         echoLow.fill(0f)
         echoHigh.fill(0f)
         echoPosition = 0
@@ -415,18 +512,29 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
 
     // ---- Filter ------------------------------------------------------------
 
-    private fun glide(current: Float, target: Float): Float {
+    /**
+     * Sample-rate- and sub-block-size-invariant geometric glide toward [target]
+     * with time constant [GLIDE_TAU_SECONDS]. Snaps to [target] once within
+     * [SETTLED_HZ] so a parked filter terminates cleanly at every sample rate.
+     */
+    private fun glide(current: Float, target: Float, frames: Int): Float {
+        if (abs(current - target) <= SETTLED_HZ * 0.5f) return target
+        val sr = sampleRate
+        if (sr <= 0 || frames <= 0) return target
+        val alpha = (1.0 - exp(-frames.toDouble() / (GLIDE_TAU_SECONDS * sr))).toFloat()
+            .coerceIn(0f, 1f)
         val from = ln(current.coerceAtLeast(MIN_HZ))
         val to = ln(target.coerceAtLeast(MIN_HZ))
-        return exp(from + (to - from) * GLIDE_RATE)
+        val next = exp(from + (to - from) * alpha)
+        return if (next.isFinite()) next else target
     }
 
     private fun usableCutoff(hz: Float): Float =
-        hz.coerceIn(MIN_HZ, sampleRate * MAX_CUTOFF_FRACTION)
+        hz.coerceIn(MIN_HZ, (sampleRate * MAX_CUTOFF_FRACTION).coerceAtLeast(MIN_HZ))
 
-    private fun updateLowCoefficients() {
+    private fun updateLowCoefficients(cutoffHz: Float) {
         if (sampleRate <= 0) return
-        val g = tan(Math.PI * usableCutoff(currentLowPassHz) / sampleRate).toFloat()
+        val g = tan(Math.PI * usableCutoff(cutoffHz) / sampleRate).toFloat()
         for (stage in 0 until STAGES) {
             val k = 1f / BUTTERWORTH_Q[stage]
             val a1 = 1f / (1f + g * (g + k))
@@ -436,9 +544,9 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         }
     }
 
-    private fun updateHighCoefficients() {
+    private fun updateHighCoefficients(cutoffHz: Float) {
         if (sampleRate <= 0) return
-        val g = tan(Math.PI * usableCutoff(currentHighPassHz) / sampleRate).toFloat()
+        val g = tan(Math.PI * usableCutoff(cutoffHz) / sampleRate).toFloat()
         for (stage in 0 until STAGES) {
             val k = 1f / BUTTERWORTH_Q[stage]
             val a1 = 1f / (1f + g * (g + k))
@@ -450,7 +558,7 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     }
 
     private fun lowPass(channel: Int, input: Float): Float {
-        var value = input
+        var value = if (input.isFinite()) input else 0f
         for (stage in 0 until STAGES) {
             val i = (channel * STAGES + stage) * 2
             val ic1 = lowState[i]
@@ -458,15 +566,22 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
             val v3 = value - ic2
             val v1 = lowA1[stage] * ic1 + lowA2[stage] * v3
             val v2 = ic2 + lowA2[stage] * ic1 + lowA3[stage] * v3
-            lowState[i] = 2f * v1 - ic1
-            lowState[i + 1] = 2f * v2 - ic2
-            value = v2
+            val nextIc1 = 2f * v1 - ic1
+            val nextIc2 = 2f * v2 - ic2
+            if (nextIc1.isFinite() && nextIc2.isFinite() && v2.isFinite()) {
+                lowState[i] = nextIc1
+                lowState[i + 1] = nextIc2
+                value = v2
+            } else {
+                lowState[i] = 0f
+                lowState[i + 1] = 0f
+            }
         }
         return value
     }
 
     private fun highPass(channel: Int, input: Float): Float {
-        var value = input
+        var value = if (input.isFinite()) input else 0f
         for (stage in 0 until STAGES) {
             val i = (channel * STAGES + stage) * 2
             val ic1 = highState[i]
@@ -474,9 +589,17 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
             val v3 = value - ic2
             val v1 = highA1[stage] * ic1 + highA2[stage] * v3
             val v2 = ic2 + highA2[stage] * ic1 + highA3[stage] * v3
-            highState[i] = 2f * v1 - ic1
-            highState[i + 1] = 2f * v2 - ic2
-            value -= highK[stage] * v1 + v2
+            val nextIc1 = 2f * v1 - ic1
+            val nextIc2 = 2f * v2 - ic2
+            val hp = value - (highK[stage] * v1 + v2)
+            if (nextIc1.isFinite() && nextIc2.isFinite() && hp.isFinite()) {
+                highState[i] = nextIc1
+                highState[i + 1] = nextIc2
+                value = hp
+            } else {
+                highState[i] = 0f
+                highState[i + 1] = 0f
+            }
         }
         return value
     }
@@ -505,8 +628,8 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         /** Frames between coefficient updates. ~1.5 ms at 44.1 kHz. */
         private const val GLIDE_FRAMES = 64
 
-        /** Per-sub-block glide fraction. ~30 ms time constant, just under one fade tick. */
-        private const val GLIDE_RATE = 0.05f
+        /** Sample-rate-invariant glide time constant (~28 ms, matching 0.05/64-frames at 44.1 kHz). */
+        private const val GLIDE_TAU_SECONDS = 0.028
 
         /** How close to a parked value counts as parked, so a glide terminates. */
         private const val SETTLED_HZ = 1f

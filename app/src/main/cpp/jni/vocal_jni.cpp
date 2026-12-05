@@ -20,23 +20,17 @@
  */
 
 // JNI bridge to the vocal-separation front end.
-//
-// Unlike the mel front end this one is stereo and linear-frequency, because
-// that is what open-unmix was trained on. The layout it produces is bin-major
-// rather than frame-major specifically so it matches the model's tensor shape
-// [1, 2, bins, frames] with no transpose on the Kotlin side.
 
 #include <jni.h>
 
+#include <cmath>
+#include <new>
 #include <vector>
 
 #include "analyzer/vocal_spectrogram.h"
 
 extern "C" {
 
-// Takes the two channels as separate arrays rather than one interleaved one,
-// mirroring the planar layout the front end wants and avoiding a deinterleave
-// on either side of the boundary.
 JNIEXPORT jfloatArray JNICALL
 Java_com_abhishek_ame_music_playback_smart_VocalSpectrogram_nativeCompute(
     JNIEnv* env,
@@ -44,25 +38,37 @@ Java_com_abhishek_ame_music_playback_smart_VocalSpectrogram_nativeCompute(
     jfloatArray left,
     jfloatArray right,
     jdouble sample_rate) {
+  if (left == nullptr || right == nullptr || !std::isfinite(sample_rate) || sample_rate <= 0.0) {
+    return env->NewFloatArray(0);
+  }
   const jsize left_count = env->GetArrayLength(left);
   const jsize right_count = env->GetArrayLength(right);
-
-  std::vector<std::vector<float>> channels(2);
-  channels[0].resize(static_cast<size_t>(left_count));
-  channels[1].resize(static_cast<size_t>(right_count));
-  if (left_count > 0) env->GetFloatArrayRegion(left, 0, left_count, channels[0].data());
-  if (right_count > 0) env->GetFloatArrayRegion(right, 0, right_count, channels[1].data());
-
-  const ame::smart::VocalSpectrogram spectrogram =
-      ame::smart::ComputeVocalSpectrogram(channels, sample_rate);
-
-  const jsize produced = static_cast<jsize>(spectrogram.values.size());
-  jfloatArray result = env->NewFloatArray(produced);
-  if (result == nullptr) return nullptr;
-  if (produced > 0) {
-    env->SetFloatArrayRegion(result, 0, produced, spectrogram.values.data());
+  if (left_count <= 0 || left_count != right_count) {
+    return env->NewFloatArray(0);
   }
-  return result;
+
+  try {
+    std::vector<std::vector<float>> channels(2);
+    channels[0].resize(static_cast<size_t>(left_count));
+    channels[1].resize(static_cast<size_t>(right_count));
+    env->GetFloatArrayRegion(left, 0, left_count, channels[0].data());
+    if (env->ExceptionCheck()) return nullptr;
+    env->GetFloatArrayRegion(right, 0, right_count, channels[1].data());
+    if (env->ExceptionCheck()) return nullptr;
+
+    const ame::smart::VocalSpectrogram spectrogram =
+        ame::smart::ComputeVocalSpectrogram(channels, sample_rate);
+
+    const jsize produced = static_cast<jsize>(spectrogram.values.size());
+    jfloatArray result = env->NewFloatArray(produced);
+    if (result == nullptr) return nullptr;
+    if (produced > 0) {
+      env->SetFloatArrayRegion(result, 0, produced, spectrogram.values.data());
+    }
+    return result;
+  } catch (const std::bad_alloc&) {
+    return env->NewFloatArray(0);
+  }
 }
 
 JNIEXPORT jint JNICALL

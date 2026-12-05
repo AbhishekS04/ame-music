@@ -74,35 +74,43 @@ class BeatTracker(
     @Volatile private var sessionThreads = 0
     private val lock = Any()
 
-    /** Parsing the graph is far too expensive to repeat per track, so one session is kept. */
-    private fun session(): OrtSession? {
-        val threads = inferenceThreads()
+    /**
+     * Returns an open [OrtSession] configured for the current thread budget.
+     * Must be called while holding [lock] so [release] or a thread-count change
+     * can never close a native session while another thread is inside `run()`.
+     */
+    private fun sessionLocked(): OrtSession? {
+        val threads = inferenceThreads().coerceIn(1, MAX_INFERENCE_THREADS)
         session?.takeIf { sessionThreads == threads }?.let { return it }
-        synchronized(lock) {
-            session?.takeIf { sessionThreads == threads }?.let { return it }
-            runCatching { session?.close() }
-            session = null
-            return runCatching {
-                val file = File(modelPath())
-                val options = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(threads)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    // ORT's arena allocator keeps every block it has ever needed, which for this
-                    // graph is tens of megabytes of native heap retained for the life of the
-                    // session, far past the model's own size, on a process that also has to
-                    // survive in the background. Analysis runs a handful of times per track, so
-                    // allocating per run is the right trade.
-                    setCPUArenaAllocator(false)
-                    setMemoryPatternOptimization(false)
+        runCatching { session?.close() }
+        session = null
+        sessionThreads = 0
+        return runCatching {
+            val file = File(modelPath())
+            if (!file.exists() || file.length() <= 0L) {
+                AnalysisLog.warn("Beat model file missing or empty: ${file.absolutePath}")
+                return null
+            }
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(threads)
+                // Keep inter-op execution single-threaded so ORT does not spin up a
+                // second thread pool that contends with real-time audio/UI threads.
+                options.setInterOpNumThreads(1)
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // ORT's arena allocator keeps every block it has ever needed, which for this
+                // graph is tens of megabytes of native heap retained for the life of the
+                // session, far past the model's own size, on a process that also has to
+                // survive in the background. Analysis runs a handful of times per track, so
+                // allocating per run is the right trade.
+                options.setCPUArenaAllocator(false)
+                options.setMemoryPatternOptimization(false)
+                OrtEnvironment.getEnvironment().createSession(file.absolutePath, options).also {
+                    session = it
+                    sessionThreads = threads
                 }
-                OrtEnvironment.getEnvironment().createSession(file.absolutePath, options)
-                    .also {
-                        session = it
-                        sessionThreads = threads
-                    }
-            }.onFailure { AnalysisLog.warn("Beat model unavailable; falling back to no grid", it) }
-                .getOrNull()
-        }
+            }
+        }.onFailure { AnalysisLog.warn("Beat model unavailable; falling back to no grid", it) }
+            .getOrNull()
     }
 
     /**
@@ -112,26 +120,38 @@ class BeatTracker(
      * back onto the full track's timeline rather than starting at zero.
      */
     fun track(pcm: FloatArray, offsetSeconds: Double = 0.0): Grid? {
+        if (pcm.isEmpty() || !offsetSeconds.isFinite() || Thread.currentThread().isInterrupted) {
+            return null
+        }
         val melStarted = System.currentTimeMillis()
         val spectrogram = MelSpectrogram.compute(pcm) ?: return null
+        if (spectrogram.frames <= 0 || spectrogram.mels <= 0 || Thread.currentThread().isInterrupted) {
+            return null
+        }
         val melMs = System.currentTimeMillis() - melStarted
-        val active = session() ?: return null
 
         val beatLogits = FloatArray(spectrogram.frames)
         val downbeatLogits = FloatArray(spectrogram.frames)
         val inferStarted = System.currentTimeMillis()
-        if (!infer(active, spectrogram, beatLogits, downbeatLogits)) return null
-        AnalysisLog.warn("mel ${melMs}ms (${spectrogram.frames} frames) " +
+        val inferred = synchronized(lock) {
+            if (Thread.currentThread().isInterrupted) return null
+            val active = sessionLocked() ?: return null
+            infer(active, spectrogram, beatLogits, downbeatLogits)
+        }
+        if (!inferred) return null
+        AnalysisLog.warn(
+            "mel ${melMs}ms (${spectrogram.frames} frames) " +
                 "infer ${System.currentTimeMillis() - inferStarted}ms",
         )
 
         val fps = MelSpectrogram.frameRate
+        if (!fps.isFinite() || fps <= 0.0) return null
         val beatFrames = pickPeaks(beatLogits)
         val beats = beatFrames.map { it / fps + offsetSeconds }
         if (beats.size < MIN_BEATS) return null
 
         val bpm = tempoFromBeats(beats)
-        if (bpm <= 0) return null
+        if (!bpm.isFinite() || bpm <= 0.0) return null
 
         // Every downbeat is a beat. The two heads are predicted independently, so their peaks can
         // land a frame apart; snapping each downbeat onto the nearest beat keeps the bar grid a
@@ -147,7 +167,7 @@ class BeatTracker(
             beats = beats,
             downbeats = downbeats,
             bpm = bpm,
-            beatInterval = 60 / bpm,
+            beatInterval = 60.0 / bpm,
             firstBeat = beats.first(),
             beatConfidence = gridConfidence(
                 beats,
@@ -163,7 +183,6 @@ class BeatTracker(
      * discarded from each side and chunks advance by the difference. The first and last chunk keep
      * their outer border, since there is no neighbouring chunk to supply it.
      */
-    @Suppress("UNCHECKED_CAST")
     private fun infer(
         session: OrtSession,
         spectrogram: MelSpectrogram.Spectrogram,
@@ -172,30 +191,47 @@ class BeatTracker(
     ): Boolean = runCatching {
         val environment = OrtEnvironment.getEnvironment()
         val mels = spectrogram.mels
-        val name = session.inputNames.first()
+        val name = session.inputNames.firstOrNull() ?: return false
         val stride = CHUNK_FRAMES - 2 * BORDER_FRAMES
 
         var start = 0
         while (start < spectrogram.frames) {
+            if (Thread.currentThread().isInterrupted) return false
             val length = min(CHUNK_FRAMES, spectrogram.frames - start)
             // A chunk shorter than the border padding carries no usable centre.
             if (length <= 2 * BORDER_FRAMES && start > 0) break
 
-            val chunk = spectrogram.values.copyOfRange(start * mels, (start + length) * mels)
+            val inputArray = if (start == 0 && length == spectrogram.frames &&
+                spectrogram.values.size == length * mels
+            ) {
+                spectrogram.values
+            } else {
+                spectrogram.values.copyOfRange(start * mels, (start + length) * mels)
+            }
             val shape = longArrayOf(1, length.toLong(), mels.toLong())
 
-            OnnxTensor.createTensor(environment, FloatBuffer.wrap(chunk), shape).use { tensor ->
+            OnnxTensor.createTensor(environment, FloatBuffer.wrap(inputArray), shape).use { tensor ->
                 session.run(mapOf(name to tensor)).use { outputs ->
-                    val beat = (outputs.get(0).value as Array<FloatArray>)[0]
-                    val downbeat = (outputs.get(1).value as Array<FloatArray>)[0]
+                    if (outputs.size() < 2) return false
+                    // Read the native float buffers directly with absolute get() instead of
+                    // boxing via `value as Array<FloatArray>`, avoiding extra heap churn and
+                    // staying compatible with API 26-28 FloatBuffer.
+                    val beatBuf = (outputs.get(0) as? OnnxTensor)?.floatBuffer ?: return false
+                    val downbeatBuf = (outputs.get(1) as? OnnxTensor)?.floatBuffer ?: return false
+                    val available = min(beatBuf.limit(), downbeatBuf.limit())
 
                     val keepFrom = if (start == 0) 0 else BORDER_FRAMES
-                    val keepTo = if (start + length >= spectrogram.frames) length else length - BORDER_FRAMES
+                    val keepTo = min(
+                        available,
+                        if (start + length >= spectrogram.frames) length else length - BORDER_FRAMES,
+                    )
                     for (index in keepFrom until keepTo) {
                         val target = start + index
                         if (target >= beatLogits.size) break
-                        beatLogits[target] = beat[index]
-                        downbeatLogits[target] = downbeat[index]
+                        val b = beatBuf.get(index)
+                        val d = downbeatBuf.get(index)
+                        beatLogits[target] = if (b.isFinite()) b else -10f
+                        downbeatLogits[target] = if (d.isFinite()) d else -10f
                     }
                 }
             }
@@ -216,6 +252,10 @@ class BeatTracker(
 
     companion object {
         private const val TAG = "AmeBeatTracker"
+
+        /** Cap intra-op worker threads to prevent starving audio/UI cores on mobile devices. */
+        private const val MAX_INFERENCE_THREADS = 4
+
         /**
          * The weights this tracker needs, named once for every build that ships them.
          *
@@ -228,6 +268,7 @@ class BeatTracker(
 
         /** The broken earlier export, whose unpacked copy is deleted on first use of the new one. */
         const val RETIRED_MODEL_ASSET = "beat_this_int8.onnx"
+
         /** The window the model was trained on, and the margin discarded from each chunk's edges. */
         const val CHUNK_FRAMES = 1500
         const val BORDER_FRAMES = 6
@@ -265,12 +306,14 @@ class BeatTracker(
             val half = PEAK_WINDOW / 2
             val peaks = ArrayList<Int>()
             for (index in logits.indices) {
-                if (logits[index] <= 0f) continue
+                val value = logits[index]
+                if (!value.isFinite() || value <= 0f) continue
                 var isMaximum = true
                 for (offset in -half..half) {
                     val neighbour = index + offset
                     if (neighbour < 0 || neighbour >= logits.size) continue
-                    if (logits[neighbour] > logits[index]) {
+                    val nVal = logits[neighbour]
+                    if (nVal.isFinite() && nVal > value) {
                         isMaximum = false
                         break
                     }
@@ -298,7 +341,8 @@ class BeatTracker(
                 val left = logits[frame - 1].toDouble()
                 val centre = logits[frame].toDouble()
                 val right = logits[frame + 1].toDouble()
-                val denominator = left - 2 * centre + right
+                if (!left.isFinite() || !centre.isFinite() || !right.isFinite()) return@map frame.toDouble()
+                val denominator = left - 2.0 * centre + right
                 if (abs(denominator) <= 1e-9) return@map frame.toDouble()
                 frame + (0.5 * (left - right) / denominator).coerceIn(-0.5, 0.5)
             }
@@ -307,34 +351,42 @@ class BeatTracker(
         /** Median inter-beat interval as a tempo, or 0 when it is not a plausible one. */
         fun tempoFromBeats(beats: List<Double>): Double {
             if (beats.size < MIN_BEATS) return 0.0
-            val gaps = beats.zipWithNext { left, right -> right - left }
+            val gaps = beats.zipWithNext { left, right -> right - left }.filter { it.isFinite() && it > 0.0 }
+            if (gaps.size < MIN_BEATS - 1) return 0.0
             val rough = median(gaps)
-            if (rough <= 0) return 0.0
+            if (rough <= 0.0) return 0.0
             // A second pass over gaps close to the first estimate, so a few dropped beats do not
             // drag the interval.
             val kept = gaps.filter { abs(it - rough) <= rough * 0.2 }
             val interval = median(if (kept.size >= 4) kept else gaps)
-            if (interval <= 0) return 0.0
-            val bpm = 60 / interval
+            if (interval <= 0.0) return 0.0
+            val bpm = 60.0 / interval
             return if (bpm in MIN_TEMPO..MAX_TEMPO) bpm else 0.0
         }
 
         /**
-         * How far the grid can be trusted, 0..1: regularity of the spacing and decisiveness of
-         * the peaks. This is the number the whole transition policy gates on, so it is deliberately
-         * capped below 1: a model is evidence, not proof.
+         * How far the grid can be trusted, 0..1: regularity of the spacing weighted by
+         * decisiveness of the peaks.
+         *
+         * Multiplicative in [regular] rather than carrying a fixed additive floor: a
+         * rubato acoustic track or speech segment with irregular beat spacing must score
+         * low even when individual transients produce strong logits, so weak grids never
+         * slip past beatmatch or LoopMix confidence gates.
          */
         fun gridConfidence(beats: List<Double>, peakLogits: List<Double>): Double {
             if (beats.size < MIN_BEATS) return 0.0
-            val gaps = beats.zipWithNext { left, right -> right - left }
+            val gaps = beats.zipWithNext { left, right -> right - left }.filter { it.isFinite() && it > 0.0 }
+            if (gaps.isEmpty()) return 0.0
             val interval = median(gaps)
-            if (interval <= 0) return 0.0
+            if (interval <= 0.0) return 0.0
 
-            // Fraction of gaps that are one beat rather than a hole in the grid.
+            // Fraction of gaps that are one steady beat rather than drift or a hole.
             val regular = gaps.count { abs(it - interval) <= interval * 0.1 }.toDouble() / gaps.size
             // Logits are unbounded; a median around 2 is a decisive peak, around 0 is not.
-            val strength = 1 / (1 + exp(-(median(peakLogits) - 0.5)))
-            return max(0.0, min(0.95, 0.35 + 0.4 * regular + 0.25 * strength))
+            val finiteLogits = peakLogits.filter { it.isFinite() }
+            val medLogit = if (finiteLogits.isEmpty()) 0.0 else median(finiteLogits)
+            val strength = 1.0 / (1.0 + exp(-(medLogit - 0.5)))
+            return max(0.0, min(0.95, regular * (0.65 + 0.32 * strength)))
         }
     }
 }

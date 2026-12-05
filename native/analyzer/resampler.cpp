@@ -66,6 +66,12 @@ double KernelAt(double offset, double cutoff, double half_width) {
 // filter for. 44.1 and 48 kHz into 11.025 or 22.05 kHz need at most 147; a
 // pair of rates that would need more takes the general path below.
 constexpr long kMaxPhases = 1024;
+// Memory guards against pathological sample-rate ratios from malformed headers.
+constexpr double kMaxRateRatio = 32.0;
+constexpr double kMaxHalfWidth = 2048.0;
+constexpr size_t kMaxOutputSamples = 32'000'000;
+constexpr size_t kMaxPolyphaseWeights = 4'000'000;
+constexpr size_t kMaxKernelTableSize = 2'000'000;
 
 // Both rates as whole numbers, or false when either isn't one.
 bool WholeRate(double rate, long* whole) {
@@ -112,13 +118,15 @@ bool ResamplePolyphase(
   const double ratio = static_cast<double>(up) / static_cast<double>(down);
   const double cutoff = 0.5 * std::min(1.0, ratio);
   const double half_width = static_cast<double>(kResamplerZeroCrossings) / (2.0 * cutoff);
+  if (!std::isfinite(half_width) || half_width > kMaxHalfWidth) return false;
 
-  const size_t output_count =
-    static_cast<size_t>(std::floor(static_cast<double>(input.size()) * ratio));
-  if (output_count == 0) {
+  const double expected_output = std::floor(static_cast<double>(input.size()) * ratio);
+  if (!std::isfinite(expected_output) || expected_output <= 0.0 ||
+      expected_output > static_cast<double>(kMaxOutputSamples)) {
     out->clear();
     return true;
   }
+  const size_t output_count = static_cast<size_t>(expected_output);
 
   // Per phase: the first tap, relative to the output sample's whole input
   // position, and the taps' weights from there, normalized to unity gain.
@@ -127,7 +135,10 @@ bool ResamplePolyphase(
   // row the loop below never has to bound separately.
   const long reach = static_cast<long>(std::ceil(half_width)) + 1;
   const long taps = 2 * reach + 1;
-  std::vector<float> weights(static_cast<size_t>(up * taps), 0.0f);
+  if (taps <= 0 || static_cast<size_t>(up) > kMaxPolyphaseWeights / static_cast<size_t>(taps)) {
+    return false;
+  }
+  std::vector<float> weights(static_cast<size_t>(up) * static_cast<size_t>(taps), 0.0f);
   for (long phase = 0; phase < up; ++phase) {
     const double fraction = static_cast<double>(phase) / static_cast<double>(up);
     double sum = 0.0;
@@ -159,7 +170,9 @@ bool ResamplePolyphase(
       {
         // Reassociated so the sum can be split across vector lanes; the
         // rounding this changes is far below the audio's own.
+#if defined(__clang__)
 #pragma clang fp reassociate(on)
+#endif
         for (long k = 0; k < taps; ++k) sum += row[k] * run[k];
       }
       (*out)[index] = sum;
@@ -186,8 +199,16 @@ std::vector<float> Resample(
   double input_rate,
   double output_rate
 ) {
-  if (input.empty() || input_rate <= 0.0 || output_rate <= 0.0) return {};
+  if (input.empty() || !std::isfinite(input_rate) || !std::isfinite(output_rate) ||
+      input_rate <= 0.0 || output_rate <= 0.0) {
+    return {};
+  }
   if (std::abs(input_rate - output_rate) < 1e-6) return input;
+  const double check_ratio = output_rate / input_rate;
+  if (!std::isfinite(check_ratio) || check_ratio > kMaxRateRatio ||
+      check_ratio < (1.0 / kMaxRateRatio)) {
+    return {};
+  }
 
   long whole_input = 0;
   long whole_output = 0;
@@ -203,9 +224,13 @@ std::vector<float> Resample(
   const double cutoff = 0.5 * std::min(1.0, ratio);
   const double half_width = static_cast<double>(kResamplerZeroCrossings) / (2.0 * cutoff);
 
-  const size_t output_count =
-    static_cast<size_t>(std::floor(static_cast<double>(input.size()) * ratio));
-  if (output_count == 0) return {};
+  if (!std::isfinite(half_width) || half_width > kMaxHalfWidth) return {};
+  const double expected_output = std::floor(static_cast<double>(input.size()) * ratio);
+  if (!std::isfinite(expected_output) || expected_output <= 0.0 ||
+      expected_output > static_cast<double>(kMaxOutputSamples)) {
+    return {};
+  }
+  const size_t output_count = static_cast<size_t>(expected_output);
 
   // The kernel is precomputed rather than evaluated per tap. Evaluating it
   // inline costs a sin and two cos for every tap, and at ~128 taps per output
@@ -216,6 +241,7 @@ std::vector<float> Resample(
   // present in the audio.
   const size_t table_size =
     static_cast<size_t>(std::ceil(half_width * kKernelResolution)) + 2;
+  if (table_size > kMaxKernelTableSize) return {};
   std::vector<double> kernel(table_size);
   for (size_t index = 0; index < table_size; ++index) {
     const double offset = static_cast<double>(index) / kKernelResolution;

@@ -62,6 +62,28 @@ object LoopMix {
     const val MIN_RAMP_BARS = 2
     const val MAX_RAMP_BARS = 24
 
+    /** Minimum track duration required on either side before attempting a LoopMix. */
+    const val MIN_TRACK_DURATION_SEC = 60.0
+
+    /** Minimum confidence required on both sides (model BeatSide or whole-track grid) for LoopMix. */
+    const val MIN_GRID_CONFIDENCE = 0.55
+
+    /** Minimum runway required after the incoming player's handover point. */
+    const val MIN_POST_HANDOVER_SEC = 8.0
+
+    /** Maximum tempo ratio and BPM jump across a LoopMix ramp (still allows half/double-time folds like 111 -> 84.5). */
+    const val MIN_TEMPO_RATIO = 0.70
+    const val MAX_TEMPO_RATIO = 1.40
+    const val MAX_BPM_GAP = 45.0
+    const val MIN_LOOP_BPM = 55.0
+    const val MAX_LOOP_BPM = 210.0
+
+    /** Maximum local beat-interval jitter allowed inside a candidate loop (rejects rubato). */
+    const val MAX_LOOP_BEAT_JITTER = 0.12
+
+    /** Ceiling on total LoopMix duration so slow-BPM ramps never linger awkwardly. */
+    const val MAX_MIX_SECONDS = 60.0
+
     /** Share of sung mask frames a loop may still have (a breath), and the longest sung run it may hold. */
     const val MAX_SUNG_SHARE = 0.03
     const val MAX_SUNG_RUN_SEC = 0.2
@@ -174,43 +196,98 @@ object LoopMix {
         why: StringBuilder? = null,
     ): Plan? {
         if (outVideo || inVideo) return null.also { why?.append("a music video") }
+        if (!outDuration.isFinite() || !inDuration.isFinite() || !earliestOutSec.isFinite()) {
+            return null.also { why?.append("invalid duration") }
+        }
+        if (outDuration < MIN_TRACK_DURATION_SEC || inDuration < MIN_TRACK_DURATION_SEC) {
+            return null.also { why?.append("track too short for loop mix") }
+        }
+
         val outGrid = constantGrid(out) ?: return null.also { why?.append("no grid on the outgoing song") }
         val inGrid = constantGrid(inn) ?: return null.also { why?.append("no grid on the incoming song") }
+        val outSide = out.tailBeats
+        val inSide = inn.headBeats
+        if (outSide != null && outSide.confidence > 0.0 && outSide.confidence < MIN_GRID_CONFIDENCE) {
+            return null.also { why?.append("outgoing grid too weak for loop mix") }
+        }
+        if (inSide != null && inSide.confidence > 0.0 && inSide.confidence < MIN_GRID_CONFIDENCE) {
+            return null.also { why?.append("incoming grid too weak for loop mix") }
+        }
+        val outBeatSec = outSide?.bpm?.takeIf { it in MIN_LOOP_BPM..MAX_LOOP_BPM }?.let { 60.0 / it }
+            ?: outGrid.beatSec
+        val inBeatSec = inSide?.bpm?.takeIf { it in MIN_LOOP_BPM..MAX_LOOP_BPM }?.let { 60.0 / it }
+            ?: inGrid.beatSec
+        if ((60.0 / outBeatSec) !in MIN_LOOP_BPM..MAX_LOOP_BPM || (60.0 / inBeatSec) !in MIN_LOOP_BPM..MAX_LOOP_BPM) {
+            return null.also { why?.append("loop tempo out of bounds") }
+        }
+        val inBarSec = inBeatSec * 4.0
         val outCount = Rejections()
         val inCount = Rejections()
 
-        // outgoing: the latest instrumental loop that ends before the song does
-        val outEnd = outDuration - 0.5
-        val outFirst = max(earliestOutSec, outDuration - OUT_SEARCH_SEC)
+        // Respect contentEndTime so we never cut a loop inside trailing silence.
+        val outContentEnd = out.contentEndTime
+            .takeIf { it.isFinite() && it > 0.0 && it <= outDuration }
+            ?: outDuration
+        val outEnd = outContentEnd - 0.5
+        val outFirst = max(max(0.0, earliestOutSec), outContentEnd - OUT_SEARCH_SEC)
+        if (outEnd <= outFirst) return null.also { why?.append("outgoing: past loop search window") }
+
         val outPick = firstClean(
-            candidates = { bars -> loopsBetween(out.tailBeats, outGrid, outFirst, outEnd, bars).asReversed() },
+            candidates = { bars -> loopsBetween(outSide, outGrid, outFirst, outEnd, bars).asReversed() },
             analysis = out,
             sung = sungOut,
-            beatSec = outGrid.beatSec,
+            beatSec = outBeatSec,
             count = outCount,
         ) ?: return null.also { why?.append("outgoing: ")?.append(outCount) }
 
-        // incoming: the earliest instrumental loop in its opening
-        val inEnd = min(IN_SEARCH_SEC + LOOP_BARS * inGrid.barSec, inDuration - 20)
+        // Incoming: earliest instrumental loop in its opening, leaving enough runway for settle + handover.
+        val inEnd = min(IN_SEARCH_SEC + LOOP_BARS * inBarSec, inDuration - 20.0)
+        if (inEnd <= 0.0) return null.also { why?.append("incoming: track too short") }
         val inPick = firstClean(
-            candidates = { bars -> loopsBetween(inn.headBeats, inGrid, 0.0, inEnd, bars) },
+            candidates = { bars -> loopsBetween(inSide, inGrid, 0.0, inEnd, bars) },
             analysis = inn,
             sung = sungIn,
-            beatSec = inGrid.beatSec,
+            beatSec = inBeatSec,
             count = inCount,
         ) ?: return null.also { why?.append("incoming: ")?.append(inCount) }
 
         val outBeat = (outPick.end - outPick.start) / (outPick.bars * 4)
         val inBeat = (inPick.end - inPick.start) / (inPick.bars * 4)
-        val outBpm = 60 / outBeat
-        val inBpm = 60 / inBeat
+        if (!outBeat.isFinite() || !inBeat.isFinite() || outBeat <= 0.0 || inBeat <= 0.0) {
+            return null.also { why?.append("invalid loop beat length") }
+        }
+        val outBpm = 60.0 / outBeat
+        val inBpm = 60.0 / inBeat
+        if (outBpm !in MIN_LOOP_BPM..MAX_LOOP_BPM || inBpm !in MIN_LOOP_BPM..MAX_LOOP_BPM) {
+            return null.also { why?.append("loop tempo out of bounds") }
+        }
 
         val fold = doubleArrayOf(1.0, 2.0, 0.5).minBy { abs(ln(inBpm / it / outBpm)) }
         val target = inBpm / fold
-        val rampBars = ceil(abs(target - outBpm) / MAX_BPM_PER_BAR).toInt().coerceIn(MIN_RAMP_BARS, MAX_RAMP_BARS)
-        // the incoming loop lets go only at its own loop boundary: round the mix up to whole incoming loops
+        val tempoRatio = target / outBpm
+        val bpmGap = abs(target - outBpm)
+        if (tempoRatio < MIN_TEMPO_RATIO || tempoRatio > MAX_TEMPO_RATIO || bpmGap > MAX_BPM_GAP) {
+            return null.also {
+                why?.append("tempo gap too wide (${outBpm.roundToInt()} -> ${target.roundToInt()} BPM)")
+            }
+        }
+
+        val neededRampBars = ceil(bpmGap / MAX_BPM_PER_BAR).toInt()
+        if (neededRampBars > MAX_RAMP_BARS) {
+            return null.also { why?.append("tempo ramp too long ($neededRampBars bars)") }
+        }
+        val rampBars = neededRampBars.coerceIn(MIN_RAMP_BARS, MAX_RAMP_BARS)
+
+        // The incoming loop lets go only at its own loop boundary: round the mix up to whole incoming loops.
         val inLoopOutBars = inPick.bars / fold
+        if (!inLoopOutBars.isFinite() || inLoopOutBars <= 0.0) {
+            return null.also { why?.append("invalid loop bar ratio") }
+        }
         val totalBars = (ceil((ENTER_BARS + rampBars + EXIT_BARS) / inLoopOutBars) * inLoopOutBars).roundToInt()
+        val exitBars = totalBars - ENTER_BARS - rampBars
+        if (exitBars < EXIT_BARS) {
+            return null.also { why?.append("insufficient exit bars") }
+        }
 
         fun pick(clean: Clean, beatSec: Double, bpm: Double) = Pick(
             loopStart = clean.start,
@@ -221,29 +298,23 @@ object LoopMix {
             vocal = clean.vocal,
             checkedBy = clean.checkedBy,
         )
-        return Plan(
+        val candidate = Plan(
             out = pick(outPick, outBeat, outBpm),
             inn = pick(inPick, inBeat, inBpm),
             fold = fold,
             enterBars = ENTER_BARS,
             rampBars = rampBars,
-            exitBars = totalBars - ENTER_BARS - rampBars,
+            exitBars = exitBars,
             totalBars = totalBars,
         )
-    }
-
-    /** The fallback constant grid: a beat length, and a bar line to count from. */
-    private class Grid(val beatSec: Double, val anchor: Double) {
-        val barSec: Double get() = beatSec * 4
-    }
-
-    private fun constantGrid(analysis: TrackAnalysis): Grid? {
-        val beat = analysis.beatInterval.takeIf { it.isFinite() && it > 0 }
-            ?: analysis.bpm.takeIf { it.isFinite() && it > 0 }?.let { 60 / it }
-            ?: return null
-        val anchor = analysis.downbeats.firstOrNull { it.isFinite() } ?: analysis.firstBeat
-        if (!anchor.isFinite()) return null
-        return Grid(beat, anchor)
+        val clock = Clock(candidate)
+        if (!clock.elementAt.isFinite() || clock.elementAt > MAX_MIX_SECONDS) {
+            return null.also { why?.append("mix too long (${clock.elementAt.roundToInt()} s)") }
+        }
+        if (!clock.elementTrackTime.isFinite() || clock.elementTrackTime + MIN_POST_HANDOVER_SEC > inDuration) {
+            return null.also { why?.append("incoming track too short after handover") }
+        }
+        return candidate
     }
 
     private open class Loop(val start: Double, val end: Double)
@@ -251,29 +322,45 @@ object LoopMix {
     private class Clean(start: Double, end: Double, val bars: Int, val vocal: Double, val checkedBy: Check) :
         Loop(start, end)
 
+    private class Grid(val beatSec: Double, val anchor: Double) {
+        val barSec: Double get() = beatSec * 4.0
+    }
+
+    private fun constantGrid(analysis: TrackAnalysis): Grid? {
+        if (analysis.beatConfidence.isFinite() && analysis.beatConfidence < MIN_GRID_CONFIDENCE) {
+            return null
+        }
+        val beat = analysis.beatInterval.takeIf { it.isFinite() && it > 0.0 }
+            ?: analysis.bpm.takeIf { it.isFinite() && it > 0.0 }?.let { 60.0 / it }
+            ?: return null
+        val anchor = analysis.downbeats.firstOrNull { it.isFinite() } ?: analysis.firstBeat
+        if (!anchor.isFinite()) return null
+        return Grid(beat, anchor)
+    }
+
     /**
-     * [bars]-bar loops lying in [from]..[to]. With the model's downbeats, each
-     * loop runs from a detected beat 1 to the detected beat 1 [bars] bars on, so
-     * its seam is the music's own bar line however the tempo wanders; one whose
-     * end lands more than a quarter beat from [bars] bars on (a missed or
-     * misplaced downbeat between) is skipped. Without them (or where the model
-     * found too few), the constant grid.
+     * [bars]-bar loops lying in [from]..[to]. Prefers detected downbeats from [side]
+     * (rejecting missed downbeats or rubato beat jitter when beat-level points exist)
+     * and falls back to the constant [grid] when model downbeats are absent or sparse.
      */
     private fun loopsBetween(side: BeatSide?, grid: Grid, from: Double, to: Double, bars: Int): List<Loop> {
         val loops = ArrayList<Loop>()
-        if (side != null && side.bpm > 0 && side.downbeats.size >= bars + 1) {
-            val beat = 60 / side.bpm
+        if (to <= from) return loops
+        if (side != null && side.bpm > 0.0 && side.downbeats.size >= bars + 1) {
+            val beat = 60.0 / side.bpm
             val downs = side.downbeats
+            val hasPerBeatGrid = side.beats.size >= side.downbeats.size * 2
             for (start in downs) {
-                if (start < from) continue
+                if (!start.isFinite() || start < from) continue
                 val target = start + bars * 4 * beat
                 val end = nearest(downs, target)
-                if (abs(end - target) > beat / 4 || end > to) continue
+                if (!end.isFinite() || end <= start || end > to) continue
+                if (abs(end - target) > beat / 4.0) continue
+                if (hasPerBeatGrid && !beatsRegularIn(side.beats, start, end, bars * 4, beat)) continue
                 loops += Loop(start, end)
             }
             if (loops.isNotEmpty()) return loops
         }
-        if (to < from) return loops
         val bar = grid.barSec
         val length = bars * bar
         var t = grid.anchor + ceil((from - grid.anchor) / bar) * bar
@@ -282,6 +369,34 @@ object LoopMix {
             t += bar
         }
         return loops
+    }
+
+    /**
+     * Verifies that the model's detected beats inside `[start, end]` have the
+     * expected count and steady spacing (no rubato drift or dropped beats).
+     */
+    private fun beatsRegularIn(
+        beats: List<Double>,
+        start: Double,
+        end: Double,
+        expectedBeats: Int,
+        nominalBeat: Double,
+    ): Boolean {
+        if (beats.size < expectedBeats + 1 || nominalBeat <= 0.0) return false
+        val tol = nominalBeat * 0.25
+        val inside = ArrayList<Double>(expectedBeats + 2)
+        for (b in beats) {
+            if (b >= start - tol && b <= end + tol) inside.add(b)
+            if (b > end + tol) break
+        }
+        // Expect `expectedBeats + 1` grid points bounding `expectedBeats` intervals.
+        if (abs(inside.size - (expectedBeats + 1)) > 1) return false
+        val loopBeat = (end - start) / expectedBeats
+        for (i in 1 until inside.size) {
+            val gap = inside[i] - inside[i - 1]
+            if (abs(gap - loopBeat) > loopBeat * MAX_LOOP_BEAT_JITTER) return false
+        }
+        return true
     }
 
     private fun nearest(sorted: List<Double>, target: Double): Double {
@@ -390,9 +505,11 @@ object LoopMix {
     }
 
     private fun meanRms(windows: List<CurveWindow>, from: Double, to: Double): Double {
+        if (to <= from) return Double.NaN
         var sumSquares = 0.0
         var count = 0
         for (window in windows) {
+            if (!window.frameRate.isFinite() || window.frameRate <= 0.0 || window.values.isEmpty()) continue
             val a = max(0, ceil((from - window.startTime) * window.frameRate).toInt())
             val b = min(window.values.size, floor((to - window.startTime) * window.frameRate).toInt())
             for (i in a until b) {
@@ -409,34 +526,59 @@ object LoopMix {
     /**
      * How much of [from]..[to] the vocal model calls sung, and its longest sung
      * run; null when its windows cover under [MIN_MASK_COVERAGE] of it.
+     *
+     * Computes true union coverage across overlapping model windows (never
+     * double-counting seam overlaps) and resets per-window sung runs at each
+     * window boundary.
      */
     fun maskStats(windows: List<CurveWindow>, from: Double, to: Double): MaskStats? {
+        val span = to - from
+        if (!span.isFinite() || span <= 0.0 || windows.isEmpty()) return null
         var sung = 0
         var n = 0
-        var covered = 0.0
-        var run = 0
-        var longest = 0
-        var fps = 1.0
+        var longestSec = 0.0
+        val intervals = ArrayList<Pair<Double, Double>>(windows.size)
         for (window in windows) {
-            val a = max(0, ceil((from - window.startTime) * window.frameRate).toInt())
-            val b = min(window.values.size, floor((to - window.startTime) * window.frameRate).toInt())
+            val fps = window.frameRate
+            if (!fps.isFinite() || fps <= 0.0 || window.values.isEmpty()) continue
+            val a = max(0, ceil((from - window.startTime) * fps).toInt())
+            val b = min(window.values.size, floor((to - window.startTime) * fps).toInt())
+            if (b <= a) continue
+            var run = 0
+            var windowLongest = 0
             for (i in a until b) {
                 n++
                 if (window.values[i] > VOCAL_ACTIVE_THRESHOLD) {
                     sung++
                     run++
-                    longest = max(longest, run)
+                    windowLongest = max(windowLongest, run)
                 } else {
                     run = 0
                 }
             }
-            if (b > a) {
-                covered += (b - a) / window.frameRate
-                fps = window.frameRate
+            longestSec = max(longestSec, windowLongest / fps)
+            val wStart = max(from, window.startTime + a / fps)
+            val wEnd = min(to, window.startTime + b / fps)
+            if (wEnd > wStart) intervals.add(wStart to wEnd)
+        }
+        if (n <= 0 || intervals.isEmpty()) return null
+        intervals.sortBy { it.first }
+        var covered = 0.0
+        var curStart = intervals[0].first
+        var curEnd = intervals[0].second
+        for (i in 1 until intervals.size) {
+            val (s, e) = intervals[i]
+            if (s <= curEnd) {
+                curEnd = max(curEnd, e)
+            } else {
+                covered += curEnd - curStart
+                curStart = s
+                curEnd = e
             }
         }
-        return if (n > 0 && covered >= (to - from) * MIN_MASK_COVERAGE) {
-            MaskStats(sung.toDouble() / n, longest / fps)
+        covered += curEnd - curStart
+        return if (covered >= span * MIN_MASK_COVERAGE) {
+            MaskStats(sung.toDouble() / n, longestSec)
         } else {
             null
         }

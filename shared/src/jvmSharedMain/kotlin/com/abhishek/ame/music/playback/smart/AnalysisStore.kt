@@ -6,7 +6,10 @@ import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -33,11 +36,11 @@ import kotlin.math.roundToInt
  *
  * ## Shape
  *
- * One file per track, named by cache key rather than written into a single
- * index, so a write cannot corrupt anything but its own entry and a prune is a
- * file delete. Coordinates are seconds on the track's own timeline, which are
- * identical across renditions of the same recording — the whole reason an
- * analysis is worth keeping in the first place.
+ * One file per track, named by a SHA-256 digest of [trackId] and verified
+ * against the persisted `trackId` field on read so a hash collision can never
+ * hand back another song's beat grid. Writes go to a unique temporary file and
+ * atomically replace the target; pruning is rate-limited, ignores active `.tmp`
+ * files, and evicts least-recently-used entries.
  *
  * Only fields the planner reads are stored, and the curves are rounded to
  * milliseconds: they are the bulk of the payload and nothing downstream can
@@ -67,9 +70,14 @@ class AnalysisStore(
     /**
      * Track ids known to have no file, so a track analysed in neither this
      * session nor a previous one does not hit the filesystem on every tick.
-     * Only ever grows within a session, and a write clears the entry.
+     * Bounded to [MAX_KNOWN_ENTRIES], and updated on every write.
      */
     private val known = ConcurrentHashMap<String, Boolean>()
+
+    /** Rate-limits directory walks in [prune] so every save does not scan 2,000 files. */
+    private val savesSincePrune = AtomicInteger(PRUNE_INTERVAL)
+    private val tempWriteSeq = AtomicLong(0L)
+    private val pruneLock = Any()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -81,8 +89,15 @@ class AnalysisStore(
         if (trackId.isBlank()) return null
         if (known[trackId] == false) return null
         val file = File(directory, fileNameFor(trackId))
-        if (!file.exists()) {
-            known[trackId] = false
+        if (!file.isFile) {
+            markKnown(trackId, false)
+            return null
+        }
+        val length = file.length()
+        if (length <= 0L || length > MAX_FILE_BYTES) {
+            AnalysisLog.warn("Discarding oversized or empty analysis for $trackId ($length bytes)")
+            file.delete()
+            markKnown(trackId, false)
             return null
         }
         return runCatching {
@@ -91,15 +106,23 @@ class AnalysisStore(
             // way, and a wrong beat grid is worse than none — so it is dropped
             // and re-earned rather than migrated.
             require(stored.version == SCHEMA_VERSION) { "schema ${stored.version}" }
+            require(stored.trackId == trackId) { "trackId mismatch" }
+            require(stored.bpm.isFinite() && stored.bpm > 0.0) { "invalid bpm ${stored.bpm}" }
+            require(stored.duration.isFinite() && stored.duration >= 0.0) { "invalid duration ${stored.duration}" }
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() > LRU_TOUCH_INTERVAL_MS) {
+                runCatching { file.setLastModified(now) }
+            }
+            markKnown(trackId, true)
             stored.toAnalysis(trackId)
         }
             .onFailure {
-                // A half-written or outdated file is worth exactly nothing and
+                // A half-written, mismatched, or outdated file is worth nothing and
                 // costs a re-analysis to replace, so it goes rather than being
                 // returned as a partly-filled result.
                 AnalysisLog.warn("Discarding unreadable analysis for $trackId", it)
                 file.delete()
-                known[trackId] = false
+                markKnown(trackId, false)
             }
             .getOrNull()
     }
@@ -111,22 +134,39 @@ class AnalysisStore(
      */
     fun save(trackId: String, analysis: TrackAnalysis) {
         if (trackId.isBlank() || !analysis.isUsable) return
-        runCatching {
+        val saved = runCatching {
             directory.mkdirs()
             val file = File(directory, fileNameFor(trackId))
-            // Written aside and moved into place, so a kill mid-write leaves the old entry
-            // rather than a truncated one.
-            val temporary = File(directory, file.name + ".tmp")
+            // Unique temp filename per write prevents concurrent writers from
+            // clobbering each other's staging file, and an atomic move leaves
+            // the previous entry intact if the process is killed mid-write.
+            val temporary = File(
+                directory,
+                "${file.name}.${tempWriteSeq.incrementAndGet()}.${System.nanoTime()}.tmp",
+            )
             try {
-                temporary.writeText(json.encodeToString(Stored.serializer(), Stored.of(analysis)))
+                val payload = json.encodeToString(Stored.serializer(), Stored.of(trackId, analysis))
+                temporary.writeText(payload)
                 moveInto(temporary, file)
             } finally {
                 // A no-op once the move has taken it.
                 temporary.delete()
             }
-            known[trackId] = true
+            markKnown(trackId, true)
+            true
         }.onFailure { AnalysisLog.warn("Could not store analysis for $trackId", it) }
-        prune()
+            .getOrDefault(false)
+
+        if (saved && savesSincePrune.incrementAndGet() >= PRUNE_INTERVAL) {
+            prune()
+        }
+    }
+
+    private fun markKnown(trackId: String, exists: Boolean) {
+        if (known.size >= MAX_KNOWN_ENTRIES) {
+            known.clear()
+        }
+        known[trackId] = exists
     }
 
     /**
@@ -149,22 +189,57 @@ class AnalysisStore(
     }
 
     /**
-     * Keeps the directory under [MAX_ENTRIES], oldest first.
+     * Keeps the directory under [MAX_ENTRIES] (least-recently-used first) and
+     * cleans up orphaned `.tmp` files from earlier process kills.
      *
-     * Cheap because it only lists when the count is plausibly over — a
-     * directory listing per save would otherwise be a filesystem walk on every
-     * analysis.
+     * Rate-limited by [savesSincePrune] so individual saves never walk the
+     * directory, and never deletes active `.tmp` staging files.
      */
     private fun prune() {
-        val files = directory.listFiles() ?: return
-        if (files.size <= MAX_ENTRIES) return
-        files.sortedBy { it.lastModified() }
-            .take(files.size - MAX_ENTRIES)
-            .forEach { it.delete() }
+        synchronized(pruneLock) {
+            if (savesSincePrune.get() < PRUNE_INTERVAL) return
+            savesSincePrune.set(0)
+            val allFiles = directory.listFiles() ?: return
+            val now = System.currentTimeMillis()
+            val entries = ArrayList<File>(allFiles.size)
+            for (file in allFiles) {
+                val name = file.name
+                if (name.endsWith(".tmp")) {
+                    if (now - file.lastModified() > STALE_TMP_AGE_MS) {
+                        file.delete()
+                    }
+                } else if (name.endsWith(".json") && file.isFile) {
+                    entries.add(file)
+                }
+            }
+            if (entries.size <= MAX_ENTRIES) return
+            var deleted = 0
+            entries.sortBy { it.lastModified() }
+            val excess = entries.size - MAX_ENTRIES
+            for (i in 0 until excess) {
+                if (entries[i].delete()) deleted++
+            }
+            if (deleted > 0) {
+                known.clear()
+            }
+        }
     }
 
-    /** Hashed rather than used raw: a track id is not guaranteed to be a legal filename. */
-    private fun fileNameFor(trackId: String): String = "${trackId.hashCode().toUInt()}_${trackId.length}.json"
+    /**
+     * Collision-resistant SHA-256 prefix filename (128 bits = 32 hex chars).
+     * Never uses raw [trackId] because ids may contain path separators or
+     * characters illegal on Android/Windows filesystems.
+     */
+    private fun fileNameFor(trackId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
+        val chars = CharArray(HASH_HEX_CHARS)
+        for (i in 0 until HASH_HEX_CHARS / 2) {
+            val b = digest[i].toInt() and 0xFF
+            chars[2 * i] = HEX_DIGITS[b ushr 4]
+            chars[2 * i + 1] = HEX_DIGITS[b and 0x0F]
+        }
+        return "${String(chars)}.json"
+    }
 
     /**
      * The persisted subset, kept separate from [TrackAnalysis] so that adding a
@@ -177,6 +252,7 @@ class AnalysisStore(
     @Serializable
     private data class Stored(
         val version: Int = SCHEMA_VERSION,
+        val trackId: String = "",
         val duration: Double = 0.0,
         val bpm: Double = 0.0,
         val beatInterval: Double = 0.0,
@@ -207,69 +283,73 @@ class AnalysisStore(
         fun toAnalysis(trackId: String) = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
-            duration = duration,
-            bpm = bpm,
-            beatInterval = beatInterval,
-            beatConfidence = beatConfidence,
-            firstBeat = firstBeat,
-            downbeats = downbeats,
-            phraseBoundaries = phraseBoundaries,
+            duration = finiteOrZero(duration),
+            bpm = finiteOrZero(bpm),
+            beatInterval = finiteOrZero(beatInterval),
+            beatConfidence = finiteOrZero(beatConfidence).coerceIn(0.0, 1.0),
+            firstBeat = finiteOrZero(firstBeat),
+            downbeats = downbeats.filter { it.isFinite() },
+            phraseBoundaries = phraseBoundaries.filter { it.isFinite() },
             key = key,
-            keyConfidence = keyConfidence,
-            audibleStartTime = audibleStartTime,
-            pickupTime = pickupTime,
-            introEndTime = introEndTime,
-            outroStartTime = outroStartTime,
-            contentEndTime = contentEndTime,
-            mixInTime = mixInTime,
-            mixOutTime = mixOutTime,
-            mixInCandidates = mixInCandidates.map { it.toCue() },
-            mixOutCandidates = mixOutCandidates.map { it.toCue() },
-            energyCurve = energyCurve.map { it.toSample() },
-            lowEnergyCurve = lowEnergyCurve.map { it.toSample() },
-            vocalActivityMask = vocalActivityMask,
-            vocalProbability = vocalProbability,
+            keyConfidence = finiteOrZero(keyConfidence).coerceIn(0.0, 1.0),
+            audibleStartTime = audibleStartTime?.takeIf { it.isFinite() && it >= 0.0 },
+            pickupTime = pickupTime?.takeIf { it.isFinite() && it >= 0.0 },
+            introEndTime = finiteOrZero(introEndTime),
+            outroStartTime = finiteOrZero(outroStartTime),
+            contentEndTime = finiteOrZero(contentEndTime),
+            mixInTime = finiteOrZero(mixInTime),
+            mixOutTime = finiteOrZero(mixOutTime),
+            mixInCandidates = mixInCandidates.mapNotNull { it.toCue() },
+            mixOutCandidates = mixOutCandidates.mapNotNull { it.toCue() },
+            energyCurve = energyCurve.mapNotNull { it.toSample() },
+            lowEnergyCurve = lowEnergyCurve.mapNotNull { it.toSample() },
+            vocalActivityMask = vocalActivityMask.map { finiteOrZero(it).coerceIn(0.0, 1.0) },
+            vocalProbability = finiteOrZero(vocalProbability).coerceIn(0.0, 1.0),
             headBeats = headBeats?.toSide(),
             tailBeats = tailBeats?.toSide(),
-            vocalWindows = vocalWindows.map { it.toWindow() },
-            levelWindows = levelWindows.map { it.toWindow() },
+            vocalWindows = vocalWindows.mapNotNull { it.toWindow() },
+            levelWindows = levelWindows.mapNotNull { it.toWindow() },
         )
 
         companion object {
-            fun of(analysis: TrackAnalysis) = Stored(
-                duration = analysis.duration,
-                bpm = analysis.bpm,
-                beatInterval = analysis.beatInterval,
-                beatConfidence = analysis.beatConfidence,
-                firstBeat = analysis.firstBeat,
-                downbeats = analysis.downbeats.map(::round),
-                phraseBoundaries = analysis.phraseBoundaries.map(::round),
+            fun of(trackId: String, analysis: TrackAnalysis) = Stored(
+                trackId = trackId,
+                duration = round(analysis.duration),
+                bpm = finiteOrZero(analysis.bpm),
+                beatInterval = finiteOrZero(analysis.beatInterval),
+                beatConfidence = round(analysis.beatConfidence.coerceIn(0.0, 1.0)),
+                firstBeat = round(analysis.firstBeat),
+                downbeats = analysis.downbeats.filter { it.isFinite() }.map(::round),
+                phraseBoundaries = analysis.phraseBoundaries.filter { it.isFinite() }.map(::round),
                 key = analysis.key,
-                keyConfidence = analysis.keyConfidence,
-                audibleStartTime = analysis.audibleStartTime,
-                pickupTime = analysis.pickupTime,
-                introEndTime = analysis.introEndTime,
-                outroStartTime = analysis.outroStartTime,
-                contentEndTime = analysis.contentEndTime,
-                mixInTime = analysis.mixInTime,
-                mixOutTime = analysis.mixOutTime,
+                keyConfidence = round(analysis.keyConfidence.coerceIn(0.0, 1.0)),
+                audibleStartTime = analysis.audibleStartTime?.takeIf { it.isFinite() && it >= 0.0 }?.let(::round),
+                pickupTime = analysis.pickupTime?.takeIf { it.isFinite() && it >= 0.0 }?.let(::round),
+                introEndTime = round(analysis.introEndTime),
+                outroStartTime = round(analysis.outroStartTime),
+                contentEndTime = round(analysis.contentEndTime),
+                mixInTime = round(analysis.mixInTime),
+                mixOutTime = round(analysis.mixOutTime),
                 mixInCandidates = analysis.mixInCandidates.map(StoredCue::of),
                 mixOutCandidates = analysis.mixOutCandidates.map(StoredCue::of),
                 energyCurve = analysis.energyCurve.map(StoredEnergy::of),
                 lowEnergyCurve = analysis.lowEnergyCurve.map(StoredEnergy::of),
                 vocalActivityMask = analysis.vocalActivityMask.map(::round),
-                vocalProbability = analysis.vocalProbability,
+                vocalProbability = round(analysis.vocalProbability.coerceIn(0.0, 1.0)),
                 headBeats = analysis.headBeats?.let(StoredBeats::of),
                 tailBeats = analysis.tailBeats?.let(StoredBeats::of),
-                vocalWindows = analysis.vocalWindows.map(StoredCurve::of),
-                levelWindows = analysis.levelWindows.map(StoredCurve::of),
+                vocalWindows = analysis.vocalWindows.mapNotNull(StoredCurve::of),
+                levelWindows = analysis.levelWindows.mapNotNull(StoredCurve::of),
             )
         }
     }
 
     @Serializable
     private data class StoredCue(val time: Double, val score: Double, val type: String) {
-        fun toCue() = MixCandidate(time = time, score = score, type = type)
+        fun toCue(): MixCandidate? {
+            if (!time.isFinite() || time < 0.0) return null
+            return MixCandidate(time = time, score = finiteOrZero(score), type = type)
+        }
 
         companion object {
             fun of(cue: MixCandidate) = StoredCue(round(cue.time), round(cue.score), cue.type)
@@ -283,14 +363,24 @@ class AnalysisStore(
         val bpm: Double,
         val confidence: Double,
     ) {
-        fun toSide() = BeatSide(beats, downbeats, bpm, confidence)
+        fun toSide(): BeatSide? {
+            if (!bpm.isFinite() || bpm <= 0.0) return null
+            val validBeats = beats.filter { it.isFinite() }
+            if (validBeats.isEmpty()) return null
+            return BeatSide(
+                beats = validBeats,
+                downbeats = downbeats.filter { it.isFinite() },
+                bpm = bpm,
+                confidence = finiteOrZero(confidence).coerceIn(0.0, 1.0),
+            )
+        }
 
         companion object {
             fun of(side: BeatSide) = StoredBeats(
-                side.beats.map(::round),
-                side.downbeats.map(::round),
-                side.bpm,
-                round(side.confidence),
+                side.beats.filter { it.isFinite() }.map(::round),
+                side.downbeats.filter { it.isFinite() }.map(::round),
+                finiteOrZero(side.bpm),
+                round(side.confidence.coerceIn(0.0, 1.0)),
             )
         }
     }
@@ -302,20 +392,39 @@ class AnalysisStore(
      */
     @Serializable
     private data class StoredCurve(val startTime: Double, val frameRate: Double, val values: List<Int>) {
-        fun toWindow() = CurveWindow(startTime, frameRate, FloatArray(values.size) { values[it] / 100f })
+        fun toWindow(): CurveWindow? {
+            if (!startTime.isFinite() || !frameRate.isFinite() || frameRate <= 0.0 || values.isEmpty()) {
+                return null
+            }
+            return CurveWindow(
+                startTime = startTime,
+                frameRate = frameRate,
+                values = FloatArray(values.size) { (values[it].coerceIn(0, 100)) / 100f },
+            )
+        }
 
         companion object {
-            fun of(window: CurveWindow) = StoredCurve(
-                round(window.startTime),
-                window.frameRate,
-                window.values.map { (it.coerceIn(0f, 1f) * 100).roundToInt() },
-            )
+            fun of(window: CurveWindow): StoredCurve? {
+                if (!window.startTime.isFinite() || !window.frameRate.isFinite() || window.frameRate <= 0.0) {
+                    return null
+                }
+                return StoredCurve(
+                    round(window.startTime),
+                    window.frameRate,
+                    window.values.map { v ->
+                        if (v.isFinite()) (v.coerceIn(0f, 1f) * 100f).roundToInt() else 0
+                    },
+                )
+            }
         }
     }
 
     @Serializable
     private data class StoredEnergy(val time: Double, val energy: Double) {
-        fun toSample() = EnergySample(time = time, energy = energy)
+        fun toSample(): EnergySample? {
+            if (!time.isFinite() || !energy.isFinite()) return null
+            return EnergySample(time = time, energy = energy)
+        }
 
         companion object {
             fun of(sample: EnergySample) = StoredEnergy(round(sample.time), round(sample.energy))
@@ -327,14 +436,33 @@ class AnalysisStore(
 
         /**
          * Bump whenever a stored number starts being computed differently.
-         * Entries from an older schema are ignored rather than migrated: a
-         * re-analysis costs seconds, and a beat grid interpreted under the wrong
-         * assumptions is silently wrong for the life of the file.
+         * v4: embeds verified `trackId` (SHA-256 filenames) and invalidates v3
+         * grids scored under the old rubato-permissive beat confidence formula.
          */
-        const val SCHEMA_VERSION = 3
+        const val SCHEMA_VERSION = 4
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
         const val MAX_ENTRIES = 2_000
+
+        /** Directory pruning cadence in number of successful saves. */
+        const val PRUNE_INTERVAL = 32
+
+        /** Maximum entries cached in [known] before resetting. */
+        const val MAX_KNOWN_ENTRIES = 4_096
+
+        /** Safety cap on a single persisted JSON entry so corrupt files cannot OOM. */
+        const val MAX_FILE_BYTES = 2L * 1024L * 1024L
+
+        /** Minimum age before touching `lastModified` on read to keep LRU eviction accurate. */
+        const val LRU_TOUCH_INTERVAL_MS = 24L * 60L * 60L * 1000L
+
+        /** Orphaned staging `.tmp` files older than this are swept during [prune]. */
+        const val STALE_TMP_AGE_MS = 5L * 60L * 1000L
+
+        const val HASH_HEX_CHARS = 32
+        val HEX_DIGITS = "0123456789abcdef".toCharArray()
+
+        fun finiteOrZero(value: Double): Double = if (value.isFinite()) value else 0.0
 
         /** Milliseconds is finer than anything downstream distinguishes. */
         fun round(value: Double): Double =

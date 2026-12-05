@@ -210,9 +210,11 @@ double Correlation(const std::vector<double>& values, int lag, size_t limit) {
 // Linear interpolation lets sub-frame lag refinement participate in phase
 // scoring without resampling the complete onset envelope.
 double SampleEnvelope(const std::vector<double>& values, double position) {
-  if (position < 0 || position >= values.size() - 1) return 0;
+  if (values.size() < 2 || !std::isfinite(position) || position < 0.0) return 0.0;
+  const double max_pos = static_cast<double>(values.size() - 1);
+  if (position >= max_pos) return 0.0;
   const size_t left = static_cast<size_t>(position);
-  const double fraction = position - left;
+  const double fraction = position - static_cast<double>(left);
   return values[left] * (1.0 - fraction) + values[left + 1] * fraction;
 }
 
@@ -245,6 +247,14 @@ TempoResult AnalyzeTempo(
   double audible_start
 ) {
   TempoResult result;
+  if (samples.empty() || !std::isfinite(sample_rate) || sample_rate < 1000.0 ||
+      !std::isfinite(duration) || duration <= 0.0) {
+    return result;
+  }
+  const double safe_duration = std::min(duration, kMaxEnvelopeSeconds);
+  const double safe_audible_start = (std::isfinite(audible_start) && audible_start >= 0.0)
+    ? std::min(audible_start, safe_duration)
+    : 0.0;
   // At the normal 11,025 Hz analysis rate this is a 46 ms Hann window with an
   // 11.6 ms hop. Other accepted sample rates retain the same sample counts.
   constexpr size_t frame_size = 512;
@@ -262,7 +272,8 @@ TempoResult AnalyzeTempo(
   );
   const int minimum_lag = std::max(2, static_cast<int>(std::floor(frames_per_second * 60.0 / 200.0)));
   const int maximum_lag = static_cast<int>(std::ceil(frames_per_second * 60.0 / 70.0));
-  std::vector<double> scores(maximum_lag + 1, 0);
+  if (maximum_lag < minimum_lag || maximum_lag >= static_cast<int>(search_limit)) return result;
+  std::vector<double> scores(static_cast<size_t>(maximum_lag) + 1, 0);
   int best_lag = minimum_lag;
   for (int lag = minimum_lag; lag <= maximum_lag; ++lag) {
     const double bpm = frames_per_second * 60.0 / lag;
@@ -356,9 +367,13 @@ TempoResult AnalyzeTempo(
 
   const auto anchor_first_beat = [&](int phase, double lag) {
     const double interval_seconds = lag / frames_per_second;
+    if (!std::isfinite(interval_seconds) || interval_seconds <= 1e-6) {
+      result.first_beat = 0.0;
+      return;
+    }
     double first = phase / frames_per_second;
-    while (first + interval_seconds < audible_start - 0.15) first += interval_seconds;
-    while (first > audible_start + interval_seconds) first -= interval_seconds;
+    while (first + interval_seconds < safe_audible_start - 0.15) first += interval_seconds;
+    while (first > safe_audible_start + interval_seconds) first -= interval_seconds;
     result.first_beat = std::max(0.0, first);
   };
   anchor_first_beat(best_phase, refined_lag);
@@ -391,7 +406,7 @@ TempoResult AnalyzeTempo(
   // pass therefore only learns the interval; the second lays the grid down
   // already locked to it, from the first beat.
   const double envelope_end = static_cast<double>(envelope.size()) - 1;
-  const double last_frame = duration * frames_per_second;
+  const double last_frame = safe_duration * frames_per_second;
 
   struct TrackedGrid {
     std::vector<double> beats;
@@ -400,6 +415,7 @@ TempoResult AnalyzeTempo(
 
   const auto track = [&](double start_lag) {
     TrackedGrid grid;
+    if (!std::isfinite(start_lag) || start_lag < 2.0) return grid;
     // A quarter beat: wide enough for real tempo drift, narrow enough that the
     // adjacent beat is never a candidate.
     const double search_radius = start_lag * 0.25;
@@ -410,7 +426,7 @@ TempoResult AnalyzeTempo(
     double position = result.first_beat * frames_per_second;
     double interval = start_lag;
 
-    while (position <= last_frame + 1e-6) {
+    while (position <= last_frame + 1e-6 && interval > 1.0) {
       grid.beats.push_back(std::max(0.0, position));
       const double predicted = position + interval;
       if (predicted > last_frame + 1e-6) break;

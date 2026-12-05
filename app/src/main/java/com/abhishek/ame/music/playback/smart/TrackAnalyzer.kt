@@ -46,8 +46,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -92,14 +100,43 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * is not one. This used to live inside each tracker; it moved out when they
      * became shared with the desktop build, which unpacks from the jar instead.
      */
+    private val assetLock = Any()
+
     private fun unpackedAsset(name: String): String {
-        val file = java.io.File(context.filesDir, name)
-        if (!file.exists() || file.length() == 0L) {
-            context.assets.open(name).use { input ->
-                file.outputStream().use { output -> input.copyTo(output) }
+        synchronized(assetLock) {
+            val dir = context.filesDir
+            val file = File(dir, name)
+            val expectedLength = runCatching {
+                context.assets.openFd(name).use { it.length }
+            }.getOrDefault(-1L)
+            val validOnDisk = file.exists() && file.length() > 0L &&
+                (expectedLength <= 0L || file.length() == expectedLength)
+            if (!validOnDisk) {
+                dir.mkdirs()
+                val tmp = File(dir, "$name.tmp")
+                try {
+                    context.assets.open(name).use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    check(tmp.length() > 0L && (expectedLength <= 0L || tmp.length() == expectedLength)) {
+                        "Unpacked asset $name size mismatch (${tmp.length()} vs $expectedLength)"
+                    }
+                    try {
+                        Files.move(
+                            tmp.toPath(),
+                            file.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } finally {
+                    tmp.delete()
+                }
             }
+            return file.absolutePath
         }
-        return file.absolutePath
     }
 
     /**
@@ -117,21 +154,37 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * flight, rather than latched when the party starts, so joining one stops
      * the work already running instead of only the work not yet queued.
      */
-    private val stopped: Boolean get() = ListenTogether.state.value.inParty
+    @Volatile private var released = false
+
+    private val stopped: Boolean
+        get() = released || ListenTogether.state.value.inParty || Thread.currentThread().isInterrupted
 
     /** The last thermal status the system reported; see [overheated]. */
     @Volatile private var thermalStatus = 0
+    private val thermalRegistered = AtomicBoolean(false)
+    @Volatile private var thermalPowerManager: PowerManager? = null
+    @Volatile private var thermalListener: Any? = null
 
     /**
-     * Registered on first use rather than at construction, for the reason
-     * [resolver] gives: there is no base context to ask for a service yet.
+     * Registers the system thermal listener once on first use (never at
+     * construction, before the service has a base context) and retains the
+     * listener reference so [release] can unregister it cleanly.
      */
-    private val thermalWatch by lazy {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun ensureThermalWatch() {
+        if (released || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!thermalRegistered.compareAndSet(false, true)) return
+        runCatching {
             context.getSystemService(PowerManager::class.java)?.let { power ->
                 thermalStatus = power.currentThermalStatus
-                power.addThermalStatusListener(Runnable::run) { thermalStatus = it }
+                val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                    thermalStatus = status
+                }
+                power.addThermalStatusListener(Runnable::run, listener)
+                thermalPowerManager = power
+                thermalListener = listener
             }
+        }.onFailure {
+            thermalRegistered.set(false)
         }
     }
 
@@ -146,7 +199,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      */
     private val overheated: Boolean
         get() {
-            thermalWatch
+            ensureThermalWatch()
             return thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
         }
 
@@ -238,10 +291,66 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     private fun discardsOf(key: String): Int = discarded[key] ?: 0
 
+    /**
+     * Strictly tracks the active (current + next) track pair so rapid queue
+     * skips never build an unbounded analysis backlog that starves the
+     * upcoming transition.
+     */
+    private val activePairLock = Any()
+    @Volatile private var activeTrack0: String? = null
+    @Volatile private var activeTrack1: String? = null
+
+    private fun touchActiveTrack(trackId: String) {
+        if (trackId == activeTrack0 || trackId == activeTrack1) return
+        synchronized(activePairLock) {
+            if (trackId == activeTrack0 || trackId == activeTrack1) return
+            activeTrack1 = activeTrack0
+            activeTrack0 = trackId
+        }
+    }
+
+    private fun isActiveTrack(trackId: String): Boolean =
+        trackId == activeTrack0 || trackId == activeTrack1
+
+    private fun shouldAbortFor(trackId: String, deadlineMs: Long = Long.MAX_VALUE): Boolean =
+        stopped || !isActiveTrack(trackId) || SystemClock.elapsedRealtime() > deadlineMs
+
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "ame-smart-analysis").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+
+    private fun submitTask(task: () -> Unit): Boolean {
+        if (released || executor.isShutdown) return false
+        return try {
+            executor.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun safeQueryParam(uri: Uri, key: String): String? =
+        runCatching { uri.getQueryParameter(key) }.getOrNull()
+
+    /** Keeps in-memory analysis cache bounded across long listening sessions; disk store holds the rest. */
+    private fun pruneInMemoryState() {
+        if (results.size <= MAX_IN_MEMORY_RESULTS) return
+        val keep0 = activeTrack0
+        val keep1 = activeTrack1
+        var removed = 0
+        val toDrop = results.size - (MAX_IN_MEMORY_RESULTS * 3 / 4)
+        for (key in results.keys) {
+            if (removed >= toDrop) break
+            if (key == keep0 || key == keep1 || key in running) continue
+            if (results.remove(key) != null) {
+                provisional.remove(key)
+                restoreAttempted.remove(key)
+                shortDecodes.remove(key)
+                removed++
+            }
         }
     }
 
@@ -262,15 +371,25 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * which is not having it at all.
      */
     private fun restoreOnce(trackId: String) {
-        if (results.containsKey(trackId)) return
+        if (results.containsKey(trackId) && trackId !in provisional) return
         // The set doubles as the once-guard: add() is true only for the first
         // caller, so a track with nothing stored is looked for once per session
         // rather than on every tick.
         if (!restoreAttempted.add(trackId)) return
-        executor.execute {
-            val stored = store.load(trackId) ?: return@execute
+        val submitted = submitTask {
+            if (released) return@submitTask
+            val stored = store.load(trackId) ?: return@submitTask
             Log.d(TAG, "Restored analysis for $trackId: bpm=${stored.bpm} conf=${stored.beatConfidence}")
-            results.putIfAbsent(trackId, stored)
+            val existing = results[trackId]
+            if (existing == null || trackId in provisional) {
+                results[trackId] = stored
+                provisional.remove(trackId)
+                shortDecodes.remove(trackId)
+                pruneInMemoryState()
+            }
+        }
+        if (!submitted) {
+            restoreAttempted.remove(trackId)
         }
     }
 
@@ -315,7 +434,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // a catalogue match on the network for a track the party will never
         // mix. See [stopped].
         if (stopped) return
+        touchActiveTrack(trackId)
         if (trackId in running) return
+        // Refuse extreme-length tracks (podcasts, DJ sets) up front so they
+        // degrade cleanly to standard crossfade instead of risking OOM.
+        if (durationSeconds.isFinite() && durationSeconds > MAX_ANALYSABLE_DURATION_SECONDS) {
+            results.putIfAbsent(trackId, empty(trackId, durationSeconds))
+            return
+        }
         // A track measured in an earlier session costs nothing to restore, so
         // only the work below waits for the phone to cool.
         if (overheated) {
@@ -341,6 +467,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // no-op for anything without a YouTube id — which is why a local file
         // was never queued for analysis at all. See [LocalAudioSource].
         val local = LocalAudioSource.isLocal(analysisUri)
+        val videoId = safeQueryParam(analysisUri, "v")
 
         // Complete *and* not already written off. A copy that decoded to
         // nothing is not a copy worth routing to: counting it as "fully cached"
@@ -354,7 +481,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             emptyList()
         } else {
             cache.renditionsOf(analysisUri)
-                .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(analysisUri.getQueryParameter("v"), it.key) }
+                .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(videoId, it.key) }
                 .filter { it.isComplete && it.key !in badRenditions }
         }
         val usableComplete = local || complete.isNotEmpty()
@@ -371,7 +498,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // so a failure there is read once and stays read, which is correct: no
         // second copy of it is ever going to arrive.
         val untried = if (local) {
-            uri.toString() !in triedRenditions
+            analysisUri.toString() !in triedRenditions
         } else {
             complete.any { it.key !in triedRenditions }
         }
@@ -413,15 +540,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         if (!running.add(trackId)) return
 
-        executor.execute {
+        val submitted = submitTask {
             try {
-                // Efficient mode yields to decoding and playback rather than
-                // competing for a core. Thread count remains the speed knob.
+                // Always stay below UI (nice 0) and audio (nice -16/-19) so
+                // ONNX/FFTs never cause frame drops or audio buffer underruns.
                 Process.setThreadPriority(
-                    if (AppSettings.automixPerformanceMode.value == AutomixPerformanceMode.EFFICIENT) {
-                        Process.THREAD_PRIORITY_BACKGROUND
-                    } else {
-                        Process.THREAD_PRIORITY_DEFAULT
+                    when (AppSettings.automixPerformanceMode.value) {
+                        AutomixPerformanceMode.EFFICIENT -> Process.THREAD_PRIORITY_BACKGROUND
+                        AutomixPerformanceMode.BALANCED -> Process.THREAD_PRIORITY_DEFAULT + 6
+                        AutomixPerformanceMode.PERFORMANCE -> Process.THREAD_PRIORITY_DEFAULT + 4
                     },
                 )
                 // [restoreOnce] queues onto this same single-threaded executor,
@@ -432,49 +559,60 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // seven seconds recomputing the identical numbers. A provisional
                 // result is exempt: superseding one is the whole point of it.
                 val landed = results[trackId]
-                if (landed != null && landed.isUsable && trackId !in provisional) return@execute
-                // The queue this task sat in is single-threaded, so a party
-                // started while the track ahead of it was being measured. Every
-                // task behind that one turns into this return, which drains the
-                // backlog without needing to reach into the executor's queue.
-                if (stopped) return@execute
+                if (landed != null && landed.isUsable && trackId !in provisional) return@submitTask
+                // Drop stale tasks immediately when a party started, release()
+                // ran, or the user skipped past this track before it reached
+                // the head of the single-threaded queue.
+                if (shouldAbortFor(trackId)) return@submitTask
+                val deadlineMs = SystemClock.elapsedRealtime() + MAX_ANALYSIS_WALL_MS
                 if (usableComplete) {
-                    val outcome = analyze(trackId, analysisUri, durationSeconds)
+                    val outcome = analyze(trackId, analysisUri, durationSeconds, deadlineMs)
                     val whole = outcome.analysis
                     if (whole != null) {
-                        results[trackId] = whole
+                        if (whole.isUsable || results[trackId]?.isUsable != true) {
+                            results[trackId] = whole
+                        }
                         provisional.remove(trackId)
                         shortDecodes.remove(trackId)
+                        pruneInMemoryState()
                         // Only the whole-track pass is persisted. A head result
                         // is missing everything past its window — the outro, the
                         // mix-out anchor, the energy curve — and storing one
                         // would freeze a deliberately partial answer in place of
                         // the complete one that supersedes it minutes later.
-                        store.save(trackId, whole)
-                        restoreAttempted.add(trackId)
+                        if (whole.isUsable) {
+                            store.save(trackId, whole)
+                            restoreAttempted.add(trackId)
+                        }
                     } else if (outcome.decodedShort &&
                         shortDecodes.merge(trackId, 1, Int::plus)!! >= MAX_SHORT_DECODE_ATTEMPTS
                     ) {
                         // Bounded, so a container that is genuinely truncated
                         // isn't re-decoded on every tick for the rest of the
-                        // session. Any provisional head result already published
-                        // stays: a partial analysis beats an empty one.
+                        // session. Always clear [provisional] so a kept head
+                        // result stops re-triggering whole-track retries forever.
                         Log.w(TAG, "Giving up on $trackId after $MAX_SHORT_DECODE_ATTEMPTS short decodes")
-                        if (trackId !in provisional) {
+                        val hadUsableProvisional = trackId in provisional && results[trackId]?.isUsable == true
+                        provisional.remove(trackId)
+                        if (!hadUsableProvisional) {
                             results[trackId] = TrackAnalysis(
                                 status = TrackAnalysis.STATUS_READY,
                                 trackId = trackId,
                                 duration = durationSeconds,
                             )
                         }
+                        pruneInMemoryState()
                     }
                 } else {
                     // Marked before it is published, so a reader on the playback
                     // thread can never see a provisional result that is not
                     // flagged as one.
-                    analyzeHead(trackId, analysisUri, durationSeconds, headRendition!!)?.let { head ->
-                        provisional.add(trackId)
-                        results[trackId] = head
+                    analyzeHead(trackId, analysisUri, durationSeconds, headRendition!!, deadlineMs)?.let { head ->
+                        if (!shouldAbortFor(trackId) && results[trackId]?.isUsable != true) {
+                            provisional.add(trackId)
+                            results[trackId] = head
+                            pruneInMemoryState()
+                        }
                     }
                 }
             } catch (error: Throwable) {
@@ -488,16 +626,20 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // a different, complete file and deserves its own attempt.
                 // [headWorthTrying] has already made sure the head is not tried
                 // twice, so this cannot spin.
-                if (usableComplete) {
-                    // Recorded as ready-but-empty so a track that cannot be
-                    // analysed is not retried on every tick for the rest of the
-                    // session.
-                    results[trackId] = TrackAnalysis(
-                        status = TrackAnalysis.STATUS_READY,
-                        trackId = trackId,
-                        duration = durationSeconds,
-                    )
+                if (usableComplete && !shouldAbortFor(trackId)) {
+                    // Keep any usable provisional head result rather than
+                    // overwriting it with an empty entry, while clearing the
+                    // provisional flag so it stops retrying.
+                    val hadUsable = results[trackId]?.isUsable == true
                     provisional.remove(trackId)
+                    if (!hadUsable) {
+                        results[trackId] = TrackAnalysis(
+                            status = TrackAnalysis.STATUS_READY,
+                            trackId = trackId,
+                            duration = durationSeconds,
+                        )
+                    }
+                    pruneInMemoryState()
                 }
             } finally {
                 running.remove(trackId)
@@ -505,11 +647,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // as long as it is open, which a backgrounded music player cannot justify between
                 // transitions. Released the moment nothing is in flight; reloading costs under a
                 // second against an analysis that already takes several.
-                if (running.isEmpty()) {
+                if (running.isEmpty() || released) {
                     tracker.release()
                     vocals.release()
                 }
             }
+        }
+        if (!submitted) {
+            running.remove(trackId)
         }
     }
 
@@ -546,8 +691,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // holding nothing — a track that reported six megabytes cached twenty
         // minutes earlier reported zero here, because the question was being
         // asked of the wrong copy of it.
+        val videoId = safeQueryParam(uri, "v")
         val candidate = cache.renditionsOf(uri)
-            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(videoId, it.key) }
             .filter { it.cachedPrefix > 0L && it.key !in badRenditions }
             // The growth guard, applied as a filter rather than to the winner.
             // Applied afterwards it did not skip a copy, it ended the search: the
@@ -653,6 +799,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         uri: Uri,
         durationSeconds: Double,
         rendition: AudioCache.Rendition,
+        deadlineMs: Long,
     ): TrackAnalysis? {
         fun openSource(): MediaDataSource? = cache.renditionDataSource(uri, rendition)
 
@@ -684,15 +831,23 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
         }
 
+        if (shouldAbortFor(trackId, deadlineMs)) return null
         val window = BeatTracker.WINDOW_SECONDS
-        val head = region(::openSource, 0.0, window, features = null, deriveFeatures = true)
+        val head = region(
+            openSource = ::openSource,
+            startSeconds = 0.0,
+            endSeconds = window,
+            features = null,
+            deriveFeatures = true,
+            abort = { shouldAbortFor(trackId, deadlineMs) },
+        )
             ?: run {
                 // An abandoned decode comes back the same way a broken one
                 // does, and only one of the two is worth a warning: see
                 // [stopped]. Nothing is recorded either way — the caller
                 // publishes only a non-null result — so the track is simply
                 // left unmeasured, which is what it is.
-                if (stopped) return null
+                if (shouldAbortFor(trackId, deadlineMs)) return null
                 Log.d(TAG, "Head pass for $trackId could not decode rendition ${rendition.key}")
                 return null
             }
@@ -765,8 +920,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         uri: Uri,
         durationSeconds: Double,
     ): AudioCache.Rendition? {
+        val videoId = safeQueryParam(uri, "v")
         val complete = cache.renditionsOf(uri)
-            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(videoId, it.key) }
             .filter { it.isComplete && it.key !in badRenditions }
         if (complete.isEmpty()) return null
 
@@ -880,7 +1036,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * fills and reads the separately pinned YouTube Opus entry.
      */
     private fun analysisUriFor(trackId: String, playbackUri: Uri): Uri? {
-        if (playbackUri.getQueryParameter("v") != null || playbackUri.authority != "source") return playbackUri
+        if (safeQueryParam(playbackUri, "v") != null || playbackUri.authority != "source") return playbackUri
         // Never for a row picked from the Addons search: that would put a
         // YouTube search and its Opus on the network under a track whose whole
         // point is not being YouTube. Left unmeasured, as a party leaves every
@@ -892,7 +1048,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val target = SourceResolver.targetIn(playbackUri)
         sourceResolutionScope.launch {
             try {
-                val match = findYouTubeMatch(target)
+                val match = withTimeoutOrNull(SOURCE_MATCH_TIMEOUT_MS) { findYouTubeMatch(target) }
                 if (match != null) {
                     sourceAnalysisUris[trackId] = Uri.parse(AutomixAnalysisSource.opusUri(match.videoId))
                     Log.d(TAG, "Automix analysis for $trackId will use YouTube Opus ${match.videoId}")
@@ -953,15 +1109,24 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * see the call site. Everything it decodes is dead by the time it returns, and returning is
      * what makes that true of the heap as well as of the program.
      */
-    private fun structure(
+    private class ResampledMono(val samples: FloatArray?, val decodedShort: Boolean = false)
+
+    /**
+     * Separate stack frame from [structure] so the full-rate decoded mono PCM
+     * buffer (up to ~35 MB) becomes eligible for GC before [TrackFeatures.analyze]
+     * allocates its FFT and onset buffers.
+     */
+    private fun decodeAndResampleMono(
         trackId: String,
         uri: Uri,
         copy: Copy,
         effectiveDuration: Double,
-    ): Structural {
+        abort: () -> Boolean,
+    ): ResampledMono {
         val structRate = TrackFeatures.sampleRate
-        val decoded = copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration) { stopped } }
-            ?: return Structural(null)
+        val decoded = copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration, abort) }
+            ?: return ResampledMono(null)
+        if (abort()) return ResampledMono(null)
         val (pcm, _) = decoded
 
         // A decode that stops early is indistinguishable, downstream, from a
@@ -1024,15 +1189,28 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     shortDecodes.remove(trackId)
                 }
             }
-            return Structural(null, decodedShort = true)
+            return ResampledMono(null, decodedShort = true)
         }
 
         val samples = if (abs(pcm.sampleRate - structRate) > 1.0) {
-            TrackFeatures.resample(pcm.samples, pcm.sampleRate, structRate) ?: return Structural(null)
+            TrackFeatures.resample(pcm.samples, pcm.sampleRate, structRate) ?: return ResampledMono(null)
         } else {
             pcm.samples
         }
+        return ResampledMono(samples)
+    }
 
+    private fun structure(
+        trackId: String,
+        uri: Uri,
+        copy: Copy,
+        effectiveDuration: Double,
+        abort: () -> Boolean,
+    ): Structural {
+        val mono = decodeAndResampleMono(trackId, uri, copy, effectiveDuration, abort)
+        if (abort()) return Structural(null)
+        if (mono.decodedShort) return Structural(null, decodedShort = true)
+        val samples = mono.samples ?: return Structural(null)
         return Structural(TrackFeatures.analyze(samples, effectiveDuration))
     }
 
@@ -1042,13 +1220,20 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * produces a confident-looking analysis that is wrong by minutes rather than
      * merely absent, and the only one that counts as a strike.
      */
-    private fun analyze(trackId: String, uri: Uri, durationSeconds: Double): WholeTrack {
+    private fun analyze(
+        trackId: String,
+        uri: Uri,
+        durationSeconds: Double,
+        deadlineMs: Long,
+    ): WholeTrack {
+        val abort = { shouldAbortFor(trackId, deadlineMs) }
         val copy = copyToRead(trackId, uri, durationSeconds) ?: return WholeTrack(null)
+        if (abort()) return WholeTrack(null)
         // Recorded before the outcome is known, because what this gates is
         // whether a *written-off* track is worth reopening, and the answer is
         // only ever "yes" for a copy that has not been read yet. Recording it on
         // success alone would leave a failure looking permanently reopenable and
-        // re-decode the same file on every tick.
+        // re-decode the same file on every tick. Removed again if aborted mid-way.
         triedRenditions.add(copy.key)
         val openSource = copy.open
 
@@ -1056,34 +1241,22 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (!effectiveDuration.isFinite() || effectiveDuration <= 0) {
             effectiveDuration = openSource()?.use(AudioDecoder::containerDurationSeconds) ?: 0.0
         }
-        if (effectiveDuration <= 0) {
-            Log.d(TAG, "Skipping $trackId: ${copy.key} has no readable duration")
-            return WholeTrack(empty(trackId, 0.0))
+        if (effectiveDuration <= 0 || effectiveDuration > MAX_ANALYSABLE_DURATION_SECONDS) {
+            Log.d(TAG, "Skipping $trackId: ${copy.key} duration=${"%.1f".format(Locale.ROOT, effectiveDuration)}s out of bounds")
+            return WholeTrack(empty(trackId, effectiveDuration.coerceAtLeast(0.0)))
         }
 
         // Pass 1 (Phase 1, DSP-only): the analyzer needs the whole track — the energy curve,
         // phrase structure and mix-out anchor all read the tail, not just a window of it — at its
         // own low sample rate, so this is a much smaller decode than a full-rate pass would be.
-        //
-        // In a frame of its own, and handing back only the features, because of what it allocates
-        // to get them: the whole track decoded to mono at the container's rate (35 MB for a
-        // 3.5-minute song) plus the resampled copy the DSP reads (8 MB). Neither is touched again
-        // after this line, but a local holding either stays reachable to the end of the method, and
-        // the rest of the method is Pass 2 — the most allocation-heavy part of the analysis.
-        // Measured on the API 28 emulator: those two buffers were 43 MB of an 82 MB live set, still
-        // held while the models ran, in a process that was reaching a 256 MB heap limit and had
-        // died on it. Returning is what releases them — a `val` cannot be nulled, and a narrower
-        // scope alone does not make ART treat one as dead.
-        val structural = structure(trackId, uri, copy, effectiveDuration)
-        // A party started while Pass 1 was decoding. Dropped as "no result"
-        // rather than as a failure — the track was never measured, so nothing
-        // should be recorded against it and nothing should stop it being
-        // measured properly once the party ends.
-        //
-        // Read *before* the two lines below, not after, because an abort comes
-        // back from [structure] as a decode that produced nothing, and that is
-        // exactly what those lines write a permanent "cannot be analysed" for.
-        if (stopped) return WholeTrack(null)
+        val structural = structure(trackId, uri, copy, effectiveDuration, abort)
+        // A party started, the user skipped away, or the budget expired while
+        // Pass 1 was decoding. Dropped as "no result" rather than as a failure
+        // so revisiting the track later measures it cleanly.
+        if (abort()) {
+            triedRenditions.remove(copy.key)
+            return WholeTrack(null)
+        }
         if (structural.decodedShort) return WholeTrack(null, decodedShort = true)
         val features = structural.features ?: return WholeTrack(empty(trackId, effectiveDuration))
 
@@ -1105,10 +1278,16 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             // that would be published, and persisted, with the DSP estimate
             // standing in. A result assembled out of a half-finished analysis
             // is worse than none.
-            if (stopped) return WholeTrack(null)
-            region(openSource, from, to, features)?.let(regions::add)
+            if (abort()) {
+                triedRenditions.remove(copy.key)
+                return WholeTrack(null)
+            }
+            region(openSource, from, to, features, abort = abort)?.let(regions::add)
         }
-        if (stopped) return WholeTrack(null)
+        if (abort()) {
+            triedRenditions.remove(copy.key)
+            return WholeTrack(null)
+        }
 
         val beats = seamBeats(regions)
         val headSide = beatSide(beats, 0.0, headEnd)
@@ -1282,17 +1461,67 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         downbeats = downbeats,
         bpm = bpm,
         beatInterval = 60 / bpm,
-        firstBeat = beats.first(),
+        firstBeat = beats.firstOrNull() ?: 0.0,
         beatConfidence = confidence,
     )
+
+    private class DecodedRegionStage(
+        val actualStart: Double,
+        val seconds: Double,
+        val forModel: FloatArray?,
+        val derived: TrackFeatures.Features?,
+        val vocalValues: FloatArray?,
+        val levelWindow: CurveWindow?,
+    )
+
+    /**
+     * Separate stack frame from [region] so the full-rate stereo PCM buffers
+     * (~10 MB at 48 kHz) are released as soon as open-unmix, the level curve,
+     * and the 22.05 kHz downmix finish — before Beat This! ONNX allocates its
+     * inference workspace.
+     */
+    private fun decodeAndExtractStereo(
+        openSource: () -> MediaDataSource?,
+        startSeconds: Double,
+        endSeconds: Double,
+        needVocalsAndLevel: Boolean,
+        deriveFeatures: Boolean,
+        abort: () -> Boolean,
+    ): DecodedRegionStage? {
+        val decoded = openSource()?.use { AudioDecoder.decodeRegionStereo(it, startSeconds, endSeconds, abort) }
+            ?: run {
+                if (!abort()) Log.d(TAG, "Region [$startSeconds, $endSeconds) would not open")
+                return null
+            }
+        if (abort()) return null
+        val (stereo, actualStart) = decoded
+        val frameCount = minOf(stereo.left.size, stereo.right.size)
+        if (stereo.sampleRate <= 0.0 || frameCount < stereo.sampleRate) {
+            Log.d(TAG, "Region [$startSeconds, $endSeconds) decoded $frameCount frames; too few")
+            return null
+        }
+
+        val seconds = frameCount / stereo.sampleRate
+        val levelWindow = if (needVocalsAndLevel) levelCurve(stereo, actualStart, frameCount) else null
+        val vocalValues = if (needVocalsAndLevel && !abort()) vocalValues(stereo, frameCount) else null
+        if (abort()) return null
+        val inputs = regionInputs(stereo, frameCount, seconds, deriveFeatures)
+        return DecodedRegionStage(
+            actualStart = actualStart,
+            seconds = seconds,
+            forModel = inputs.forModel,
+            derived = inputs.derived,
+            vocalValues = vocalValues,
+            levelWindow = levelWindow,
+        )
+    }
 
     /**
      * Decodes one stereo region and runs both models over it, returning only their results.
      *
      * The point of the function boundary is the audio: the stereo buffer, its mono mix and the
-     * resampled copies are all local, so they become collectible the moment this returns rather
-     * than staying live until the whole analysis finishes. A 30 s stereo region is several
-     * megabytes before either model's own working set is counted.
+     * resampled copies are all local, so they become collectible before Beat This! runs and
+     * before this returns.
      *
      * Null, or a null field, means "no model evidence for this window" — a codec that will not
      * configure, a region too short, a missing model — which [analyze] already falls back on.
@@ -1306,43 +1535,31 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         endSeconds: Double,
         features: TrackFeatures.Features?,
         deriveFeatures: Boolean = false,
+        abort: () -> Boolean = { stopped },
     ): Region? {
-        val decoded = openSource()?.use { AudioDecoder.decodeRegionStereo(it, startSeconds, endSeconds) { stopped } }
-            ?: run {
-                // The two ways this comes back empty mean opposite things and
-                // were reported identically, which cost a round of guessing:
-                // this one is the extractor refusing the container outright, so
-                // the bytes are wrong or not enough of them are there to parse.
-                Log.d(TAG, "Region [$startSeconds, $endSeconds) would not open")
-                return null
-            }
-        val (stereo, actualStart) = decoded
-        if (stereo.left.size < stereo.sampleRate) {
-            // And this one is a container that parsed fine and yielded under a
-            // second of audio — a decode that started and ran out, not one that
-            // never started.
-            Log.d(TAG, "Region [$startSeconds, $endSeconds) decoded ${stereo.left.size} frames; too few")
-            return null
-        }
-
-        val seconds = stereo.left.size / stereo.sampleRate
-        // In a frame of its own so the full-rate mono downmix is released before either model runs.
-        // It is 23 MB for this window at 48 kHz — the same size as each of the two channels it
-        // averages — and it is read exactly twice, to make the resampled model input and the DSP
-        // one. As a local it would nonetheless stay reachable through `tracker.track` and
-        // `vocalMask` below, which is where the analysis allocates most heavily and where the
-        // process was dying. Same reasoning [derived] already had, one level further out.
-        val inputs = regionInputs(stereo, seconds, deriveFeatures)
-
-        val vocalValues = if (features != null) vocalValues(stereo) else null
+        val stage = decodeAndExtractStereo(
+            openSource = openSource,
+            startSeconds = startSeconds,
+            endSeconds = endSeconds,
+            needVocalsAndLevel = features != null,
+            deriveFeatures = deriveFeatures,
+            abort = abort,
+        ) ?: return null
+        if (abort()) return null
+        val grid = stage.forModel?.let { tracker.track(it, offsetSeconds = stage.actualStart) }
+        if (abort()) return null
         return Region(
-            grid = inputs.forModel?.let { tracker.track(it, offsetSeconds = actualStart) },
-            vocalMask = if (features != null && vocalValues != null) vocalMask(vocalValues, features, actualStart) else null,
-            seconds = seconds,
-            features = inputs.derived,
-            start = actualStart,
-            vocalWindow = vocalValues?.let { CurveWindow(actualStart, VocalSpectrogram.frameRate, it) },
-            levelWindow = if (features != null) levelCurve(stereo, actualStart) else null,
+            grid = grid,
+            vocalMask = if (features != null && stage.vocalValues != null) {
+                vocalMask(stage.vocalValues, features, stage.actualStart)
+            } else {
+                null
+            },
+            seconds = stage.seconds,
+            features = stage.derived,
+            start = stage.actualStart,
+            vocalWindow = stage.vocalValues?.let { CurveWindow(stage.actualStart, VocalSpectrogram.frameRate, it) },
+            levelWindow = stage.levelWindow,
         )
     }
 
@@ -1351,10 +1568,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * [levelFromRms] scale (stored in hundredths, so it has to fit 0..1). Every
      * fourth sample: plenty for a level, and a quarter of the reads.
      */
-    private fun levelCurve(stereo: AudioDecoder.StereoPcm, actualStart: Double): CurveWindow? {
+    private fun levelCurve(
+        stereo: AudioDecoder.StereoPcm,
+        actualStart: Double,
+        frameCount: Int,
+    ): CurveWindow? {
         val frame = (stereo.sampleRate / LEVEL_FRAME_RATE).toInt()
         if (frame <= 0) return null
-        val count = stereo.left.size / frame
+        val count = frameCount / frame
         if (count <= 0) return null
         val values = FloatArray(count)
         for (index in 0 until count) {
@@ -1368,7 +1589,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 n++
                 sample += 4
             }
-            values[index] = levelFromRms(kotlin.math.sqrt(sum / n)).toFloat()
+            values[index] = if (n > 0) levelFromRms(kotlin.math.sqrt(sum / n)).toFloat() else 0f
         }
         return CurveWindow(actualStart, LEVEL_FRAME_RATE, values)
     }
@@ -1385,10 +1606,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      */
     private fun regionInputs(
         stereo: AudioDecoder.StereoPcm,
+        frameCount: Int,
         seconds: Double,
         deriveFeatures: Boolean,
     ): RegionInputs {
-        val mono = FloatArray(stereo.left.size) { index -> (stereo.left[index] + stereo.right[index]) * 0.5f }
+        val mono = FloatArray(frameCount) { index -> (stereo.left[index] + stereo.right[index]) * 0.5f }
         val forModel = if (abs(stereo.sampleRate - MelSpectrogram.sampleRate) > 1.0) {
             MelSpectrogram.resample(mono, stereo.sampleRate, MelSpectrogram.sampleRate)
         } else {
@@ -1425,13 +1647,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * below the policy's own VOCAL_ACTIVE_THRESHOLD, so unmeasured material can never trip vocal
      * logic in either direction.
      */
-    private fun vocalValues(stereo: AudioDecoder.StereoPcm): FloatArray? {
+    private fun vocalValues(stereo: AudioDecoder.StereoPcm, frameCount: Int): FloatArray? {
         if (!VocalSpectrogram.available) return null
         // [VocalTracker.track] refuses anything wider than its graph, so a window that came back a
         // little long is trimmed. Two frames of margin absorb the ±1 sample a rate conversion can
         // land on.
         val maxSeconds = (VocalTracker.FIXED_FRAMES - 2) * VocalSpectrogram.hop / VocalSpectrogram.sampleRate
-        val maxSamples = (maxSeconds * stereo.sampleRate).toInt().coerceAtMost(stereo.left.size)
+        val maxSamples = (maxSeconds * stereo.sampleRate).toInt().coerceAtMost(frameCount)
         if (maxSamples <= 0) return null
         val left = if (maxSamples < stereo.left.size) stereo.left.copyOf(maxSamples) else stereo.left
         val right = if (maxSamples < stereo.right.size) stereo.right.copyOf(maxSamples) else stereo.right
@@ -1464,7 +1686,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val merged = DoubleArray(size) { NEUTRAL_VOCAL }
         for (source in masks) {
             for (index in merged.indices) {
-                if (index < source.size && source[index] != NEUTRAL_VOCAL) merged[index] = source[index]
+                if (index < source.size && source[index] != NEUTRAL_VOCAL) {
+                    merged[index] = if (merged[index] == NEUTRAL_VOCAL) {
+                        source[index]
+                    } else {
+                        max(merged[index], source[index])
+                    }
+                }
             }
         }
         return merged.toList()
@@ -1494,7 +1722,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         toSeconds: Double,
         sampleRate: Int,
     ): com.abhishek.ame.music.playback.loopmix.LoopRegion? {
-        if (uri.getQueryParameter("v") == null && uri.authority == "source") return null
+        if (released) return null
+        if (safeQueryParam(uri, "v") == null && uri.authority == "source") return null
         val began = SystemClock.elapsedRealtime()
         val copy = runCatching { copyToRead(trackId, uri, durationSeconds) }.getOrNull() ?: return null
         val (stereo, start) = copy.open()?.use { source ->
@@ -1535,7 +1764,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     ): MixWaveform.Bands? {
         // Not [analysisUriFor]: that starts a catalogue search, and this only
         // wants whatever analysis already settled on.
-        val analysisUri = if (uri.getQueryParameter("v") != null || uri.authority != "source") {
+        if (released) return null
+        val analysisUri = if (safeQueryParam(uri, "v") != null || uri.authority != "source") {
             uri
         } else {
             sourceAnalysisUris[trackId] ?: return null
@@ -1556,8 +1786,20 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     fun release() {
+        released = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val power = thermalPowerManager
+            val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener
+            thermalPowerManager = null
+            thermalListener = null
+            if (power != null && listener != null) {
+                runCatching { power.removeThermalStatusListener(listener) }
+            }
+        }
         executor.shutdownNow()
+        runCatching { executor.awaitTermination(250L, TimeUnit.MILLISECONDS) }
         sourceResolutionScope.cancel()
+        running.clear()
         sourceAnalysisUris.clear()
         sourceResolutions.clear()
         sourceResolutionAttempted.clear()
@@ -1569,6 +1811,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         badRenditions.clear()
         triedRenditions.clear()
         discarded.clear()
+        activeTrack0 = null
+        activeTrack1 = null
         tracker.release()
         vocals.release()
     }
@@ -1655,5 +1899,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
          * whose first attempt covered only a few seconds.
          */
         const val HEAD_RETRY_GROWTH = 2
+
+        /** Tracks longer than 15 minutes degrade to standard crossfade instead of risking OOM. */
+        const val MAX_ANALYSABLE_DURATION_SECONDS = 900.0
+
+        /** Hard wall-clock cap per analysis pass so a pathological file cannot monopolize the worker. */
+        const val MAX_ANALYSIS_WALL_MS = 45_000L
+
+        /** Timeout for resolving a source-backed track's canonical YouTube match. */
+        const val SOURCE_MATCH_TIMEOUT_MS = 8_000L
+
+        /** Maximum in-memory TrackAnalysis entries retained (disk AnalysisStore persists the rest). */
+        const val MAX_IN_MEMORY_RESULTS = 256
     }
 }

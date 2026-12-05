@@ -41,6 +41,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -312,6 +313,12 @@ class CrossfadeController(
      * fading in — see [ranOn].
      */
     private var outgoingItemIndex = C.INDEX_UNSET
+
+    /** Media id of the incoming track loaded onto standby; guards SMART arming against queue edits. */
+    private var armedIncomingMediaId: String? = null
+
+    /** Wall-clock timestamp when SMART incoming playback began stalling during FADING; 0 when healthy. */
+    private var smartIncomingStallSince = 0L
 
     /** Which player this class's own listener is currently attached to. */
     private var listeningTo: ExoPlayer? = null
@@ -717,7 +724,7 @@ class CrossfadeController(
             }
             // No blend to hand to. Let the queue move on as it would have.
             releaseHold()
-            if (phase == Phase.ARMING) bail()
+            if (phase == Phase.ARMING || phase == Phase.LOOP_ARMING) bail()
             held.play()
         }
     }
@@ -790,21 +797,33 @@ class CrossfadeController(
         tickerJob?.cancel()
         tickerJob = null
         loopBuildJob?.cancel()
+        loopBuildJob = null
         loopAlignJob?.cancel()
-        loopSession?.let {
-            it.outPort.disarm()
-            it.inPort.disarm()
-            closeLater(it.renderer)
-        }
+        loopAlignJob = null
+        loopSpliceJob?.cancel()
+        loopSpliceJob = null
+        softSpeedJob?.cancel()
+        softSpeedJob = null
+        loopSession?.close()
         loopSession = null
+        loopPortOf(active())?.disarm()
+        loopPortOf(standby())?.disarm()
         endEase(clickless = false)
         releaseHold()
         listeningTo?.removeListener(listener)
         listeningTo = null
+        outgoing = null
+        incoming = null
+        handedOff = false
+        armedIncomingMediaId = null
+        smartIncomingStallSince = 0L
+        phase = Phase.IDLE
         active().volume = 1f
         AppSettings.smartMixInProgress.value = false
         AppSettings.smartMixBlend.value = null
         clearMixView()
+        lyricSpans.clear()
+        lyricsAsked.clear()
         filters.open()
         filters.parkEchoes()
         onBlendHeadroom(1f)
@@ -1436,8 +1455,11 @@ class CrossfadeController(
 
         val t0 = SystemClock.elapsedRealtimeNanos()
         val items = (0 until out.mediaItemCount).map { out.getMediaItemAt(it) }
+        if (nextIndex !in items.indices) return false
         val copyDurationUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000L
         queuedItemCount = items.size
+        armedIncomingMediaId = items[nextIndex].mediaId
+        smartIncomingStallSince = 0L
         val perTrackUs = if (items.isNotEmpty()) copyDurationUs.toDouble() / items.size else 0.0
         Log.d(
             TAG,
@@ -1477,6 +1499,16 @@ class CrossfadeController(
             val after = into.nextMediaItemIndex
             val afterId = if (after == C.INDEX_UNSET) null else items.getOrNull(after)?.mediaId
             onArmIncoming(item, afterId)
+        }
+        // For SMART transitions, park the outgoing side open and pre-aim the
+        // incoming filter at 0f *before* into.prepare() so cached/local tracks
+        // do not push unfiltered opening frames into the float buffer before
+        // driveArming's first tick runs.
+        if (smart) {
+            outClock.reset()
+            filters.open()
+            filters.parkEchoes()
+            rideFilters(0f, null)
         }
         // Buffers without sounding. Started for real in [startFade].
         into.playWhenReady = false
@@ -1612,6 +1644,22 @@ class CrossfadeController(
 
         val expired = SystemClock.elapsedRealtime() > armDeadline
         val ready = into.playbackState == Player.STATE_READY
+        val intoFailed = into.playerError != null || into.playbackState == Player.STATE_IDLE
+
+        // SMART-only: if the standby failed (e.g., cue-seek error or stream fault)
+        // or timed out, degrade cleanly instead of leaving filters engaged or
+        // waiting on a dead player. If a non-zero cue failed and enough track
+        // remains, retry once as a plain equal-power crossfade from 0:00 at 1x.
+        if (smartFadeActive && (intoFailed || (expired && !ready))) {
+            val outDur = out.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            val outLeft = if (outDur > 0L) outDur - out.currentPosition else 0L
+            if (incomingCueTimeMs > 0L && outLeft >= SMART_FALLBACK_MIN_REMAINING_MS) {
+                Log.w(TAG, "SMART standby failed at cue=${incomingCueTimeMs}ms; falling back to equal-power from 0ms")
+                if (fallbackSmartToEqualPower(out, into, outDur)) return
+            }
+            Log.w(TAG, "SMART standby unavailable (failed=$intoFailed expired=$expired); bailing cleanly")
+            return bail()
+        }
 
         // A standby that never got the incoming track ready has nothing to fade
         // up. Give up and let the queue move on plainly rather than fading into
@@ -1624,8 +1672,13 @@ class CrossfadeController(
         // fade starts — otherwise the incoming track's first seconds are heard
         // unfiltered. The outgoing sink crosses into the blend its lead before
         // the listener does, and its filter has to start moving then.
-        val outgoingAt = if (fadeMs > 0L && fadeEndMs > 0L) {
-            (out.currentPosition + tracks.outgoingLeadMs() - (fadeEndMs - fadeMs)).toFloat() / fadeMs
+        // For SMART blends, do not muffle the audible outgoing track until
+        // standby is actually STATE_READY, so a stalled/failing stream never
+        // causes a phantom filter dip.
+        val outgoingAt = if (fadeMs > 0L && fadeEndMs > 0L && (!smartFadeActive || ready)) {
+            val posMs = if (smartFadeActive) outClock.read(out) else out.currentPosition.toDouble()
+            val leadMs = tracks.outgoingLeadMs().coerceIn(0L, MAX_FILTER_LEAD_MS)
+            ((posMs + leadMs - (fadeEndMs - fadeMs)) / fadeMs).toFloat()
         } else {
             0f
         }
@@ -1637,7 +1690,62 @@ class CrossfadeController(
         // analyzed mix-out anchor when it ends before the file does.
         val atFadePoint = fadeEndMs <= 0L || fadeEndMs - out.currentPosition <= fadeMs
         if (!atFadePoint) return
-        if (ready) startFade()
+        if (ready) {
+            startFade()
+        } else if (smartFadeActive && fadeEndMs > 0L && out.currentPosition >= fadeEndMs) {
+            // Standby still buffering past the entire planned anchor: bail cleanly
+            // so the outgoing track plays out naturally rather than hanging armed.
+            Log.w(TAG, "SMART standby still not ready past fadeEndMs; bailing cleanly")
+            bail()
+        }
+    }
+
+    /**
+     * SMART-only safety net: downgrades a failed cued/stretched AutoMix standby
+     * to a plain equal-power crossfade from 0:00 at 1x speed so playback still
+     * blends smoothly instead of cutting or failing silent.
+     */
+    private fun fallbackSmartToEqualPower(out: ExoPlayer, into: ExoPlayer, outDurationMs: Long): Boolean {
+        val nextIndex = out.nextMediaItemIndex
+        if (nextIndex == C.INDEX_UNSET) return false
+        val items = (0 until out.mediaItemCount).map { out.getMediaItemAt(it) }
+        if (nextIndex !in items.indices) return false
+        val fallbackFade = minOf(
+            (DEFAULT_SMART_FALLBACK_SECONDS * 1000.0).roundToLong(),
+            (outDurationMs - out.currentPosition).coerceAtLeast(1_000L),
+            outDurationMs / 3,
+        ).coerceAtLeast(1_000L)
+
+        filters.open()
+        filters.parkEchoes()
+        onBlendHeadroom(1f)
+
+        fadeMs = fallbackFade
+        fadeEndMs = outDurationMs
+        incomingCueTimeMs = 0L
+        incomingPlaybackRate = 1.0
+        outgoingPlaybackRate = 1.0
+        rampSteps = 0
+        rampStep = 0
+        render = Render()
+        planInFlight = null
+        armDeadline = SystemClock.elapsedRealtime() + ARM_TIMEOUT_MS
+        queuedItemCount = items.size
+        armedIncomingMediaId = items[nextIndex].mediaId
+
+        into.stop()
+        out.setPlaybackSpeed(AppSettings.playbackSpeed.value)
+        into.setPlaybackSpeed(AppSettings.playbackSpeed.value)
+        into.volume = 0f
+        into.setMediaItems(items, nextIndex, 0L)
+        items.getOrNull(nextIndex)?.let { item ->
+            val after = into.nextMediaItemIndex
+            val afterId = if (after == C.INDEX_UNSET) null else items.getOrNull(after)?.mediaId
+            onArmIncoming(item, afterId)
+        }
+        into.playWhenReady = false
+        into.prepare()
+        return true
     }
 
     /**
@@ -1748,6 +1856,7 @@ class CrossfadeController(
      * [listener] has already bailed the transition for it.
      */
     private fun reconcileQueue(out: ExoPlayer, into: ExoPlayer) {
+        if (queuedItemCount < 0 || queuedItemCount >= out.mediaItemCount) return
         val appended = (queuedItemCount until out.mediaItemCount).map { out.getMediaItemAt(it) }
         if (appended.isEmpty()) return
         into.addMediaItems(appended)
@@ -1808,22 +1917,51 @@ class CrossfadeController(
         // failure on the incoming one would otherwise go unheard: its position
         // stops, the blend parks at whatever mix it had reached, and the
         // outgoing track runs out under it.
-        if (!handedOff && player.playbackState == Player.STATE_IDLE) return bail()
+        if (!handedOff && (player.playbackState == Player.STATE_IDLE || (smartFadeActive && player.playerError != null))) {
+            return bail()
+        }
+        // SMART-only: if the incoming stream stalls buffering mid-blend before
+        // handoff while outgoing still has runway, bail cleanly back to outgoing
+        // instead of fading outgoing down into silence.
+        if (smartFadeActive && !handedOff) {
+            if (player.playbackState == Player.STATE_BUFFERING && out.isPlaying) {
+                val now = SystemClock.elapsedRealtime()
+                if (smartIncomingStallSince == 0L) {
+                    smartIncomingStallSince = now
+                } else if (now - smartIncomingStallSince >= SMART_FADE_STALL_MS) {
+                    Log.w(TAG, "SMART incoming stalled buffering for ${now - smartIncomingStallSince}ms; bailing cleanly")
+                    return bail()
+                }
+            } else {
+                smartIncomingStallSince = 0L
+            }
+        }
 
         // Faders act at the speaker; everything in the DSP chain — the filters
         // and the headroom trim — acts where each sink is writing, its lead
         // ahead of that. So those are aimed at the blend as it will be when the
         // audio they touch is played, each side by its own lead.
-        val incomingAt = ((elapsed + tracks.incomingLeadMs()) / wallSpan).coerceIn(0f, 1f)
-        val outgoingAt = (progress + tracks.outgoingLeadMs() / span.toFloat()).coerceIn(0f, 1f)
+        val safeWallSpan = wallSpan.coerceAtLeast(1f)
+        val inLeadMs = tracks.incomingLeadMs().coerceIn(0L, MAX_FILTER_LEAD_MS)
+        val outLeadMs = tracks.outgoingLeadMs().coerceIn(0L, MAX_FILTER_LEAD_MS)
+        val incomingAt = ((elapsed + inLeadMs) / safeWallSpan).coerceIn(0f, 1f)
+        val outgoingAt = (progress + outLeadMs / span.toFloat()).coerceIn(0f, 1f)
 
         val rise = mixRise(progress)
         val fall = mixFall(progress)
         player.volume = rise
         out.volume = if (ranOn(out)) 0f else fall
-        onBlendHeadroom(
-            headroomFor(mixRise(outgoingAt), outgoingLevel(elapsed / wallSpan + tracks.outgoingLeadMs() / span.toFloat(), wallSpan)),
-        )
+        if (smartFadeActive) {
+            val outLevel = outgoingLevel(
+                (elapsed / safeWallSpan + outLeadMs / span.toFloat()).coerceAtLeast(progress),
+                safeWallSpan,
+            )
+            onBlendHeadroom(headroomFor(mixRise(incomingAt), outLevel))
+        } else {
+            onBlendHeadroom(
+                headroomFor(mixRise(outgoingAt), outgoingLevel(elapsed / safeWallSpan + outLeadMs / span.toFloat(), safeWallSpan)),
+            )
+        }
         if (render.phaseLock) holdPhase(out, player, progress)
 
         // The midpoint, or sooner if the outgoing track is about to run out
@@ -1852,8 +1990,11 @@ class CrossfadeController(
         // An echo out rings past the end of the blend, carried by the outgoing
         // player's own silenced audio, so that player is kept until its tail
         // has been heard out.
-        val tailDone = !render.echo || elapsed / wallSpan >= render.echoAt + render.echoTailMs / wallSpan
-        val done = (progress >= 1f && tailDone) || settingSwitchedOff
+        val tailDone = !render.echo || elapsed / safeWallSpan >= render.echoAt + render.echoTailMs / safeWallSpan
+        val smartOverrun = smartFadeActive &&
+            (if (handedOff) player.isPlaying else out.isPlaying) &&
+            SystemClock.elapsedRealtime() - fadeStartedAt > fadeMs + SMART_FADE_MAX_OVERRUN_MS
+        val done = (progress >= 1f && tailDone) || settingSwitchedOff || smartOverrun
         if (done) {
             // A blend cut short before its midpoint still ends on the incoming
             // track — it is the one playing on, and what [finish] keeps.
@@ -2202,6 +2343,8 @@ class CrossfadeController(
     private var loopSession: LoopMixSession? = null
     private var loopBuildJob: Job? = null
     private var loopAlignJob: Job? = null
+    private var loopSpliceJob: Job? = null
+    private var loopRunningDeadline = 0L
 
     /** The pair (and analyses) the cached loop plan belongs to, and that plan; null when none is possible. */
     private var loopPlanKey: String? = null
@@ -2224,9 +2367,15 @@ class CrossfadeController(
     /** Asks for [item]'s synced lyrics once; a loop they vouch for needs no vocal mask. */
     private fun askLyrics(item: MediaItem, durationMs: Long) {
         val id = item.mediaId
+        if (lyricsAsked.size >= MAX_LYRICS_CACHE_ENTRIES) {
+            lyricSpans.clear()
+            lyricsAsked.clear()
+        }
         if (!lyricsAsked.add(id)) return
         scope.launch(Dispatchers.IO) {
-            val lines = runCatching { syncedLines(item, durationMs) }.getOrNull()
+            val lines = runCatching {
+                withTimeoutOrNull(LOOP_LYRICS_TIMEOUT_MS) { syncedLines(item, durationMs) }
+            }.getOrNull()
             // Only line-synced lyrics say where a voice is; plain text says nothing about time.
             val spans = lines?.takeIf { found -> found.count { it.timeMs > 0 } >= 4 }?.let { found ->
                 LoopMix.sungSpans(
@@ -2376,6 +2525,7 @@ class CrossfadeController(
             "loop build ${outItem.mediaId}->${inItem.mediaId} at ${sampleRate}Hz, loop at " +
                 "${"%.2f".format(Locale.ROOT, plan.out.loopStart)}s, playhead ${out.currentPosition}ms",
         )
+        loopBuildJob?.cancel()
         loopBuildJob = scope.launch {
             val began = SystemClock.elapsedRealtime()
             val session = withContext(Dispatchers.Default) {
@@ -2389,7 +2539,7 @@ class CrossfadeController(
                     }
                 }.onFailure { Log.w(TAG, "loop build failed", it) }.getOrNull()
             }
-            if (phase != Phase.LOOP_ARMING || outgoing !== out) {
+            if (phase != Phase.LOOP_ARMING || outgoing !== out || incoming !== into) {
                 session?.close()
                 return@launch
             }
@@ -2397,8 +2547,33 @@ class CrossfadeController(
                 loopFallBack("the decks would not build")
                 return@launch
             }
+            val freshNextIndex = out.nextMediaItemIndex
+            val queueStillMatches = out.currentMediaItem?.mediaId == session.outId &&
+                freshNextIndex != C.INDEX_UNSET &&
+                freshNextIndex < out.mediaItemCount &&
+                out.getMediaItemAt(freshNextIndex).mediaId == session.inId
+            val routeStillValid = outPort.supportsLoopMix && outPort.sampleRate == session.sampleRate
+            val settingsStillValid = AppSettings.smartFadeEnabled.value &&
+                out.playWhenReady &&
+                AppSettings.playbackSpeed.value == 1f &&
+                !out.skipSilenceEnabled &&
+                !ListenTogether.state.value.inParty &&
+                !BitPerfectOutput.status.value.active
+            val timeLeftUs = session.takeoverUs - out.currentPosition * 1_000L
+            if (!queueStillMatches || !routeStillValid || !settingsStillValid || timeLeftUs < LOOP_MIN_ARM_HEADROOM_US) {
+                session.close()
+                loopFallBack(
+                    when {
+                        !queueStillMatches -> "queue changed during build"
+                        !routeStillValid -> "audio route changed during build"
+                        !settingsStillValid -> "settings changed during build"
+                        else -> "missed pre-roll window (${timeLeftUs / 1_000L}ms left)"
+                    },
+                )
+                return@launch
+            }
             Log.d(TAG, "loop decks built in ${SystemClock.elapsedRealtime() - began}ms")
-            armLoop(session, out, into, nextIndex, outPort, inPort)
+            armLoop(session, out, into, freshNextIndex, outPort, inPort)
         }
     }
 
@@ -2412,7 +2587,13 @@ class CrossfadeController(
         inPort: LoopMixPort,
     ) {
         val items = (0 until out.mediaItemCount).map { out.getMediaItemAt(it) }
+        if (nextIndex !in items.indices) {
+            session.close()
+            loopFallBack("next item no longer in queue")
+            return
+        }
         queuedItemCount = items.size
+        armedIncomingMediaId = items[nextIndex].mediaId
         into.skipSilenceEnabled = false
         into.repeatMode = out.repeatMode
         into.shuffleModeEnabled = out.shuffleModeEnabled
@@ -2422,6 +2603,7 @@ class CrossfadeController(
         into.volume = 1f
         out.volume = 1f
         filters.open()
+        filters.parkEchoes()
         onBlendHeadroom(1f)
         into.setMediaItems(items, nextIndex, (session.inStartTrack * 1000).roundToLong())
         items.getOrNull(nextIndex)?.let { item ->
@@ -2447,19 +2629,43 @@ class CrossfadeController(
 
     /** Waits for the outgoing sink to splice over to the renderer. */
     private fun driveLoopArming() {
-        val out = outgoing ?: return loopBail("no outgoing player")
-        if (!out.playWhenReady) return loopBail("paused before the loop")
+        val out = outgoing ?: return loopBail("no outgoing player", settle = false)
+        val into = incoming ?: return loopBail("no incoming player", settle = false)
+        if (!out.playWhenReady) return loopBail("paused before the loop", settle = false)
+        if (!AppSettings.smartFadeEnabled.value ||
+            ListenTogether.state.value.inParty ||
+            BitPerfectOutput.status.value.active
+        ) {
+            return loopBail("automix turned off before loop", settle = false)
+        }
+        if (AppSettings.playbackSpeed.value != 1f || out.skipSilenceEnabled) {
+            return loopFallBack("playback settings incompatible with loop mix")
+        }
         val session = loopSession
         if (session == null) {
             if (SystemClock.elapsedRealtime() > armDeadline) loopFallBack("the decks took too long")
             return
         }
-        if (session.outPort.interrupted) return loopBail("the outgoing sink was flushed", settle = false)
+        val nextIdx = out.nextMediaItemIndex
+        val nextMatches = nextIdx != C.INDEX_UNSET &&
+            nextIdx < out.mediaItemCount &&
+            out.getMediaItemAt(nextIdx).mediaId == session.inId
+        if (!nextMatches) return loopBail("queue changed before loop", settle = false)
+        if (into.playerError != null || into.playbackState == Player.STATE_IDLE) {
+            return loopFallBack("incoming player failed while arming loop")
+        }
+        if (!session.outPort.supportsLoopMix || session.outPort.sampleRate != session.sampleRate) {
+            return loopFallBack("audio route changed before loop")
+        }
+        if (session.outPort.interrupted) return loopFallBack("the outgoing sink was flushed")
         if (session.outPort.tookOver) {
             phase = Phase.LOOP_RUNNING
+            loopRunningDeadline = SystemClock.elapsedRealtime() +
+                ((session.clock.elementAt + LOOP_RUNNING_TIMEOUT_MARGIN_SECONDS) * 1000.0).roundToLong()
             AppSettings.smartTransitionWindow.value = null
             AppSettings.smartMixInProgress.value = true
-            scope.launch(Dispatchers.Default) {
+            loopSpliceJob?.cancel()
+            loopSpliceJob = scope.launch(Dispatchers.Default) {
                 session.outPort.spliceLag()?.let { (lag, score) ->
                     Log.d(
                         TAG,
@@ -2471,19 +2677,35 @@ class CrossfadeController(
             return
         }
         val m = session.mixSeconds(System.nanoTime(), out.isPlaying) ?: return
-        if (m > 1.0) loopBail("the sink never reached the loop")
+        if (m > 1.0) loopFallBack("the sink never reached the loop")
     }
 
     /** The mix is running: starts the incoming player, aligns it, hands the session over, and ends. */
     private fun driveLoopMix() {
         val session = loopSession ?: return finish()
-        val out = outgoing ?: return loopBail("no outgoing player")
-        val into = incoming ?: return loopBail("no incoming player")
+        val out = outgoing ?: return loopBail("no outgoing player", settle = false)
+        val into = incoming ?: return loopBail("no incoming player", settle = false)
         val sessionPlayer = if (handedOff) into else out
         if (session.outPort.interrupted || (loopIncomingStarted && session.inPort.interrupted)) {
-            return loopBail("a sink was flushed", settle = false)
+            return loopBail("a sink was flushed", settle = true)
+        }
+        if (!session.outPort.supportsLoopMix || session.outPort.sampleRate != session.sampleRate) {
+            return loopBail("audio route changed", settle = true)
+        }
+        if (!AppSettings.smartFadeEnabled.value ||
+            ListenTogether.state.value.inParty ||
+            BitPerfectOutput.status.value.active
+        ) {
+            return loopBail("automix disabled mid-loop", settle = true)
         }
         if (!sessionPlayer.playWhenReady) return loopBail("paused", settle = true)
+        if (into.playerError != null || (loopIncomingStarted && into.playbackState == Player.STATE_IDLE)) {
+            return loopBail("incoming player failed mid-loop", settle = !handedOff)
+        }
+        if (SystemClock.elapsedRealtime() > loopRunningDeadline) {
+            Log.w(TAG, "loop mix exceeded deadline; settling cleanly")
+            return loopBail("loop mix timed out", settle = true)
+        }
         val now = System.nanoTime()
         val m = session.mixSeconds(now, out.isPlaying) ?: return
         if (!loopIncomingStarted && m >= session.inStartAt) {
@@ -2496,11 +2718,28 @@ class CrossfadeController(
             startLoopAlignment(session)
         }
         if (!handedOff && m >= session.clock.handoffAt) {
+            if (into.playerError != null || into.playbackState == Player.STATE_IDLE) {
+                return loopBail("incoming player not viable at handoff", settle = true)
+            }
+            if (!loopIncomingStarted) {
+                into.playWhenReady = true
+                loopIncomingStarted = true
+            }
             handOff(out, into)
         }
         publishLoopBeat(session, m, now)
         announceLoopPosition()
-        if (m >= session.clock.elementAt + LOOP_END_MARGIN_SECONDS) finishLoop()
+        if (m >= session.clock.elementAt + LOOP_END_MARGIN_SECONDS) {
+            if (!handedOff) {
+                handOff(out, into)
+            }
+            if (into.playbackState != Player.STATE_READY && into.playerError == null) {
+                // Incoming is still buffering at handover: disarm its silence gate
+                // and settle cleanly so it plays audibly the moment frames arrive.
+                return loopBail("incoming still buffering at handover", settle = true)
+            }
+            finishLoop()
+        }
     }
 
     /**
@@ -2511,11 +2750,16 @@ class CrossfadeController(
     private fun startLoopAlignment(session: LoopMixSession) {
         loopAlignJob = scope.launch {
             repeat(LOOP_ALIGN_ROUNDS) { round ->
+                if (!isActive || loopSession !== session || phase != Phase.LOOP_RUNNING) return@launch
                 val samples = ArrayList<Double>(LOOP_ALIGN_SAMPLES)
                 repeat(LOOP_ALIGN_SAMPLES) {
-                    session.offsetNow(System.nanoTime())?.let(samples::add)
+                    if (!isActive || loopSession !== session || phase != Phase.LOOP_RUNNING) return@launch
+                    if (outgoing?.isPlaying == true && incoming?.isPlaying == true) {
+                        session.offsetNow(System.nanoTime())?.let(samples::add)
+                    }
                     delay(LOOP_ALIGN_SAMPLE_MS)
                 }
+                if (loopSession !== session || phase != Phase.LOOP_RUNNING) return@launch
                 if (samples.size < LOOP_ALIGN_SAMPLES / 2) return@launch
                 samples.sort()
                 val error = samples[samples.size / 2]
@@ -2527,21 +2771,27 @@ class CrossfadeController(
                 )
                 session.recordAligned(error)
                 if (LoopMixSession.aligned(error)) return@launch
+                val mNow = session.mixSeconds(System.nanoTime(), outgoing?.isPlaying == true) ?: return@launch
+                if (session.clock.elementAt - mNow <= LOOP_ALIGN_STOP_MARGIN_SECONDS) return@launch
                 // A shift lands where the sink is processing, its lead ahead of
                 // what is heard, and runs for as long as it is: both have to
                 // have played out before the next reading means anything.
                 val port = session.inPort
                 val lead = if (port.processedUs != C.TIME_UNSET && port.positionUs != C.TIME_UNSET) {
-                    ((port.processedUs - port.positionUs).coerceAtLeast(0L)) / 1e6
+                    ((port.processedUs - port.positionUs).coerceIn(0L, MAX_FILTER_LEAD_MS * 1_000L)) / 1e6
                 } else {
                     1.0
                 }
                 session.correct(error)
                 delay(((lead + abs(error) + 0.4) * 1000).roundToLong().coerceIn(300L, 12_000L))
             }
-            session.offsetNow(System.nanoTime())?.let {
-                session.recordAligned(it)
-                Log.d(TAG, "loop align: left at ${"%+.2f".format(Locale.ROOT, it * 1000)}ms")
+            if (isActive && loopSession === session && phase == Phase.LOOP_RUNNING &&
+                outgoing?.isPlaying == true && incoming?.isPlaying == true
+            ) {
+                session.offsetNow(System.nanoTime())?.let {
+                    session.recordAligned(it)
+                    Log.d(TAG, "loop align: left at ${"%+.2f".format(Locale.ROOT, it * 1000)}ms")
+                }
             }
         }
     }
@@ -2598,51 +2848,64 @@ class CrossfadeController(
             "loop mix done: incoming ${"%+.2f".format(Locale.ROOT, session?.alignedErrorMs ?: Double.NaN)}ms " +
                 "against the deck at the handover",
         )
-        loopAlignJob?.cancel()
-        loopAlignJob = null
-        loopSession = null
-        session?.outPort?.disarm()
-        session?.inPort?.disarm()
-        finish()
-        session?.renderer?.let(::closeLater)
-    }
-
-    /**
-     * The mix can't go on (a pause, a seek, a skip, a flush): settles onto
-     * whichever song is ahead in it, at the mix's own position for it — or,
-     * when [settle] is false, leaves the session player where something else
-     * already put it.
-     */
-    private fun loopBail(reason: String, settle: Boolean = true) {
-        val session = loopSession
-        Log.d(TAG, "loop mix stops ($phase): $reason")
         loopBuildJob?.cancel()
         loopBuildJob = null
         loopAlignJob?.cancel()
         loopAlignJob = null
+        loopSpliceJob?.cancel()
+        loopSpliceJob = null
+        loopSession = null
+        session?.close()
+        finish()
+    }
+
+    /**
+     * The mix can't go on (a pause, a seek, a skip, a flush, a route change):
+     * when [settle] is true, settles onto whichever song is ahead in the mix at
+     * the mix's own position (provided the session player is still on that
+     * song); when [settle] is false (user seek, skip, queue replacement, or
+     * error), disarms immediately and leaves the session player wherever the
+     * user or Media3 already put it without yanking it back.
+     */
+    private fun loopBail(reason: String, settle: Boolean = true) {
+        val session = loopSession
+        Log.d(TAG, "loop mix stops ($phase): $reason (settle=$settle)")
+        loopBuildJob?.cancel()
+        loopBuildJob = null
+        loopAlignJob?.cancel()
+        loopAlignJob = null
+        loopSpliceJob?.cancel()
+        loopSpliceJob = null
         loopSession = null
         val out = outgoing
         val into = incoming
         val wasHandedOff = handedOff
         val m = session?.mixSeconds(System.nanoTime(), playing = false)
-        val tookOver = session?.outPort?.tookOver == true
-        session?.outPort?.disarm()
-        session?.inPort?.disarm()
+        val tookOver = session != null && session.isAttached && session.outPort.tookOver
+        // Disarm both ports and mark the ref-counted native renderer closed immediately.
+        // Any in-flight render() on the audio thread completes safely and destroys the
+        // native instance on exit, so there is never a use-after-free or delayed leak.
+        session?.close()
         // The settle point, worked out before [finish] forgets the plan.
+        val expectedId = if (wasHandedOff) session?.inId else session?.outId
         val target: Long? = when {
-            session == null -> null
+            !settle || session == null -> null
             wasHandedOff -> m?.let { LoopMix.positionAt(session.clock, LoopMix.Side.IN, it) }?.let { (it * 1000).roundToLong() }
             tookOver -> (m?.takeIf { it >= 0 }?.let { LoopMix.positionAt(session.clock, LoopMix.Side.OUT, it) }
                 ?: session.plan.out.loopStart).let { (it * 1000).roundToLong() }
             else -> null
         }
         finish()
-        session?.renderer?.let(::closeLater)
         // The session player, after [finish]: idle by then, so the seek's own
-        // discontinuity can't come back here as another bail.
+        // discontinuity can't come back here as another bail. Only seek if the
+        // player is still on the expected song (never undo a skip/queue edit).
         val sessionPlayer = if (wasHandedOff) into else out
-        if (sessionPlayer != null && target != null && (settle || (!wasHandedOff && tookOver))) {
-            sessionPlayer.seekTo(target)
+        if (sessionPlayer != null && target != null &&
+            (expectedId == null || sessionPlayer.currentMediaItem?.mediaId == expectedId)
+        ) {
+            val dur = sessionPlayer.duration
+            val safeTarget = if (dur != C.TIME_UNSET && dur > 0L) target.coerceIn(0L, dur) else target.coerceAtLeast(0L)
+            sessionPlayer.seekTo(safeTarget)
         }
     }
 
@@ -2652,14 +2915,6 @@ class CrossfadeController(
         loopPlanned = null
         loopRefusal = reason
         loopBail(reason, settle = false)
-    }
-
-    /** Frees the renderer once the retired sink is certain to have stopped calling it. */
-    private fun closeLater(renderer: LoopMixRenderer) {
-        scope.launch {
-            delay(LOOP_RENDERER_CLOSE_DELAY_MS)
-            renderer.close()
-        }
     }
 
     // ---- Stats for nerds ----------------------------------------------------
@@ -2840,6 +3095,8 @@ class CrossfadeController(
         incoming = null
         handedOff = false
         outgoingItemIndex = C.INDEX_UNSET
+        armedIncomingMediaId = null
+        smartIncomingStallSince = 0L
         queuedItemCount = 0
         incomingCueTimeMs = 0L
         incomingPlaybackRate = 1.0
@@ -2854,7 +3111,19 @@ class CrossfadeController(
     /** Still a next track, still playing, still switched on — by whichever setting armed this one. */
     private fun stillWorthFading(): Boolean {
         val stillOn = if (smartFadeActive) AppSettings.smartFadeEnabled.value else configuredFadeMs() > 0L
-        return stillOn && (outgoing ?: active()).hasNextMediaItem()
+        val player = outgoing ?: active()
+        if (!stillOn || !player.hasNextMediaItem()) return false
+        if (smartFadeActive) {
+            if (ListenTogether.state.value.inParty || BitPerfectOutput.status.value.active) return false
+            val expectedNextId = armedIncomingMediaId
+            val nextIdx = player.nextMediaItemIndex
+            if (expectedNextId != null && (nextIdx == C.INDEX_UNSET || nextIdx >= player.mediaItemCount ||
+                player.getMediaItemAt(nextIdx).mediaId != expectedNextId)
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -3018,16 +3287,20 @@ class CrossfadeController(
      */
     private fun rideEchoOut(progress: Float) {
         val p = progress.toDouble()
-        val handover = ((p - (render.echoAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
+        val swapWidth = render.swapWidth.coerceAtLeast(1e-4)
+        val handover = ((p - (render.echoAt - swapWidth)) / swapWidth).coerceIn(0.0, 1.0)
         tracks.outgoing(TransitionFilterProcessor.OPEN_HZ, bassCutoff(handover))
         if (p < render.echoFrom) return
-        val send = if (p >= render.echoAt) 0.0 else (p - render.echoFrom) / (render.echoAt - render.echoFrom)
+        val echoSpan = (render.echoAt - render.echoFrom).coerceAtLeast(1e-4)
+        val send = if (p >= render.echoAt) 0.0 else ((p - render.echoFrom) / echoSpan).coerceIn(0.0, 1.0)
         tracks.outgoingEcho(render.echoSecondsF, send.toFloat(), echoDry(progress))
     }
 
     /** The outgoing dry level in an echo out: whole until the echo beat, gone a fraction of a beat after. */
-    private fun echoDry(progress: Float): Float =
-        (1.0 - ((progress - render.echoAt) / render.echoKill).coerceIn(0.0, 1.0)).toFloat()
+    private fun echoDry(progress: Float): Float {
+        val kill = render.echoKill.coerceAtLeast(1e-4)
+        return (1.0 - ((progress - render.echoAt) / kill).coerceIn(0.0, 1.0)).toFloat()
+    }
 
     /**
      * How loud the outgoing track actually is at [progress] — uncapped, since
@@ -4109,7 +4382,31 @@ class CrossfadeController(
         const val LOOP_WRAP_MS = 400L
         const val LOOP_ANNOUNCE_MS = 2_000L
 
-        /** A retired sink has long stopped rendering by then. */
-        const val LOOP_RENDERER_CLOSE_DELAY_MS = 1_500L
+        /** Minimum headroom before takeover required to arm built LoopMix decks. */
+        const val LOOP_MIN_ARM_HEADROOM_US = 800_000L
+
+        /** Hard margin beyond clock.elementAt before a stalled LOOP_RUNNING settles. */
+        const val LOOP_RUNNING_TIMEOUT_MARGIN_SECONDS = 8.0
+
+        /** Stop issuing new LoopMix alignment shifts this close to handover. */
+        const val LOOP_ALIGN_STOP_MARGIN_SECONDS = 0.6
+
+        /** Timeout for fetching synced lyrics before degrading to vocal-mask-only LoopMix check. */
+        const val LOOP_LYRICS_TIMEOUT_MS = 3_000L
+
+        /** Upper bound on cached synced-lyric span entries per session. */
+        const val MAX_LYRICS_CACHE_ENTRIES = 256
+
+        /** Upper bound on DSP buffer lead (ms) used to aim filter sweeps. */
+        const val MAX_FILTER_LEAD_MS = 6_000L
+
+        /** Minimum remaining outgoing time required to downgrade a failed cued SMART arm to equal-power. */
+        const val SMART_FALLBACK_MIN_REMAINING_MS = 2_000L
+
+        /** Max time a SMART incoming player may stall buffering before handoff before bailing back to outgoing. */
+        const val SMART_FADE_STALL_MS = 2_500L
+
+        /** Hard overrun cap on a SMART fade while playing so a stuck clock can never trap Phase.FADING. */
+        const val SMART_FADE_MAX_OVERRUN_MS = 10_000L
     }
 }

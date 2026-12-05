@@ -92,6 +92,7 @@ Thumbs.db
 .debug/
 /output/
 **/output/
+automix-new/
 
 # ── AI agent configuration (contains personal prompt/config state) ───────────
 .commandcode/

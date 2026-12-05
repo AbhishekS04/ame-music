@@ -45,29 +45,27 @@ import kotlin.math.min
  * `beatConfidence` 0, so a metadata BPM alone can never authorize
  * beat-matching.
  */
-const val MIN_BEATMATCH_CONFIDENCE = 0.55
+const val MIN_BEATMATCH_CONFIDENCE = 0.62
 
 /**
  * Below this on both tracks, even the DJ-assisted crossfade (beat-quantized
  * anchors, EQ handoff) is off the table and the mix degrades to a plain fade.
  */
-const val MIN_DJ_CONFIDENCE = 0.2
+const val MIN_DJ_CONFIDENCE = 0.35
 
 /** One octave either side of a typical dance tempo; outside this the analysis is noise. */
 const val MIN_BPM = 40.0
 const val MAX_BPM = 220.0
 
 /**
- * The blend's stretch window: the incoming song may be slowed down by at most
- * 10% and sped up by at most 25% to meet the outgoing tempo. Asymmetric
- * because the two directions fail differently: a stretch that speeds up drops
- * slivers of audio and stays clean far past 10%, while one that slows down has
- * to repeat them, which is where the metallic smear comes from. Past either
- * end the pair is not beatmatched (the filter mix). The web player uses the
- * same window.
+ * The blend's transparent stretch window: the incoming song may be slowed down
+ * by at most 8% and sped up by at most 12% to meet the outgoing tempo. Tightened
+ * to match Android Sonic's clean range and CrossfadeController.MAX_TOTAL_SPEED_UP
+ * so beatmatched blends never produce audible tempo jumps or formant smear;
+ * wider gaps cleanly degrade to a DJ filter mix (or a LoopMix tempo ramp).
  */
-const val MIN_INCOMING_RATE = 0.9
-const val MAX_INCOMING_RATE = 1.25
+const val MIN_INCOMING_RATE = 0.92
+const val MAX_INCOMING_RATE = 1.12
 
 /**
  * The rate the incoming song plays at to meet [outgoingBpm] (its tempo folded
@@ -274,10 +272,12 @@ fun simultaneousVocalFraction(
         if (!time.isFinite() || time < outStart) continue
         if (time > outEnd) break
         total += 1
-        if (outMask[index] < VOCAL_ACTIVE_THRESHOLD) continue
+        val outVal = outMask[index]
+        if (!outVal.isFinite() || outVal < VOCAL_ACTIVE_THRESHOLD) continue
         val target = inStart + (time - outStart) * step
         while (inIndex + 1 < inCurve.size && inCurve[inIndex + 1].time <= target) inIndex += 1
-        if (inMask[inIndex] >= VOCAL_ACTIVE_THRESHOLD) both += 1
+        val inVal = inMask[inIndex]
+        if (inVal.isFinite() && inVal >= VOCAL_ACTIVE_THRESHOLD) both += 1
     }
     return if (total > 0) both.toDouble() / total else null
 }
@@ -474,6 +474,14 @@ fun resolveMixOutAnchor(
  * Reasons are ordered most-disqualifying first so callers can surface
  * `reasons.first()` as the routing verdict.
  */
+/** Confidence of the outgoing region (prefers the tail model grid when available). */
+fun outgoingGridConfidence(analysis: TrackAnalysis): Double =
+    (analysis.tailBeats?.confidence ?: analysis.beatConfidence).orZero()
+
+/** Confidence of the incoming region (prefers the head model grid when available). */
+fun incomingGridConfidence(analysis: TrackAnalysis): Double =
+    (analysis.headBeats?.confidence ?: analysis.beatConfidence).orZero()
+
 fun assessTransitionTier(
     analysis: TrackAnalysis,
     nextAnalysis: TrackAnalysis,
@@ -482,8 +490,8 @@ fun assessTransitionTier(
 ): TransitionPolicyVerdict {
     val outgoingBpm = analysis.bpm.orZero()
     val incomingBpm = nextAnalysis.bpm.orZero()
-    val outgoingConfidence = analysis.beatConfidence.orZero()
-    val incomingConfidence = nextAnalysis.beatConfidence.orZero()
+    val outgoingConfidence = outgoingGridConfidence(analysis)
+    val incomingConfidence = incomingGridConfidence(nextAnalysis)
     val floorConfidence = min(outgoingConfidence, incomingConfidence)
     val reasons = mutableListOf<String>()
 

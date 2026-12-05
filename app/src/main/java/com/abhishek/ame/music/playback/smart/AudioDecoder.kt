@@ -23,10 +23,12 @@
 
 package com.abhishek.ame.music.playback.smart
 
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -41,14 +43,36 @@ import kotlin.math.max
  * battery for nothing.
  *
  * Everything here is best-effort. A codec that will not configure, a
- * container Android cannot parse, a region past the end — all return null,
- * and the caller falls back to no analysis, which the transition policy
- * already handles as its bottom rung.
+ * container Android cannot parse, a stalled vendor decoder, an oversized
+ * stream, or a region past the end — all return null cleanly, and the caller
+ * falls back to no analysis, which the transition policy already handles as
+ * its bottom rung.
  */
 object AudioDecoder {
 
     private const val TAG = "AmeAudioDecoder"
     private const val TIMEOUT_US = 10_000L
+
+    /**
+     * Hard decode stall and wall-clock bounds so a corrupt stream or stuck
+     * vendor MediaCodec can never deadlock the single-threaded analysis queue.
+     */
+    private const val MAX_STALL_CYCLES = 150
+    private const val MIN_DECODE_TIMEOUT_MS = 12_000L
+    private const val MAX_DECODE_TIMEOUT_MS = 45_000L
+
+    /**
+     * Memory guards against OOM on extreme-length DJ sets or high-sample-rate
+     * lossless files: ~88 MB peak for mono whole-track decode and ~32 MB total
+     * for stereo model/LoopMix regions.
+     */
+    private const val MAX_MONO_FRAMES = 22_000_000L
+    private const val MAX_STEREO_FRAMES = 4_000_000L
+    private const val MAX_CHANNELS = 16
+
+    /** Android AudioFormat constants introduced in API 31, safe to match on API 26+. */
+    private const val ENCODING_PCM_24BIT_PACKED = 21
+    private const val ENCODING_PCM_32BIT = 22
 
     /** Decoded mono PCM at the container's own sample rate; the caller resamples. */
     data class Pcm(val samples: FloatArray, val sampleRate: Double)
@@ -84,7 +108,7 @@ object AudioDecoder {
                 }
                 .maxOrNull()
                 ?.takeIf { it.isFinite() && it > 0 }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Could not read duration from cached media", error)
             null
         } finally {
@@ -114,10 +138,32 @@ object AudioDecoder {
         abort: () -> Boolean = { false },
     ): Pair<Pcm, Double>? {
         val chunks = ArrayList<FloatArray>()
-        val decoded = decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
-            chunks += toMono(buffer, info, channels)
+        var totalFrames = 0L
+        var abortedByLimit = false
+        val decoded = decodeRaw(
+            source = source,
+            startSeconds = startSeconds,
+            endSeconds = endSeconds,
+            abort = { abortedByLimit || abort() },
+        ) { buffer, info, channels, _, encoding ->
+            val chunk = toMono(buffer, info, channels, encoding)
+            if (chunk == null) {
+                abortedByLimit = true
+                return@decodeRaw
+            }
+            if (chunk.isNotEmpty()) {
+                totalFrames += chunk.size
+                if (totalFrames > MAX_MONO_FRAMES) {
+                    Log.w(TAG, "Mono decode exceeded $MAX_MONO_FRAMES frames; aborting to avoid OOM")
+                    abortedByLimit = true
+                    return@decodeRaw
+                }
+                chunks += chunk
+            }
         } ?: return null
-        return Pcm(flatten(chunks), decoded.first) to decoded.second
+        if (abortedByLimit || totalFrames <= 0L) return null
+        val flat = flatten(chunks) ?: return null
+        return Pcm(flat, decoded.first) to decoded.second
     }
 
     /**
@@ -136,10 +182,32 @@ object AudioDecoder {
     ): Pair<StereoPcm, Double>? {
         val left = ArrayList<FloatArray>()
         val right = ArrayList<FloatArray>()
-        val decoded = decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
-            toStereo(buffer, info, channels, left, right)
+        var totalFrames = 0L
+        var abortedByLimit = false
+        val decoded = decodeRaw(
+            source = source,
+            startSeconds = startSeconds,
+            endSeconds = endSeconds,
+            abort = { abortedByLimit || abort() },
+        ) { buffer, info, channels, _, encoding ->
+            val added = toStereo(buffer, info, channels, encoding, left, right)
+            if (added < 0) {
+                abortedByLimit = true
+                return@decodeRaw
+            }
+            if (added > 0) {
+                totalFrames += added
+                if (totalFrames > MAX_STEREO_FRAMES) {
+                    Log.w(TAG, "Stereo decode exceeded $MAX_STEREO_FRAMES frames; aborting to avoid OOM")
+                    abortedByLimit = true
+                    return@decodeRaw
+                }
+            }
         } ?: return null
-        return StereoPcm(flatten(left), flatten(right), decoded.first) to decoded.second
+        if (abortedByLimit || totalFrames <= 0L) return null
+        val flatLeft = flatten(left) ?: return null
+        val flatRight = flatten(right) ?: return null
+        return StereoPcm(flatLeft, flatRight, decoded.first) to decoded.second
     }
 
     /**
@@ -153,20 +221,54 @@ object AudioDecoder {
         endSeconds: Double,
         abort: () -> Boolean = { false },
         onChunk: (samples: FloatArray, atSeconds: Double, sampleRate: Int) -> Unit,
-    ): Pair<Double, Double>? =
-        decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, rate ->
-            onChunk(toMono(buffer, info, channels), info.presentationTimeUs / 1_000_000.0, rate)
-        }
+    ): Pair<Double, Double>? {
+        var encodingError = false
+        val decoded = decodeRaw(
+            source = source,
+            startSeconds = startSeconds,
+            endSeconds = endSeconds,
+            abort = { encodingError || abort() },
+        ) { buffer, info, channels, rate, encoding ->
+            val mono = toMono(buffer, info, channels, encoding)
+            if (mono == null) {
+                encodingError = true
+                return@decodeRaw
+            }
+            if (mono.isNotEmpty()) {
+                onChunk(mono, max(0L, info.presentationTimeUs) / 1_000_000.0, rate)
+            }
+        } ?: return null
+        return if (encodingError) null else decoded
+    }
 
-    /** Concatenates the decoded chunks into one contiguous buffer. */
-    private fun flatten(chunks: List<FloatArray>): FloatArray {
-        val samples = FloatArray(chunks.sumOf { it.size })
-        var offset = 0
-        for (chunk in chunks) {
-            chunk.copyInto(samples, offset)
-            offset += chunk.size
+    /**
+     * Concatenates [chunks] into one contiguous buffer, clearing [chunks]
+     * immediately so the caller releases intermediate chunk arrays before any
+     * subsequent allocation (e.g., the second stereo channel).
+     */
+    private fun flatten(chunks: MutableList<FloatArray>): FloatArray? {
+        var total = 0L
+        for (chunk in chunks) total += chunk.size
+        if (total <= 0L || total > Int.MAX_VALUE) {
+            chunks.clear()
+            return null
         }
-        return samples
+        return try {
+            val samples = FloatArray(total.toInt())
+            var offset = 0
+            for (i in chunks.indices) {
+                val chunk = chunks[i]
+                chunk.copyInto(samples, offset)
+                offset += chunk.size
+                chunks[i] = EMPTY_FLOATS
+            }
+            chunks.clear()
+            samples
+        } catch (oom: OutOfMemoryError) {
+            chunks.clear()
+            Log.w(TAG, "OOM flattening $total decoded samples", oom)
+            null
+        }
     }
 
     /**
@@ -182,9 +284,17 @@ object AudioDecoder {
         startSeconds: Double,
         endSeconds: Double,
         abort: () -> Boolean,
-        onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int, Int) -> Unit,
+        onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
-        if (endSeconds <= startSeconds) return null
+        if (!startSeconds.isFinite() || !endSeconds.isFinite() || endSeconds <= startSeconds) return null
+        val safeStart = max(0.0, startSeconds)
+        val requestedDuration = endSeconds - safeStart
+        if (requestedDuration <= 0.0) return null
+
+        val decodeTimeoutMs = (requestedDuration * 250.0).toLong()
+            .coerceIn(MIN_DECODE_TIMEOUT_MS, MAX_DECODE_TIMEOUT_MS)
+        val deadlineMs = SystemClock.elapsedRealtime() + decodeTimeoutMs
+
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -196,8 +306,8 @@ object AudioDecoder {
             val format = extractor.getTrackFormat(trackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
 
-            val startUs = (startSeconds * 1_000_000).toLong()
-            val endUs = (endSeconds * 1_000_000).toLong()
+            val startUs = (safeStart * 1_000_000.0).toLong()
+            val endUs = (endSeconds * 1_000_000.0).toLong()
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
 
             codec = runCatching { MediaCodec.createDecoderByType(mime) }
@@ -207,12 +317,17 @@ object AudioDecoder {
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
-            var outputChannels = format.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: 1
+            var outputChannels = (format.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: 1)
+                .coerceIn(1, MAX_CHANNELS)
             var outputRate = format.intOrNull(MediaFormat.KEY_SAMPLE_RATE) ?: 0
+            var outputEncoding = format.intOrNull(MediaFormat.KEY_PCM_ENCODING)
+                ?: AudioFormat.ENCODING_PCM_16BIT
             var actualStartSeconds = -1.0
             var sawFirstSample = false
+            var extractorExhausted = false
             var inputDone = false
             var outputDone = false
+            var stallCycles = 0
 
             while (!outputDone) {
                 // Polled at the top of the loop rather than only around the
@@ -220,7 +335,12 @@ object AudioDecoder {
                 // it, and on a long track that is most of what the analysis
                 // costs in both time and heap. `finally` still tears the codec
                 // and extractor down.
-                if (abort()) return null
+                if (abort() || Thread.currentThread().isInterrupted) return null
+                if (SystemClock.elapsedRealtime() > deadlineMs) {
+                    Log.w(TAG, "Decode timed out after ${decodeTimeoutMs}ms for [$safeStart, $endSeconds)")
+                    return null
+                }
+
                 // Every free input slot is filled, and every ready output
                 // drained, before anything waits. Feeding one packet and then
                 // blocking for its frame left the loop waiting on the codec's
@@ -233,52 +353,76 @@ object AudioDecoder {
                     if (inputIndex < 0) break
                     val inputBuffer = codec.getInputBuffer(inputIndex) ?: break
                     progressed = true
+                    if (extractorExhausted) {
+                        codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                        break
+                    }
                     val sampleSize = extractor.readSampleData(inputBuffer, 0)
                     val sampleTimeUs = extractor.sampleTime
-                    if (sampleSize < 0 || (sampleTimeUs in 0..Long.MAX_VALUE && sampleTimeUs > endUs)) {
+                    if (sampleSize <= 0 || (sampleTimeUs >= 0L && sampleTimeUs > endUs)) {
                         codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
                     } else {
-                        codec.queueInputBuffer(inputIndex, 0, sampleSize, sampleTimeUs, 0)
-                        extractor.advance()
+                        codec.queueInputBuffer(inputIndex, 0, sampleSize, max(0L, sampleTimeUs), 0)
+                        if (!extractor.advance()) {
+                            extractorExhausted = true
+                        }
                     }
                 }
 
+                var outputProgressed = false
                 var timeout = if (progressed) 0L else TIMEOUT_US
                 while (!outputDone) {
                     val outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeout)
                     if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) break
                     timeout = 0L
+                    outputProgressed = true
                     when (outputIndex) {
                         MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val newFormat = codec.outputFormat
                             outputRate = newFormat.intOrNull(MediaFormat.KEY_SAMPLE_RATE) ?: outputRate
-                            outputChannels = newFormat.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: outputChannels
+                            outputChannels = (newFormat.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: outputChannels)
+                                .coerceIn(1, MAX_CHANNELS)
+                            outputEncoding = newFormat.intOrNull(MediaFormat.KEY_PCM_ENCODING) ?: outputEncoding
+                            if (!isSupportedEncoding(outputEncoding)) {
+                                Log.w(TAG, "Unsupported decoded PCM encoding: $outputEncoding")
+                                return null
+                            }
                         }
                         MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
                         else -> if (outputIndex >= 0) {
-                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                                outputDone = true
-                            }
-                            if (bufferInfo.size > 0) {
+                            val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (isEos) outputDone = true
+                            if (bufferInfo.size > 0 && bufferInfo.offset >= 0) {
                                 if (!sawFirstSample) {
-                                    actualStartSeconds = bufferInfo.presentationTimeUs / 1_000_000.0
+                                    actualStartSeconds = max(0L, bufferInfo.presentationTimeUs) / 1_000_000.0
                                     sawFirstSample = true
                                 }
                                 codec.getOutputBuffer(outputIndex)?.let { output ->
-                                    onBuffer(output, bufferInfo, outputChannels, outputRate)
+                                    if (bufferInfo.offset + bufferInfo.size <= output.capacity()) {
+                                        onBuffer(output, bufferInfo, outputChannels, outputRate, outputEncoding)
+                                    }
                                 }
                                 if (bufferInfo.presentationTimeUs > endUs) outputDone = true
                             }
                             codec.releaseOutputBuffer(outputIndex, false)
+                            if (abort()) return null
                         }
                     }
+                }
+
+                if (progressed || outputProgressed) {
+                    stallCycles = 0
+                } else if (++stallCycles >= MAX_STALL_CYCLES) {
+                    Log.w(TAG, "Decode stalled for $stallCycles cycles (inputDone=$inputDone); aborting")
+                    return null
                 }
             }
 
             if (!sawFirstSample || outputRate <= 0) return null
             return outputRate.toDouble() to actualStartSeconds
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Region decode failed", error)
             return null
         } finally {
@@ -288,29 +432,99 @@ object AudioDecoder {
         }
     }
 
-    /** Downmixes one 16-bit PCM output buffer to mono float in [-1, 1]. */
-    private fun toMono(buffer: ByteBuffer, info: MediaCodec.BufferInfo, channels: Int): FloatArray {
+    private fun isSupportedEncoding(encoding: Int): Boolean = when (encoding) {
+        AudioFormat.ENCODING_PCM_16BIT,
+        AudioFormat.ENCODING_PCM_FLOAT,
+        AudioFormat.ENCODING_PCM_8BIT,
+        ENCODING_PCM_24BIT_PACKED,
+        ENCODING_PCM_32BIT -> true
+        else -> false
+    }
+
+    private fun bytesPerSample(encoding: Int): Int = when (encoding) {
+        AudioFormat.ENCODING_PCM_8BIT -> 1
+        AudioFormat.ENCODING_PCM_16BIT -> 2
+        ENCODING_PCM_24BIT_PACKED -> 3
+        AudioFormat.ENCODING_PCM_FLOAT, ENCODING_PCM_32BIT -> 4
+        else -> 0
+    }
+
+    /** Downmixes one linear-PCM output buffer to mono float in [-1, 1], or null if unsupported. */
+    private fun toMono(
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+        channels: Int,
+        encoding: Int,
+    ): FloatArray? {
+        val bps = bytesPerSample(encoding)
+        if (bps <= 0) return null
         val safeChannels = max(1, channels)
-        val shorts = buffer.duplicate().apply {
+        val bytesPerFrame = bps * safeChannels
+        val frames = info.size / bytesPerFrame
+        if (frames <= 0) return EMPTY_FLOATS
+
+        val view = buffer.duplicate().apply {
             order(ByteOrder.LITTLE_ENDIAN)
             position(info.offset)
-            limit(info.offset + info.size)
-        }.asShortBuffer()
-        val frames = shorts.remaining() / safeChannels
+            limit(info.offset + frames * bytesPerFrame)
+        }
         val mono = FloatArray(frames)
-        val frame = ShortArray(safeChannels)
-        for (index in 0 until frames) {
-            shorts.get(frame, 0, safeChannels)
-            var sum = 0
-            for (value in frame) sum += value
-            mono[index] = (sum / safeChannels.toFloat()) / 32768f
+        val invChannels = 1f / safeChannels
+        when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val shorts = view.asShortBuffer()
+                val scale = invChannels / 32768f
+                for (index in 0 until frames) {
+                    var sum = 0
+                    for (c in 0 until safeChannels) sum += shorts.get()
+                    mono[index] = sum * scale
+                }
+            }
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val floats = view.asFloatBuffer()
+                for (index in 0 until frames) {
+                    var sum = 0f
+                    for (c in 0 until safeChannels) {
+                        val s = floats.get()
+                        if (s.isFinite()) sum += s
+                    }
+                    mono[index] = (sum * invChannels).coerceIn(-1f, 1f)
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                val scale = invChannels / 128f
+                for (index in 0 until frames) {
+                    var sum = 0
+                    for (c in 0 until safeChannels) sum += (view.get().toInt() and 0xFF) - 128
+                    mono[index] = sum * scale
+                }
+            }
+            ENCODING_PCM_24BIT_PACKED -> {
+                val scale = invChannels / 8_388_608f
+                for (index in 0 until frames) {
+                    var sum = 0L
+                    for (c in 0 until safeChannels) sum += readSigned24(view)
+                    mono[index] = sum * scale
+                }
+            }
+            ENCODING_PCM_32BIT -> {
+                val ints = view.asIntBuffer()
+                val scale = invChannels / 2_147_483_648.0
+                for (index in 0 until frames) {
+                    var sum = 0L
+                    for (c in 0 until safeChannels) sum += ints.get()
+                    mono[index] = (sum * scale).toFloat()
+                }
+            }
+            else -> return null
         }
         return mono
     }
 
     /**
-     * Splits one 16-bit PCM output buffer into planar left/right float in
-     * [-1, 1], appending each to its own accumulator.
+     * Splits one linear-PCM output buffer into planar left/right float in
+     * [-1, 1], appending each to its own accumulator. Returns the frame count
+     * appended, or -1 if the encoding is unsupported.
      *
      * A mono source is widened by giving both sides the same samples, and
      * anything above two channels keeps only the first two: the model's input
@@ -322,27 +536,96 @@ object AudioDecoder {
         buffer: ByteBuffer,
         info: MediaCodec.BufferInfo,
         channels: Int,
+        encoding: Int,
         left: MutableList<FloatArray>,
         right: MutableList<FloatArray>,
-    ) {
+    ): Int {
+        val bps = bytesPerSample(encoding)
+        if (bps <= 0) return -1
         val safeChannels = max(1, channels)
-        val shorts = buffer.duplicate().apply {
+        val bytesPerFrame = bps * safeChannels
+        val frames = info.size / bytesPerFrame
+        if (frames <= 0) return 0
+
+        val view = buffer.duplicate().apply {
             order(ByteOrder.LITTLE_ENDIAN)
             position(info.offset)
-            limit(info.offset + info.size)
-        }.asShortBuffer()
-        val frames = shorts.remaining() / safeChannels
+            limit(info.offset + frames * bytesPerFrame)
+        }
         val leftChunk = FloatArray(frames)
         val rightChunk = FloatArray(frames)
-        val frame = ShortArray(safeChannels)
-        for (index in 0 until frames) {
-            shorts.get(frame, 0, safeChannels)
-            leftChunk[index] = frame[0] / 32768f
-            rightChunk[index] = (if (safeChannels > 1) frame[1] else frame[0]) / 32768f
+        val extraChannels = safeChannels - 2
+
+        when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val shorts = view.asShortBuffer()
+                for (index in 0 until frames) {
+                    val l = shorts.get() / 32768f
+                    val r = if (safeChannels > 1) shorts.get() / 32768f else l
+                    for (c in 0 until extraChannels) shorts.get()
+                    leftChunk[index] = l
+                    rightChunk[index] = r
+                }
+            }
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val floats = view.asFloatBuffer()
+                for (index in 0 until frames) {
+                    val rawL = floats.get()
+                    val l = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
+                    val r = if (safeChannels > 1) {
+                        val rawR = floats.get()
+                        if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
+                    } else {
+                        l
+                    }
+                    for (c in 0 until extraChannels) floats.get()
+                    leftChunk[index] = l
+                    rightChunk[index] = r
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                for (index in 0 until frames) {
+                    val l = ((view.get().toInt() and 0xFF) - 128) / 128f
+                    val r = if (safeChannels > 1) ((view.get().toInt() and 0xFF) - 128) / 128f else l
+                    if (extraChannels > 0) view.position(view.position() + extraChannels)
+                    leftChunk[index] = l
+                    rightChunk[index] = r
+                }
+            }
+            ENCODING_PCM_24BIT_PACKED -> {
+                for (index in 0 until frames) {
+                    val l = readSigned24(view) / 8_388_608f
+                    val r = if (safeChannels > 1) readSigned24(view) / 8_388_608f else l
+                    if (extraChannels > 0) view.position(view.position() + extraChannels * 3)
+                    leftChunk[index] = l
+                    rightChunk[index] = r
+                }
+            }
+            ENCODING_PCM_32BIT -> {
+                val ints = view.asIntBuffer()
+                for (index in 0 until frames) {
+                    val l = (ints.get() / 2_147_483_648.0).toFloat()
+                    val r = if (safeChannels > 1) (ints.get() / 2_147_483_648.0).toFloat() else l
+                    for (c in 0 until extraChannels) ints.get()
+                    leftChunk[index] = l
+                    rightChunk[index] = r
+                }
+            }
+            else -> return -1
         }
         left += leftChunk
         right += rightChunk
+        return frames
     }
+
+    private fun readSigned24(buffer: ByteBuffer): Int {
+        val b0 = buffer.get().toInt() and 0xFF
+        val b1 = buffer.get().toInt() and 0xFF
+        val b2 = buffer.get().toInt() // sign-extended MSB
+        return (b2 shl 16) or (b1 shl 8) or b0
+    }
+
+    private val EMPTY_FLOATS = FloatArray(0)
 
     private fun MediaFormat.intOrNull(key: String): Int? = if (containsKey(key)) getInteger(key) else null
 }

@@ -445,7 +445,7 @@ object GoogleDriveBackupManager {
         withContext(Dispatchers.IO) {
             _isSyncing.value = true
             try {
-                val payload = Backup.exportPayload().getOrElse { error ->
+                val payload = Backup.exportPayload(context).getOrElse { error ->
                     return@withContext DriveActionResult.Failure(error.message ?: "Could not prepare backup")
                 }
                 val action = runWithDriveToken(context) { token ->
@@ -505,7 +505,7 @@ object GoogleDriveBackupManager {
                         }
                         response.body?.string() ?: error("Backup file was empty")
                     }
-                    Backup.importJson(bodyText).getOrThrow()
+                    Backup.importJson(bodyText, context).getOrThrow()
                 }
                 if (action is DriveActionResult.Success) {
                     val summary = action.data

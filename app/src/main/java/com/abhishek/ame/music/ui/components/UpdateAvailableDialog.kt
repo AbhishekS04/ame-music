@@ -1,53 +1,75 @@
 package com.abhishek.ame.music.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material3.Icon
-import androidx.compose.ui.text.style.TextDecoration
-import com.abhishek.ame.music.BuildConfig
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-// import com.halilibo.richtext.markdown.Markdown
-// import com.halilibo.richtext.ui.RichTextStyle
-// import com.halilibo.richtext.ui.material3.RichText
+import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.R
 import com.abhishek.ame.music.data.AppUpdateChecker
 import com.abhishek.ame.music.data.settings.AppSettings
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** UIAlertController's own metrics: fixed narrow width, 14pt corner, 44pt rows. */
 internal val ALERT_WIDTH = 270.dp
@@ -62,9 +84,7 @@ internal val ACTION_HEIGHT = 44.dp
 internal val SCRIM_COLOR = Color.Black.copy(alpha = 0.28f)
 
 private val DOWNLOAD_ROW_HEIGHT = 4.dp
-
-/** How much of the card's height the release notes are allowed to fill before scrolling. */
-private val NOTES_MAX_HEIGHT = 220.dp
+private val DialogCutEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
 /**
  * Once-per-launch nudge that a newer build is on GitHub Releases — the top
@@ -102,9 +122,21 @@ fun UpdateAvailableDialog(
     val state by AppUpdateChecker.download.collectAsStateWithLifecycle()
     val shape = RoundedCornerShape(ALERT_CORNER)
 
+    val entranceProgress = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        entranceProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.78f,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
+            .graphicsLayer { alpha = entranceProgress.value.coerceIn(0f, 1f) }
             .background(SCRIM_COLOR)
             // Tapping the scrim reads the same as Remind Me Later — nothing
             // about this update is mandatory, so backing out of it should be as
@@ -120,6 +152,13 @@ fun UpdateAvailableDialog(
         Column(
             modifier = Modifier
                 .width(ALERT_WIDTH)
+                .graphicsLayer {
+                    val p = entranceProgress.value
+                    val s = 0.92f + (0.08f * p)
+                    scaleX = s
+                    scaleY = s
+                    alpha = p.coerceIn(0f, 1f)
+                }
                 .clip(shape)
                 .then(
                     if (reduceDynamicBlur) {
@@ -155,114 +194,325 @@ fun UpdateAvailableDialog(
                     textAlign = TextAlign.Center,
                 )
 
-                // Old version (strikethrough) -> New version transition
-                Row(
+                // Subtle horizontal strikethrough cut -> arrow -> shining new version
+                DialogVersionCutTransition(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    newVersion = version,
                     modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                )
+
+                AnimatedContent(
+                    targetState = state,
+                    contentKey = { it::class },
+                    transitionSpec = {
+                        fadeIn(tween(200)).togetherWith(fadeOut(tween(140)))
+                    },
+                    label = "dialogBodyText",
+                ) { currentState ->
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
+                        text = when (currentState) {
+                            is AppUpdateChecker.DownloadState.Downloading ->
+                                stringResource(R.string.update_downloading_body, version)
+                            is AppUpdateChecker.DownloadState.Ready ->
+                                stringResource(R.string.update_ready_body, version)
+                            is AppUpdateChecker.DownloadState.Failed ->
+                                stringResource(R.string.update_failed_body, version)
+                            else ->
+                                stringResource(R.string.update_available_body, version)
+                        },
+                        modifier = Modifier.padding(top = 2.dp),
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 13.sp,
-                            textDecoration = TextDecoration.LineThrough,
-                            fontWeight = FontWeight.Medium,
+                            lineHeight = 17.sp,
                         ),
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = null,
-                        modifier = Modifier.size(13.dp),
-                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "v$version",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                        textAlign = TextAlign.Center,
                     )
                 }
-
-                Text(
-                    text = when (state) {
-                        is AppUpdateChecker.DownloadState.Downloading ->
-                            stringResource(R.string.update_downloading_body, version)
-                        is AppUpdateChecker.DownloadState.Ready ->
-                            stringResource(R.string.update_ready_body, version)
-                        is AppUpdateChecker.DownloadState.Failed ->
-                            stringResource(R.string.update_failed_body, version)
-                        else ->
-                            stringResource(R.string.update_available_body, version)
-                    },
-                    modifier = Modifier.padding(top = 2.dp),
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 13.sp,
-                        lineHeight = 17.sp,
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
-                    textAlign = TextAlign.Center,
-                )
 
                 // The download's progress, drawn as a thin fill across a
                 // hairline track — same weight as [AlertRule], so it reads as
                 // part of the card rather than a widget bolted onto it.
                 val downloading = state as? AppUpdateChecker.DownloadState.Downloading
-                if (downloading != null || state is AppUpdateChecker.DownloadState.Failed) {
-                    Box(
-                        Modifier
-                            .padding(top = 12.dp)
-                            .fillMaxWidth()
-                            .height(DOWNLOAD_ROW_HEIGHT)
-                            .clip(RoundedCornerShape(DOWNLOAD_ROW_HEIGHT / 2))
-                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
-                    ) {
-                        if (downloading != null && downloading.fraction > 0f) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(downloading.fraction)
-                                    .height(DOWNLOAD_ROW_HEIGHT)
-                                    .clip(RoundedCornerShape(DOWNLOAD_ROW_HEIGHT / 2))
-                                    .background(MaterialTheme.colorScheme.primary),
+                val failed = state as? AppUpdateChecker.DownloadState.Failed
+                AnimatedVisibility(
+                    visible = downloading != null || failed != null,
+                    enter = expandVertically(tween(220)) + fadeIn(tween(200)),
+                    exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        val animatedFraction by animateFloatAsState(
+                            targetValue = (downloading?.fraction ?: 0f).coerceIn(0f, 1f),
+                            animationSpec = tween(durationMillis = 180, easing = LinearOutSlowInEasing),
+                            label = "dialogDownloadFraction",
+                        )
+                        DialogProgressTrack(
+                            fraction = animatedFraction,
+                            isDownloading = downloading != null,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+
+                        if (failed != null) {
+                            Text(
+                                text = failed.message,
+                                modifier = Modifier.padding(top = 6.dp),
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                color = MaterialTheme.colorScheme.error,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
                 }
-                if (state is AppUpdateChecker.DownloadState.Failed) {
-                    Text(
-                        text = (state as AppUpdateChecker.DownloadState.Failed).message,
-                        modifier = Modifier.padding(top = 6.dp),
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center,
-                    )
-                }
             }
 
             AlertRule()
-            when (state) {
-                is AppUpdateChecker.DownloadState.Downloading -> {
-                    AlertAction(label = stringResource(R.string.cancel), emphasised = false, onClick = onCancelDownload)
-                }
-                is AppUpdateChecker.DownloadState.Ready -> {
-                    AlertAction(label = stringResource(R.string.install_now), emphasised = true, onClick = onInstall)
-                    AlertRule()
-                    AlertAction(label = stringResource(R.string.later), emphasised = false, onClick = onDismiss)
-                }
-                is AppUpdateChecker.DownloadState.Failed -> {
-                    AlertAction(label = stringResource(R.string.try_again), emphasised = true, onClick = onDownload)
-                    AlertRule()
-                    AlertAction(label = stringResource(R.string.open_releases_page), emphasised = false, onClick = onOpenReleasePage)
-                }
-                else -> {
-                    AlertAction(label = stringResource(R.string.download_now), emphasised = true, onClick = onDownload)
-                    AlertRule()
-                    AlertAction(label = stringResource(R.string.remind_me_later), emphasised = false, onClick = onDismiss)
+            AnimatedContent(
+                targetState = state,
+                contentKey = { it::class },
+                transitionSpec = {
+                    fadeIn(tween(180)).togetherWith(fadeOut(tween(130)))
+                },
+                label = "dialogActions",
+            ) { currentState ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    when (currentState) {
+                        is AppUpdateChecker.DownloadState.Downloading -> {
+                            AlertAction(
+                                label = stringResource(R.string.cancel),
+                                emphasised = false,
+                                onClick = onCancelDownload,
+                            )
+                        }
+                        is AppUpdateChecker.DownloadState.Ready -> {
+                            AlertAction(
+                                label = stringResource(R.string.install_now),
+                                emphasised = true,
+                                onClick = onInstall,
+                            )
+                            AlertRule()
+                            AlertAction(
+                                label = stringResource(R.string.later),
+                                emphasised = false,
+                                onClick = onDismiss,
+                            )
+                        }
+                        is AppUpdateChecker.DownloadState.Failed -> {
+                            AlertAction(
+                                label = stringResource(R.string.try_again),
+                                emphasised = true,
+                                onClick = onDownload,
+                            )
+                            AlertRule()
+                            AlertAction(
+                                label = stringResource(R.string.open_releases_page),
+                                emphasised = false,
+                                onClick = onOpenReleasePage,
+                            )
+                        }
+                        else -> {
+                            AlertAction(
+                                label = stringResource(R.string.download_now),
+                                emphasised = true,
+                                onClick = onDownload,
+                            )
+                            AlertRule()
+                            AlertAction(
+                                label = stringResource(R.string.remind_me_later),
+                                emphasised = false,
+                                onClick = onDismiss,
+                            )
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DialogVersionCutTransition(
+    currentVersion: String,
+    newVersion: String,
+    modifier: Modifier = Modifier,
+) {
+    val cutProgress = remember { Animatable(0f) }
+    val arrowProgress = remember { Animatable(0f) }
+    val newVersionProgress = remember { Animatable(0f) }
+    val shineProgress = remember { Animatable(-1f) }
+
+    LaunchedEffect(newVersion) {
+        cutProgress.snapTo(0f)
+        arrowProgress.snapTo(0f)
+        newVersionProgress.snapTo(0f)
+        shineProgress.snapTo(-1f)
+
+        delay(140L) // Let the alert card settle slightly before the cut begins
+        launch {
+            cutProgress.animateTo(1f, tween(durationMillis = 300, easing = DialogCutEase))
+        }
+        delay(140L)
+        launch {
+            arrowProgress.animateTo(1f, tween(durationMillis = 240, easing = FastOutSlowInEasing))
+        }
+        delay(50L)
+        launch {
+            newVersionProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+        delay(200L)
+        shineProgress.snapTo(-0.45f)
+        shineProgress.animateTo(1.55f, tween(durationMillis = 680, easing = FastOutSlowInEasing))
+        shineProgress.snapTo(2f)
+    }
+
+    val mutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+    val primaryColor = MaterialTheme.colorScheme.primary
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "v$currentVersion",
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = mutedColor,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.drawWithContent {
+                drawContent()
+                val p = cutProgress.value
+                if (p > 0.001f) {
+                    val y = size.height * 0.54f
+                    val endX = size.width * p
+                    drawLine(
+                        color = mutedColor.copy(alpha = 0.85f),
+                        start = Offset(0f, y),
+                        end = Offset(endX, y),
+                        strokeWidth = 1.25.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
+            },
+        )
+        Spacer(Modifier.width(8.dp))
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+            contentDescription = null,
+            modifier = Modifier
+                .size(13.dp)
+                .graphicsLayer {
+                    val a = arrowProgress.value
+                    alpha = a
+                    translationX = (1f - a) * -4.dp.toPx()
+                },
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "v$newVersion",
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = primaryColor,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .graphicsLayer {
+                    val p = newVersionProgress.value
+                    alpha = p.coerceIn(0f, 1f)
+                    translationX = (1f - p) * 8.dp.toPx()
+                    val s = 0.92f + (0.08f * p)
+                    scaleX = s
+                    scaleY = s
+                    if (shineProgress.value in -0.45f..1.55f) {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
+                }
+                .drawWithContent {
+                    drawContent()
+                    val sweep = shineProgress.value
+                    if (sweep in -0.45f..1.55f) {
+                        val cx = size.width * sweep
+                        val halfBand = (size.width * 0.36f).coerceAtLeast(16.dp.toPx())
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.White.copy(alpha = 0.82f),
+                                    Color.Transparent,
+                                ),
+                                start = Offset(cx - halfBand, 0f),
+                                end = Offset(cx + halfBand, size.height),
+                            ),
+                            blendMode = BlendMode.SrcAtop,
+                        )
+                    }
+                },
+        )
+    }
+}
+
+@Composable
+private fun DialogProgressTrack(
+    fraction: Float,
+    isDownloading: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val shimmerX = if (isDownloading) {
+        val infinite = rememberInfiniteTransition(label = "dialogBarShimmer")
+        infinite.animateFloat(
+            initialValue = -0.35f,
+            targetValue = 1.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "dialogBarShimmerX",
+        ).value
+    } else {
+        -1f
+    }
+
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(DOWNLOAD_ROW_HEIGHT)
+            .clip(RoundedCornerShape(DOWNLOAD_ROW_HEIGHT / 2))
+            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)),
+    ) {
+        if (isDownloading && fraction > 0.001f) {
+            Box(
+                Modifier
+                    .fillMaxWidth(fraction.coerceIn(0.01f, 1f))
+                    .height(DOWNLOAD_ROW_HEIGHT)
+                    .clip(RoundedCornerShape(DOWNLOAD_ROW_HEIGHT / 2))
+                    .background(MaterialTheme.colorScheme.primary)
+                    .drawWithContent {
+                        drawContent()
+                        val cx = size.width * shimmerX
+                        val band = (size.width * 0.35f).coerceAtLeast(20.dp.toPx())
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.White.copy(alpha = 0.45f),
+                                    Color.Transparent,
+                                ),
+                                start = Offset(cx - band, 0f),
+                                end = Offset(cx + band, 0f),
+                            ),
+                        )
+                    },
+            )
         }
     }
 }

@@ -147,6 +147,8 @@ class PrecisionAudioSink(
     private var loopGenerating = false
     private var loopNextFrame = 0L
     private var loopNextUs = 0L
+    private var loopBaseFrame = 0L
+    private var loopBaseUs = C.TIME_UNSET
 
     /** Outgoing: the renderer has been fed at least once (its decks keep state from then on). */
     private var loopRendering = false
@@ -162,10 +164,13 @@ class PrecisionAudioSink(
      */
     private var delegateOffsetUs = 0L
 
-    private val loopScratch = FloatArray(AudioBlock.DEFAULT_CAPACITY_FRAMES * 2)
+    private var loopScratch = FloatArray(DEFAULT_CAPACITY_FRAMES * 2)
 
     override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
         val format = audioSinkConfig.format
+        val prevPrecision = isPrecisionActive
+        val prevSampleRate = configuredSampleRate
+        val prevChannels = audioBlock.channelCount
         activeFormat = format
 
         if (shouldActivatePrecision(format)) {
@@ -208,6 +213,9 @@ class PrecisionAudioSink(
 
                 try {
                     delegate.configure(delegateConfig)
+                    if (prevPrecision && (prevSampleRate != sampleRate || prevChannels != channelCount)) {
+                        loopInterrupted()
+                    }
                     inputPcmEncoding = encoding
                     targetOutputEncoding = targetEncoding
                     isPrecisionActive = true
@@ -234,6 +242,9 @@ class PrecisionAudioSink(
                                 .setMediaPeriodId(audioSinkConfig.mediaPeriodId)
                                 .build()
                             delegate.configure(fallbackPcm16Config)
+                            if (prevPrecision && (prevSampleRate != sampleRate || prevChannels != channelCount)) {
+                                loopInterrupted()
+                            }
                             inputPcmEncoding = encoding
                             targetOutputEncoding = PcmEncoding.PCM_16BIT
                             isPrecisionActive = true
@@ -264,6 +275,7 @@ class PrecisionAudioSink(
         // or offload bitstream reaches here, in which case nothing of ours is
         // altering samples — but nothing of ours can vouch for them either, and
         // no DSP stage can run on a stream that was never decoded to PCM.
+        loopInterrupted()
         isPrecisionActive = false
         inputPcmEncoding = null
         targetOutputEncoding = null
@@ -353,6 +365,7 @@ class PrecisionAudioSink(
                 val shift = port.pendingShift.get()
                 if (shift != 0L && canShift(inArm, presentationTimeUs)) {
                     if (shift > 0) {
+                        if (configuredSampleRate <= 0) break
                         val drop = minOf(shift, (inputBuffer.remaining() / bytesPerFrame).toLong())
                         inputBuffer.position(inputBuffer.position() + (drop * bytesPerFrame).toInt())
                         framesEmittedForInput += drop
@@ -432,7 +445,7 @@ class PrecisionAudioSink(
             framesEmittedForInput += decodedFrames
 
             if (blockTimeUs != C.TIME_UNSET) pendingPresentationTimeUs = blockTimeUs + delegateOffsetUs
-            if (inArm != null && blockTimeUs != C.TIME_UNSET) {
+            if (inArm != null && blockTimeUs != C.TIME_UNSET && configuredSampleRate > 0) {
                 loop.processedUs = blockTimeUs - loop.streamOffsetUs +
                     Util.sampleCountToDurationUs(decodedFrames.toLong(), configuredSampleRate)
             }
@@ -440,7 +453,13 @@ class PrecisionAudioSink(
                 // From here the mix is what plays: the rest of the song's input
                 // stays where it is, and the renderer's blocks follow on.
                 loopGenerating = true
-                loopNextUs = blockTimeUs + Util.sampleCountToDurationUs(decodedFrames.toLong(), configuredSampleRate)
+                loopBaseFrame = loopNextFrame
+                loopBaseUs = if (blockTimeUs != C.TIME_UNSET && configuredSampleRate > 0) {
+                    blockTimeUs + Util.sampleCountToDurationUs(decodedFrames.toLong(), configuredSampleRate)
+                } else {
+                    C.TIME_UNSET
+                }
+                loopNextUs = loopBaseUs
                 loop.tookOver = true
             }
 
@@ -501,7 +520,7 @@ class PrecisionAudioSink(
         val position = delegatePosition - delegateOffsetUs
         val processed = processedEndUs
         if (processed != C.TIME_UNSET) {
-            dspChain.transition.leadUs = (processed - position).coerceAtLeast(0L)
+            dspChain.transition.leadUs = (processed - position).coerceIn(0L, MAX_LEAD_US)
         }
         val port = loop
         if (port.outArm != null || port.inArm != null) {
@@ -521,10 +540,19 @@ class PrecisionAudioSink(
 
     /** A new arm (or a disarm): whatever the sink was doing for the last one is dropped. */
     private fun adoptLoopGeneration(port: LoopMixPort) {
+        val wasGenerating = loopGenerating
         loopGeneration = port.generation
         loopGenerating = false
         loopRendering = false
         loopInStarted = false
+        loopBaseFrame = 0L
+        loopBaseUs = C.TIME_UNSET
+        if (wasGenerating && port.outArm == null) {
+            outputByteBuffer.clear()
+            outputByteBuffer.flip()
+            pendingPresentationTimeUs = C.TIME_UNSET
+            pendingAccessUnitCount = 0
+        }
         port.tookOver = false
         port.interrupted = false
         port.resetSplice()
@@ -536,7 +564,11 @@ class PrecisionAudioSink(
      * song's own audio over to it. True once the block reaches frame 0.
      */
     private fun spliceLoop(arm: LoopMixPort.OutArm, blockUs: Long, frames: Int): Boolean {
-        if (blockUs == C.TIME_UNSET || frames <= 0 || audioBlock.channelCount != 2) return false
+        if (blockUs == C.TIME_UNSET || frames <= 0) return false
+        if (audioBlock.channelCount != 2 || configuredSampleRate <= 0 || configuredSampleRate != arm.sampleRate || !arm.renderer.isValid) {
+            loop.interrupted = true
+            return false
+        }
         val trackUs = blockUs - loop.streamOffsetUs
         val start = Math.round((trackUs - arm.takeoverUs) * arm.sampleRate / 1_000_000.0)
         val end = start + frames
@@ -546,9 +578,12 @@ class PrecisionAudioSink(
             loop.interrupted = true
             return false
         }
+        if (loopScratch.size < frames * 2) {
+            loopScratch = FloatArray(frames * 2)
+        }
         loopRendering = true
         arm.renderer.render(start, loopScratch, 0, frames)
-        val handover = (HANDOVER_SECONDS * arm.sampleRate).toLong()
+        val handover = (HANDOVER_SECONDS * arm.sampleRate).toLong().coerceAtLeast(1L)
         val samples = audioBlock.samples
         val port = loop
         val capture = LoopMixPort.SPLICE_CAPTURE
@@ -579,6 +614,11 @@ class PrecisionAudioSink(
      * never consumed again (false, always), so the renderer keeps coming back.
      */
     private fun generateLoop(arm: LoopMixPort.OutArm, outEncoding: PcmEncoding): Boolean {
+        if (audioBlock.channelCount != 2 || configuredSampleRate <= 0 || configuredSampleRate != arm.sampleRate || !arm.renderer.isValid) {
+            loop.interrupted = true
+            loopGenerating = false
+            return false
+        }
         if (outputByteBuffer.hasRemaining()) {
             val consumed = delegate.handleBuffer(outputByteBuffer, pendingPresentationTimeUs, 0)
             if (!consumed || outputByteBuffer.hasRemaining()) return false
@@ -587,14 +627,24 @@ class PrecisionAudioSink(
             val frames = minOf(GENERATED_FRAMES, audioBlock.capacityFrames)
             audioBlock.reset(frames)
             arm.renderer.render(loopNextFrame, audioBlock.samples, 0, frames)
+            val blockUs = if (loopBaseUs != C.TIME_UNSET) {
+                loopBaseUs + Util.sampleCountToDurationUs(loopNextFrame - loopBaseFrame, configuredSampleRate)
+            } else {
+                loopNextUs
+            }
             loopNextFrame += frames
+            loopNextUs = if (loopBaseUs != C.TIME_UNSET) {
+                loopBaseUs + Util.sampleCountToDurationUs(loopNextFrame - loopBaseFrame, configuredSampleRate)
+            } else {
+                C.TIME_UNSET
+            }
             dspChain.process(audioBlock)
             outputByteBuffer.clear()
             PcmBoundary.encode(sourceBlock = audioBlock, encoding = outEncoding, outputBuffer = outputByteBuffer)
             outputByteBuffer.flip()
-            val blockUs = loopNextUs
-            loopNextUs += Util.sampleCountToDurationUs(frames.toLong(), configuredSampleRate)
-            processedEndUs = loopNextUs
+            if (loopNextUs != C.TIME_UNSET) {
+                processedEndUs = loopNextUs
+            }
             pendingPresentationTimeUs = blockUs
             pendingAccessUnitCount = 0
             val consumed = delegate.handleBuffer(outputByteBuffer, blockUs, 0)
@@ -606,8 +656,9 @@ class PrecisionAudioSink(
     /** The incoming side: nothing heard before the handover, then 25 ms up to full. */
     private fun silenceUntilHandover(arm: LoopMixPort.InArm, blockUs: Long, frames: Int) {
         if (blockUs == C.TIME_UNSET || frames <= 0) return
-        loopInStarted = true
         val rate = configuredSampleRate
+        if (rate <= 0) return
+        loopInStarted = true
         val start = blockUs - loop.streamOffsetUs
         val handoverFrames = HANDOVER_SECONDS * rate
         // Frames from the handover to this block's start (negative: still before it).
@@ -637,6 +688,7 @@ class PrecisionAudioSink(
 
     /** [frames] of silence, timed as the next frames on the delegate's clock. */
     private fun writeSilence(frames: Int, trackBlockUs: Long, outEncoding: PcmEncoding): Boolean {
+        if (frames <= 0 || configuredSampleRate <= 0 || trackBlockUs == C.TIME_UNSET) return false
         if (outputByteBuffer.hasRemaining()) {
             val consumed = delegate.handleBuffer(outputByteBuffer, pendingPresentationTimeUs, 0)
             if (!consumed || outputByteBuffer.hasRemaining()) return false
@@ -694,6 +746,7 @@ class PrecisionAudioSink(
         targetOutputEncoding = null
         activeFormat = null
         configuredSampleRate = 0
+        publishLoopFormat(0, 0, false)
         if (isAudible()) {
             AudioOutputStatus.publishOutputExactness(exact = false, detail = null)
             AudioOutputStatus.publishDsp(
@@ -719,6 +772,8 @@ class PrecisionAudioSink(
         loopGenerating = false
         loopRendering = false
         loopInStarted = false
+        loopBaseFrame = 0L
+        loopBaseUs = C.TIME_UNSET
         delegateOffsetUs = 0L
     }
 
@@ -851,6 +906,9 @@ class PrecisionAudioSink(
             audioBlock.reset(0)
         }
 
+        if (loopScratch.size < audioBlock.capacityFrames * 2) {
+            loopScratch = FloatArray(audioBlock.capacityFrames * 2)
+        }
         val requiredCapacity = audioBlock.capacityFrames * channelCount * PcmEncoding.PCM_FLOAT.bytesPerSample
         if (outputByteBuffer.capacity() < requiredCapacity) {
             outputByteBuffer = ByteBuffer.allocateDirect(requiredCapacity).order(ByteOrder.nativeOrder())
@@ -943,6 +1001,9 @@ class PrecisionAudioSink(
 
         /** An alignment shift stops this far (processed) before the incoming player's handover. */
         private const val SHIFT_MARGIN_US = 300_000L
+
+        /** Upper bound on reported DSP buffer lead so a clock glitch cannot snap filter sweeps to 100%. */
+        private const val MAX_LEAD_US = 6_000_000L
 
         /**
          * Widest channel layout the precision path will take on. Eight covers

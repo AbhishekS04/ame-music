@@ -20,14 +20,11 @@
  */
 
 // JNI bridge to the mel front end.
-//
-// Kept as thin as a bridge can be: it copies the sample array in, calls
-// ComputeBeatSpectrogram, and hands back a flat float[]. No policy, no
-// buffering, no threading -- all of that belongs on the Kotlin side where it
-// can be cancelled and tested.
 
 #include <jni.h>
 
+#include <cmath>
+#include <new>
 #include <vector>
 
 #include "analyzer/mel_spectrogram.h"
@@ -35,9 +32,6 @@
 
 extern "C" {
 
-// Converts mono float PCM to the model's rate. Separate from nativeCompute
-// because the caller decodes at whatever rate the container carries and only
-// then knows what conversion is needed.
 JNIEXPORT jfloatArray JNICALL
 Java_com_abhishek_ame_music_playback_smart_MelSpectrogram_nativeResample(
     JNIEnv* env,
@@ -45,58 +39,77 @@ Java_com_abhishek_ame_music_playback_smart_MelSpectrogram_nativeResample(
     jfloatArray samples,
     jdouble input_rate,
     jdouble output_rate) {
+  if (samples == nullptr || !std::isfinite(input_rate) || !std::isfinite(output_rate) ||
+      input_rate <= 0.0 || output_rate <= 0.0) {
+    return env->NewFloatArray(0);
+  }
   const jsize count = env->GetArrayLength(samples);
-  std::vector<float> input(static_cast<size_t>(count));
-  if (count > 0) {
+  if (count <= 0) {
+    return env->NewFloatArray(0);
+  }
+
+  try {
+    std::vector<float> input(static_cast<size_t>(count));
     env->GetFloatArrayRegion(samples, 0, count, input.data());
-  }
+    if (env->ExceptionCheck()) {
+      return nullptr;
+    }
 
-  const std::vector<float> resampled =
-      ame::smart::Resample(input, input_rate, output_rate);
+    const std::vector<float> resampled =
+        ame::smart::Resample(input, input_rate, output_rate);
 
-  const jsize produced = static_cast<jsize>(resampled.size());
-  jfloatArray result = env->NewFloatArray(produced);
-  if (result == nullptr) {
-    return nullptr;
+    const jsize produced = static_cast<jsize>(resampled.size());
+    jfloatArray result = env->NewFloatArray(produced);
+    if (result == nullptr) {
+      return nullptr;
+    }
+    if (produced > 0) {
+      env->SetFloatArrayRegion(result, 0, produced, resampled.data());
+    }
+    return result;
+  } catch (const std::bad_alloc&) {
+    return env->NewFloatArray(0);
   }
-  if (produced > 0) {
-    env->SetFloatArrayRegion(result, 0, produced, resampled.data());
-  }
-  return result;
 }
 
-// Returns the flattened [frames][kBeatSpectrogramMels] spectrogram, or an
-// empty array when the front end declined the input (wrong rate, or shorter
-// than one padded frame). The caller derives the frame count by dividing, so
-// no second return value is needed.
 JNIEXPORT jfloatArray JNICALL
 Java_com_abhishek_ame_music_playback_smart_MelSpectrogram_nativeCompute(
     JNIEnv* env,
     jclass /* clazz */,
     jfloatArray samples,
     jdouble sample_rate) {
+  if (samples == nullptr || !std::isfinite(sample_rate) || sample_rate <= 0.0) {
+    return env->NewFloatArray(0);
+  }
   const jsize count = env->GetArrayLength(samples);
-  std::vector<float> input(static_cast<size_t>(count));
-  if (count > 0) {
+  if (count <= 0) {
+    return env->NewFloatArray(0);
+  }
+
+  try {
+    std::vector<float> input(static_cast<size_t>(count));
     env->GetFloatArrayRegion(samples, 0, count, input.data());
-  }
+    if (env->ExceptionCheck()) {
+      return nullptr;
+    }
 
-  const ame::smart::BeatSpectrogram spectrogram =
-      ame::smart::ComputeBeatSpectrogram(input, sample_rate);
+    const ame::smart::BeatSpectrogram spectrogram =
+        ame::smart::ComputeBeatSpectrogram(input, sample_rate);
 
-  const jsize produced = static_cast<jsize>(spectrogram.values.size());
-  jfloatArray result = env->NewFloatArray(produced);
-  if (result == nullptr) {
-    return nullptr;  // OOM; the exception is already pending.
+    const jsize produced = static_cast<jsize>(spectrogram.values.size());
+    jfloatArray result = env->NewFloatArray(produced);
+    if (result == nullptr) {
+      return nullptr;  // OOM; Java exception is already pending.
+    }
+    if (produced > 0) {
+      env->SetFloatArrayRegion(result, 0, produced, spectrogram.values.data());
+    }
+    return result;
+  } catch (const std::bad_alloc&) {
+    return env->NewFloatArray(0);
   }
-  if (produced > 0) {
-    env->SetFloatArrayRegion(result, 0, produced, spectrogram.values.data());
-  }
-  return result;
 }
 
-// The mel band count is part of the model contract rather than a choice, so
-// it is read from the header instead of being duplicated in Kotlin.
 JNIEXPORT jint JNICALL
 Java_com_abhishek_ame_music_playback_smart_MelSpectrogram_nativeMelCount(
     JNIEnv* /* env */,
