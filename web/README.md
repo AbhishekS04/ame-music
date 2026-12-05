@@ -5,7 +5,8 @@ The web player and its companion browser extension. The plan, and the decisions 
 | Package | What it is |
 |---|---|
 | `app/` | The site: Vite, React 19, TypeScript, React Router, TanStack Query, Zustand, Tailwind CSS v4 |
-| `extension/` | Manifest V3 extension for Chromium and Firefox, built with WXT |
+| `extension/` | Manifest V3 extension for Chromium and Firefox, built with WXT (optional when `VITE_PROXY_URL` is set) |
+| `worker/` | Serverless Cloudflare Worker proxy (`/api/proxy/yt`, `/api/proxy/media`, `/api/proxy/http`) |
 | `shared/` | The page ↔ extension bridge contract and client, used by both |
 | `docs/` | `apple-music-dom.md` (the design measurements), `kira-notes.md` (how the reference YouTube web client plays), `youtube-playback.md`, `youtube-signin.md`, `queue-and-player.md`, `lyrics.md`, `spotify-and-discord.md` |
 | `fixtures/` | Real captured responses for parser tests (see its README) |
@@ -64,6 +65,19 @@ Then open `http://localhost:5173/extension`. It shows "Installed", with the vers
 | `VITE_EXTENSION_ID_CHROMIUM` | app (`app/.env.local`) | The pinned dev id. Set it for a store-built extension |
 | `VITE_ANDROID_APP_URL` | app | The GitHub releases page |
 | `VITE_PARTY_SERVER_URL` | app (`app/.env.local`, Vercel env) | None. The Listen Together server; `vite build` fails without it |
+| `VITE_PROXY_URL` | app (`app/.env.local`, Vercel env) | `VITE_PARTY_SERVER_URL`. Backend or Cloudflare Worker proxy URL for extensionless mode |
+
+## Serverless Proxy (Cloudflare Worker)
+
+To run the proxy on Cloudflare Workers instead of the Go backend:
+
+```bash
+cd web/worker
+npx wrangler dev     # local test at http://127.0.0.1:8787
+npx wrangler deploy  # deploys to https://ame-proxy.<subdomain>.workers.dev
+```
+
+Then set `VITE_PROXY_URL=https://ame-proxy.<subdomain>.workers.dev` in `web/app/.env.local` (or Vercel environment variables).
 
 ## Deploy (Vercel)
 

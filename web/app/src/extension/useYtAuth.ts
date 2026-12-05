@@ -2,6 +2,7 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import type { DetectedExtension, YtAuthState } from '@ame/shared/bridge';
 import { queryClient } from '@/lib/queryClient';
+import { getYtSessionCookie, hasProxy, setYtSessionCookie } from './transport';
 import { extensionQueryKey, useExtension } from './useExtension';
 
 /**
@@ -15,6 +16,20 @@ import { extensionQueryKey, useExtension } from './useExtension';
 export const ytAuthQueryKey = ['yt', 'auth'] as const;
 
 const SIGNED_OUT: YtAuthState = { browserSignedIn: false, connected: true, signedIn: false, accounts: [], active: null, problem: null };
+
+function proxyAuthState(): YtAuthState {
+  const hasCookie = Boolean(getYtSessionCookie());
+  if (!hasCookie) return SIGNED_OUT;
+  const active = { id: 'proxy', name: 'YouTube Music (Session)', handle: null, avatarUrl: null, brand: false, authUser: '0' };
+  return {
+    browserSignedIn: true,
+    connected: true,
+    signedIn: true,
+    accounts: [{ authUser: '0', name: 'YouTube Music (Session)', email: null, avatarUrl: null, channels: [active] }],
+    active,
+    problem: null,
+  };
+}
 
 function detected(): DetectedExtension | null {
   return queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey) ?? null;
@@ -72,7 +87,11 @@ function adopt(state: YtAuthState): void {
 
 async function readAuth(refresh: boolean): Promise<YtAuthState> {
   const extension = detected();
-  if (!extension || !supportsAuth(extension)) return SIGNED_OUT;
+  if (!extension || !supportsAuth(extension)) {
+    const state = hasProxy() ? proxyAuthState() : SIGNED_OUT;
+    adopt(state);
+    return state;
+  }
   const state = await extension.bridge.call('yt.authState', { refresh }, { timeoutMs: 20_000 });
   adopt(state);
   return state;
@@ -108,7 +127,10 @@ export function useYtAuth(): YtAuthStatus {
   }, [present, enabled]);
 
   if (extension.state === 'checking' || (enabled && query.isPending)) return { state: 'checking' };
-  if (!enabled) return { state: 'unavailable' };
+  if (!enabled) {
+    if (hasProxy()) return { state: 'ready', auth: proxyAuthState() };
+    return { state: 'unavailable' };
+  }
   return { state: 'ready', auth: query.data ?? SIGNED_OUT };
 }
 
@@ -134,8 +156,22 @@ export function useSetConnected() {
   return useMutation({
     mutationFn: async (connected: boolean) => {
       const extension = detected();
-      if (!extension) throw new Error('The extension is not installed');
+      if (!extension) {
+        if (!connected) setYtSessionCookie(null);
+        return proxyAuthState();
+      }
       return extension.bridge.call('yt.setConnected', { connected });
+    },
+    onSuccess: adopt,
+  });
+}
+
+/** Save or clear a YouTube cookie string for extensionless signed-in requests. */
+export function useSetProxyYtCookie() {
+  return useMutation({
+    mutationFn: async (cookie: string | null) => {
+      setYtSessionCookie(cookie);
+      return proxyAuthState();
     },
     onSuccess: adopt,
   });

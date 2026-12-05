@@ -10,6 +10,7 @@ import { createPlaylist } from '@/data/music/api';
 import { useSignedIn } from '@/data/music/queries';
 import type { HeaderInfo } from '@/data/music/types';
 import { useSpotifyPlaylistInfo, useSpotifyRows } from '@/data/spotify/queries';
+import { hasProxy } from '@/extension/transport';
 import { useExtension } from '@/extension/useExtension';
 import { useSpotifySignedIn } from '@/extension/useSpotifyAuth';
 import { useArtworkColor } from '@/lib/artworkColor';
@@ -31,7 +32,7 @@ export default function SpotifyPlaylistPage() {
   const rows = useSpotifyRows(id);
   usePageTint(useArtworkColor(info.data?.imageUrl));
 
-  if (extension.state === 'missing') return <NeedsExtension what="your Spotify playlists" />;
+  if (extension.state === 'missing' && !hasProxy()) return <NeedsExtension what="your Spotify playlists" />;
   if (!signedIn) return <EmptyState title="Sign in to Spotify" detail="Open Spotify in the sidebar to connect your account." />;
   if (rows.status === 'error' && !rows.rows.length) return <LoadError error={rows.error} onRetry={rows.retry} />;
   if (!info.data || (rows.status === 'loading' && !rows.rows.length)) return <PlaylistSkeleton />;

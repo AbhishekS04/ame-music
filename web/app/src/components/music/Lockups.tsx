@@ -11,9 +11,9 @@ const isPlayable = (item: MusicItem) => item.kind === 'song' || item.kind === 'v
 
 /* Lockups (report §2). */
 const lockup = 'flex min-w-0 flex-col';
-const caption = 'mt-2 flex min-w-0 flex-col gap-px';
-const title = 'flex min-w-0 items-center type-callout [&>:first-child]:truncate';
-const subtitle = 'truncate type-callout text-secondary';
+const caption = 'mt-2.5 flex min-w-0 flex-col gap-0.5';
+const title = 'flex min-w-0 items-center type-title-medium tracking-[0.05px] [&>:first-child]:truncate';
+const subtitle = 'truncate type-body-medium tracking-[0.3px] text-secondary';
 const overlayLink = 'absolute inset-0 z-1 rounded-[inherit]';
 
 /** Artist names as links where YouTube links them, else the given subtitle. */
@@ -68,15 +68,12 @@ function LockupArtwork({ item, width, aspect }: { item: MusicItem; width: number
       ) : (
         <button className={overlayLink} aria-label={`Play ${item.title}`} onClick={() => playTrack(item)} />
       )}
-      {/* Hover scrim and platter (report §2: --lockupHoverBGColor, opacity .1s ease-in). */}
-      <div className="pointer-events-none absolute inset-0 z-2 rounded-[inherit] bg-lockup-hover opacity-0 transition-opacity duration-100 ease-in group-focus-visible/art:opacity-100 group-hover/art:opacity-100">{isPlayable(item) && <PlayPlatter item={item} />}</div>
-      {/* The track menu (report §14) for playable items: top-right, the
-          platter's counterpart in the same glass, revealed with the scrim
-          and held visible while its menu is open. */}
+      {/* Hover scrim and platter */}
+      <div className="pointer-events-none absolute inset-0 z-2 rounded-[inherit] bg-lockup-hover opacity-0 transition-opacity duration-150 ease-out group-focus-visible/art:opacity-100 group-hover/art:opacity-100">{isPlayable(item) && <PlayPlatter item={item} />}</div>
       {isPlayable(item) && (
         <TrackMenu
           track={toTrack(item)}
-          className="absolute top-2 right-2 z-3 grid size-7 place-items-center rounded-full bg-thin-material text-white opacity-0 transition-opacity duration-100 ease-in [backdrop-filter:saturate(180%)_blur(60px)] group-hover/art:opacity-100 focus-visible:opacity-100 hover:bg-key-bg data-open:opacity-100"
+          className="absolute top-2 right-2 z-3 grid size-7 place-items-center rounded-full bg-thin-material text-white opacity-0 transition-opacity duration-150 ease-out [backdrop-filter:saturate(180%)_blur(60px)] group-hover/art:opacity-100 focus-visible:opacity-100 hover:bg-key-bg data-open:opacity-100"
         />
       )}
     </div>
@@ -134,39 +131,35 @@ export function CircleLockup({ item, width = 160 }: { item: MusicItem; width?: n
   );
 }
 
-/** A song row inside a shelf (report §2, track lockup): 40px art, title, byline. */
+/** Mobile CompactTrackRow (HomeScreen.kt): 48px art (rounded-7px), titleMedium + bodyMedium. */
 export function TrackLockup({ item, onPlay }: { item: MusicItem; onPlay?: () => void }) {
   const play = onPlay ?? (() => playTrack(item));
   return (
-    // 52px art column (40 + 12 gap), content, menu; 55px tall.
-    <div className="group/track grid h-[55px] grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-3 py-[7.5px] pr-3.5 pl-0">
-      <button className="group/art relative w-10 rounded-artwork-sm" aria-label={`Play ${item.title}`} onClick={play}>
-        <Artwork src={item.thumbnail} displayWidth={40} radius="var(--radius-artwork-small)" />
+    <div className="group/track grid h-[60px] grid-cols-[48px_minmax(0,1fr)_auto] items-center gap-x-3 py-1 pr-2 pl-0">
+      <button className="group/art relative w-12 rounded-[7px]" aria-label={`Play ${item.title}`} onClick={play}>
+        <Artwork src={item.thumbnail} displayWidth={48} radius="7px" />
         <span
-          className="absolute inset-0 grid place-items-center rounded-[inherit] bg-lockup-hover text-white opacity-0 transition-opacity duration-100 ease-in group-hover/track:opacity-100 group-focus-visible/art:opacity-100"
+          className="absolute inset-0 grid place-items-center rounded-[inherit] bg-lockup-hover text-white opacity-0 transition-opacity duration-150 ease-out group-hover/track:opacity-100 group-focus-visible/art:opacity-100"
           aria-hidden="true"
         >
           <PlayIcon size={16} />
         </span>
       </button>
-      <div className="flex min-w-0 flex-col gap-px px-1">
-        <div className="flex min-w-0 items-center type-body">
+      <div className="flex min-w-0 flex-col gap-0.5 px-0.5">
+        <div className="flex min-w-0 items-center type-title-medium tracking-[0.05px]">
           <button className="min-w-0 truncate text-left" onClick={play}>
             {item.title}
           </button>
           {item.explicit && <ExplicitBadge />}
         </div>
-        <div className="truncate type-callout text-secondary">
+        <div className="truncate type-body-medium tracking-[0.3px] text-secondary">
           <Byline item={item} />
         </div>
       </div>
-      {/* The track row's ⋯ (report §14), at the card's end: revealed on hover
-          or focus, and held visible while its menu is open. The space is
-          always reserved so the title doesn't jump when it appears. */}
       {isPlayable(item) && (
         <TrackMenu
           track={toTrack(item)}
-          className="grid size-7 place-items-center rounded-full text-key opacity-0 transition-opacity duration-100 ease-in group-hover/track:opacity-100 focus-visible:opacity-100 hover:bg-quinary data-open:opacity-100"
+          className="grid size-8 place-items-center rounded-full text-secondary opacity-70 transition-opacity duration-150 ease-out hover:bg-quinary hover:text-primary sm:opacity-0 sm:group-hover/track:opacity-100 sm:focus-visible:opacity-100 data-open:opacity-100"
         />
       )}
     </div>

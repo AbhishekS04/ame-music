@@ -1,7 +1,9 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import type { DetectedExtension, SpotifyAuthState } from '@ame/shared/bridge';
+import { invalidateWebSpotify, webSetSpDc, webSpotifyAuthState } from '@/data/spotify/webSpotify';
 import { queryClient } from '@/lib/queryClient';
+import { hasProxy } from './transport';
 import { extensionQueryKey, useExtension } from './useExtension';
 
 /**
@@ -31,7 +33,13 @@ function adopt(state: SpotifyAuthState): void {
 
 async function readAuth(refresh: boolean): Promise<SpotifyAuthState> {
   const extension = detected();
-  if (!extension || !supported(extension)) return SIGNED_OUT;
+  if (!extension || !supported(extension)) {
+    if (!hasProxy()) return SIGNED_OUT;
+    if (refresh) invalidateWebSpotify();
+    const state = await webSpotifyAuthState();
+    adopt(state);
+    return state;
+  }
   const state = await extension.bridge.call('spotify.authState', { refresh }, { timeoutMs: 30_000 });
   adopt(state);
   return state;
@@ -46,7 +54,7 @@ export function useSpotifyAuth(): SpotifyAuthStatus {
   const query = useQuery({
     queryKey: spotifyAuthQueryKey,
     queryFn: () => readAuth(false),
-    enabled,
+    enabled: enabled || (!present && hasProxy()),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
     retry: 1,
@@ -59,8 +67,8 @@ export function useSpotifyAuth(): SpotifyAuthStatus {
     });
   }, [present, enabled]);
 
-  if (extension.state === 'checking' || (enabled && query.isPending)) return { state: 'checking' };
-  if (!enabled) return { state: 'unavailable' };
+  if (extension.state === 'checking' || ((enabled || hasProxy()) && query.isPending)) return { state: 'checking' };
+  if (!enabled && !hasProxy()) return { state: 'unavailable' };
   return { state: 'ready', auth: query.data ?? SIGNED_OUT };
 }
 
@@ -74,9 +82,19 @@ export function useSetSpotifyConnected() {
   return useMutation({
     mutationFn: async (connected: boolean) => {
       const extension = detected();
-      if (!extension) throw new Error('The extension is not installed');
+      if (!extension) {
+        if (!connected) return webSetSpDc(null);
+        return webSpotifyAuthState();
+      }
       return extension.bridge.call('spotify.setConnected', { connected });
     },
+    onSuccess: adopt,
+  });
+}
+
+export function useSetWebSpDc() {
+  return useMutation({
+    mutationFn: (spDc: string | null) => webSetSpDc(spDc),
     onSuccess: adopt,
   });
 }

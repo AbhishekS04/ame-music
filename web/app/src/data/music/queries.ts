@@ -9,6 +9,7 @@ import {
 import { useEffect, useState } from 'react';
 import type { DetectedExtension } from '@ame/shared/bridge';
 import { extensionQueryKey, useExtension } from '@/extension/useExtension';
+import { hasProxy } from '@/extension/transport';
 import { useYtAuth, ytAuthSnapshot } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
 import {
@@ -85,12 +86,13 @@ export const playlistQuery = (id: string) =>
     staleTime: STALE,
   });
 
-/** True once the extension has answered; queries wait on it. */
+/** True once the extension has answered (or the backend proxy is configured); queries wait on it. */
 export function useYouTubeReady(): { ready: boolean; missing: boolean } {
   const extension = useExtension();
+  const proxy = hasProxy();
   return {
-    ready: extension.state === 'present' && extension.extension.info.capabilities.includes('yt'),
-    missing: extension.state === 'missing',
+    ready: (extension.state === 'present' && extension.extension.info.capabilities.includes('yt')) || proxy,
+    missing: extension.state === 'missing' && !proxy,
   };
 }
 
@@ -147,7 +149,7 @@ export function useSuggestions(input: string) {
 /** Warms the first query of a page, for links' hover/focus prefetch (prompt §3). */
 export function prefetchPageData(pathname: string): void {
   const detected = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
-  if (!detected?.info.capabilities.includes('yt')) return;
+  if (!detected?.info.capabilities.includes('yt') && !hasProxy()) return;
   const [, kind, id] = pathname.split('/');
   if (!id) {
     if (kind === 'home') void queryClient.prefetchInfiniteQuery(homeQuery());

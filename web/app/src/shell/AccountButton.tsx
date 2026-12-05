@@ -2,7 +2,8 @@ import { ArrowUpRight, ChevronsUpDown } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
 import { SkeletonBlock } from '@/components/Skeleton';
-import { useRefreshYtAuth, useSelectChannel, useSetConnected, useYtAuth } from '@/extension/useYtAuth';
+import { hasProxy, isExtensionActive } from '@/extension/transport';
+import { useRefreshYtAuth, useSelectChannel, useSetConnected, useSetProxyYtCookie, useYtAuth } from '@/extension/useYtAuth';
 
 const SIGN_IN_URL = 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https://music.youtube.com/';
 
@@ -34,6 +35,7 @@ export function AccountButton() {
   const select = useSelectChannel();
   const connect = useSetConnected();
   const refresh = useRefreshYtAuth();
+  const setProxyCookie = useSetProxyYtCookie();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const close = useCallback(() => setAnchor(null), []);
 
@@ -48,6 +50,19 @@ export function AccountButton() {
   const { auth } = status;
 
   if (!auth.browserSignedIn) {
+    if (!isExtensionActive() && hasProxy()) {
+      return (
+        <button
+          className={pill}
+          onClick={() => {
+            const cookie = window.prompt('Paste your music.youtube.com Cookie header (must include SAPISID):');
+            if (cookie?.trim()) setProxyCookie.mutate(cookie.trim());
+          }}
+        >
+          Sign In
+        </button>
+      );
+    }
     return (
       <a className={pill} href={SIGN_IN_URL} target="_blank" rel="noreferrer">
         Sign In

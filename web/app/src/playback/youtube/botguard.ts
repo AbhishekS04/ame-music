@@ -14,6 +14,7 @@ import type { BotGuardClient } from 'bgutils-js/botguard';
 import type { IBotguardClientSideBgChallenge, WebPoSignalOutput } from 'bgutils-js/shared-types';
 import type { WebPoMinter } from 'bgutils-js/webpo';
 import { getBridge } from '@/extension/bridge';
+import { hasProxy, proxyYtUrl } from '@/extension/transport';
 import { timed, trackLog } from '../trackLog';
 
 const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
@@ -54,11 +55,14 @@ class BotguardService {
       'x-user-agent': 'grpc-web-javascript/0.1',
     };
 
-    const challengeResponse = await fetch(buildURL('Create', true), {
+    const bridge = getBridge();
+    const createUrl = buildURL('Create', true);
+    const challengeResponse = await fetch(!bridge && hasProxy() ? proxyYtUrl(createUrl) : createUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify([REQUEST_KEY]),
     });
+    if (!challengeResponse.ok) throw new Error(`Create answered ${challengeResponse.status}`);
     const challenge = parseChallengeData(await challengeResponse.json());
     if (!challenge) throw new Error('BotGuard returned no challenge');
     this.challenge = challenge;
@@ -81,16 +85,30 @@ class BotguardService {
 
     const webPoSignalOutput: WebPoSignalOutput = [];
     const botguardResponse = await this.client.snapshot({ webPoSignalOutput });
-    const bridge = getBridge();
-    if (!bridge) throw new Error('BotGuard needs the extension to request an integrity token');
-    const integrityResponse = await bridge.call('yt.fetch', {
-      url: buildURL('GenerateIT', true),
-      method: 'POST',
-      headers,
-      body: JSON.stringify([REQUEST_KEY, botguardResponse]),
-    });
-    if (integrityResponse.status !== 200) throw new Error(`GenerateIT answered ${integrityResponse.status}`);
-    const [integrityToken, ttlSeconds] = JSON.parse(integrityResponse.body) as [string?, number?];
+    const generateUrl = buildURL('GenerateIT', true);
+    const generateBody = JSON.stringify([REQUEST_KEY, botguardResponse]);
+    let integrityRaw: string;
+    if (bridge) {
+      const integrityResponse = await bridge.call('yt.fetch', {
+        url: generateUrl,
+        method: 'POST',
+        headers,
+        body: generateBody,
+      });
+      if (integrityResponse.status !== 200) throw new Error(`GenerateIT answered ${integrityResponse.status}`);
+      integrityRaw = integrityResponse.body;
+    } else if (hasProxy()) {
+      const integrityResponse = await fetch(proxyYtUrl(generateUrl), {
+        method: 'POST',
+        headers,
+        body: generateBody,
+      });
+      if (!integrityResponse.ok) throw new Error(`GenerateIT answered ${integrityResponse.status}`);
+      integrityRaw = await integrityResponse.text();
+    } else {
+      throw new Error('BotGuard needs the extension or backend proxy to request an integrity token');
+    }
+    const [integrityToken, ttlSeconds] = JSON.parse(integrityRaw) as [string?, number?];
     if (!integrityToken) throw new Error(`No integrity token (interpreter ${challenge.interpreterHash})`);
 
     this.minter = await WebPoMinter.create({ integrityToken }, webPoSignalOutput);

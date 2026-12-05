@@ -17,6 +17,7 @@ import {
   type ResolvedPlayer,
 } from './resolver';
 import { ShakaPlayerAdapter } from './ShakaPlayerAdapter';
+import { registerMediaProxyFilter } from './shakaHelpers';
 
 /** What the engine knows about the track it loaded. */
 export interface LoadedTrack {
@@ -140,6 +141,7 @@ export class YouTubeEngine {
       },
     });
     await player.attach(this.audio);
+    registerMediaProxyFilter(player);
     player.addEventListener('error', (event) => this.onShakaError((event as unknown as { detail: shaka.util.Error }).detail));
     this.player = player;
     return player;
@@ -235,7 +237,7 @@ export class YouTubeEngine {
     const mode = direct ? 'direct' : 'SABR';
 
     await timed(`${client} ${mode} load`, videoId, () =>
-      player.load(`data:application/dash+xml;base64,${btoa(manifest)}`, startSec, 'application/dash+xml'),
+      player.load(`data:application/dash+xml;base64,${encodeBase64Utf8(manifest)}`, startSec, 'application/dash+xml'),
     );
     this.checkCurrent(generation);
     const selected = this.selectAudio(player);
@@ -495,6 +497,13 @@ function isRefusal(error: shaka.util.Error): boolean {
   if (error.code === shaka.util.Error.Code.BAD_HTTP_STATUS && (status === 401 || status === 403)) return true;
   // The adapter's "Server streaming error": stream protection status 3, a token is required.
   return error.code === shaka.util.Error.Code.HTTP_ERROR && error.data?.[0] === 'Server streaming error';
+}
+
+function encodeBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+  return btoa(binary);
 }
 
 function describe(error: unknown): string {

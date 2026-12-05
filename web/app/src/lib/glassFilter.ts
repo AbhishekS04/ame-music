@@ -1,15 +1,11 @@
 /*
- * SVG displacement-map liquid glass.
- *
- * Ported from the MIT-licensed technique used by kucukkanat/liquid-glass and
- * rdev/liquid-glass-react: a PNG whose red channel encodes horizontal
- * displacement and green channel vertical displacement (128 = neutral), fed
- * to three feDisplacementMap passes at slightly different scales. Applied as
- * backdrop-filter: url(#id) it refracts the live DOM in Chromium; other
- * browsers fall back to the frosted backdrop-filter in global.css.
- *
- * We generate the map from a rounded-box signed distance field, so the bevel
- * points inward along the surface normal exactly as it does on the phone.
+ * SVG displacement-map liquid glass, ported directly from the AGSL shaders in
+ * LIQUID_GLASS_COMPONENT.md (`Shaders.kt`):
+ *   1. Saturation (`feColorMatrix type="saturate"`)
+ *   2. Gaussian blur (`feGaussianBlur`) BEFORE refraction so lens edges stay crisp
+ *   3. Rounded-rect SDF lens refraction using `circleMap(1 - -sd / refractionHeight)`
+ *      with `gradRadius = min(radius * 1.5, halfW, halfH)` and optional `depthEffect`
+ *   4. Optional 3-channel RGB chromatic dispersion
  */
 
 export interface DisplacementOptions {
@@ -17,6 +13,7 @@ export interface DisplacementOptions {
   height: number;
   radius: number;
   bevelDepth: number;
+  depthEffect?: boolean;
   dpr?: number;
 }
 
@@ -28,10 +25,25 @@ function sdRoundedBox(px: number, py: number, halfW: number, halfH: number, r: n
   return inside + outside - r;
 }
 
-/** Ken Perlin's smootherstep: 6t⁵ − 15t⁴ + 10t³. */
-function smootherstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
-  return t * t * t * (t * (t * 6 - 15) + 10);
+function gradSdRoundedBox(px: number, py: number, halfW: number, halfH: number, r: number): [number, number] {
+  const qx = Math.abs(px) - halfW + r;
+  const qy = Math.abs(py) - halfH + r;
+  const sx = px >= 0 ? 1 : -1;
+  const sy = py >= 0 ? 1 : -1;
+  if (qx >= 0 || qy >= 0) {
+    const cx = Math.max(qx, 0);
+    const cy = Math.max(qy, 0);
+    const len = Math.hypot(cx, cy) || 1;
+    return [(sx * cx) / len, (sy * cy) / len];
+  }
+  const gradX = qy <= qx ? 1 : 0;
+  return [sx * gradX, sy * (1 - gradX)];
+}
+
+/** Exact AGSL `circleMap(x) = 1.0 - sqrt(1.0 - x * x)` from `Shaders.kt`. */
+function circleMap(x: number): number {
+  const clamped = Math.min(1, Math.max(0, x));
+  return 1 - Math.sqrt(1 - clamped * clamped);
 }
 
 /** RGBA bytes of the displacement map; pure, so it is cheap to unit-test. */
@@ -46,29 +58,32 @@ export function computeDisplacementData(options: DisplacementOptions): {
   const halfW = width / 2;
   const halfH = height / 2;
   const radius = Math.min(options.radius * dpr, halfW, halfH);
+  const gradRadius = Math.min(radius * 1.5, halfW, halfH);
   const bevel = Math.max(1, options.bevelDepth * dpr);
+  const depth = options.depthEffect ? 1 : 0;
   const data = new Uint8ClampedArray(new ArrayBuffer(width * height * 4));
-  const EPS = 1;
 
   for (let y = 0; y < height; y += 1) {
     const py = y - halfH + 0.5;
     for (let x = 0; x < width; x += 1) {
       const px = x - halfW + 0.5;
       const i = (y * width + x) << 2;
-      const d = sdRoundedBox(px, py, halfW, halfH, radius);
+      const sd = sdRoundedBox(px, py, halfW, halfH, radius);
       let nx = 0;
       let ny = 0;
-      if (d <= 0 && d >= -bevel) {
-        const magnitude = smootherstep(-bevel, 0, d);
-        const gx =
-          sdRoundedBox(px + EPS, py, halfW, halfH, radius) -
-          sdRoundedBox(px - EPS, py, halfW, halfH, radius);
-        const gy =
-          sdRoundedBox(px, py + EPS, halfW, halfH, radius) -
-          sdRoundedBox(px, py - EPS, halfW, halfH, radius);
-        const length = Math.hypot(gx, gy) || 1;
-        nx = (-gx / length) * magnitude;
-        ny = (-gy / length) * magnitude;
+      if (sd <= 0 && -sd < bevel) {
+        const magnitude = circleMap(1 - -sd / bevel);
+        const [gx, gy] = gradSdRoundedBox(px, py, halfW, halfH, gradRadius);
+        let dx = gx;
+        let dy = gy;
+        if (depth > 0) {
+          const cLen = Math.hypot(px, py) || 1;
+          dx += depth * (px / cLen);
+          dy += depth * (py / cLen);
+        }
+        const dLen = Math.hypot(dx, dy) || 1;
+        nx = (-dx / dLen) * magnitude;
+        ny = (-dy / dLen) * magnitude;
       }
       data[i] = 128 + Math.max(-1, Math.min(1, nx)) * 127;
       data[i + 1] = 128 + Math.max(-1, Math.min(1, ny)) * 127;
@@ -100,33 +115,49 @@ export interface GlassFilterOptions {
   scale: number;
   /** Per-channel spread, px (the chromatic fringe). */
   aberration: number;
-  /** Frosting blur after refraction, px. */
+  /** Frosting blur before refraction, px. */
   frost: number;
+  /** Backdrop saturation multiplier (1 + 0.5 * vibrancy). */
+  saturation?: number;
 }
 
-/** The inner `<filter>` markup; three per-channel displacement passes. */
+/**
+ * The inner `<filter>` markup matching Android's exact effect chain:
+ *   saturate -> gaussian blur -> lens refraction (single pass or RGB dispersion).
+ */
 export function buildFilterMarkup(options: GlassFilterOptions): string {
-  const { id, mapUrl, width, height, scale, aberration, frost } = options;
+  const { id, mapUrl, width, height, scale, aberration, frost, saturation = 1 } = options;
   const sR = scale + aberration;
   const sG = scale;
-  const sB = scale - aberration;
-  const pad = Math.ceil(sR + 4);
+  const sB = Math.max(0, scale - aberration);
+  const pad = Math.ceil(sR + frost * 2 + 4);
   const px = ((pad / Math.max(1, width)) * 100).toFixed(3);
   const py = ((pad / Math.max(1, height)) * 100).toFixed(3);
   const w = (100 + 2 * Number(px)).toFixed(3);
   const h = (100 + 2 * Number(py)).toFixed(3);
 
-  return `<filter id="${id}" color-interpolation-filters="sRGB" x="-${px}%" y="-${py}%" width="${w}%" height="${h}%">
+  const preSteps = `<feColorMatrix in="SourceGraphic" type="saturate" values="${saturation.toFixed(3)}" result="sat"/>
+    <feGaussianBlur in="sat" stdDeviation="${Math.max(0, frost).toFixed(2)}" result="blurred"/>`;
+
+  if (aberration <= 0.01) {
+    return `<filter id="${id}" color-interpolation-filters="sRGB" x="-${px}%" y="-${py}%" width="${w}%" height="${h}%">
+    ${preSteps}
     <feImage href="${mapUrl}" x="0" y="0" width="${width}" height="${height}" result="map" preserveAspectRatio="none"/>
-    <feDisplacementMap in="SourceGraphic" in2="map" scale="${sR}" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="red"/>
-    <feDisplacementMap in="SourceGraphic" in2="map" scale="${sG}" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+    <feDisplacementMap in="blurred" in2="map" scale="${sG.toFixed(2)}" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>`;
+  }
+
+  return `<filter id="${id}" color-interpolation-filters="sRGB" x="-${px}%" y="-${py}%" width="${w}%" height="${h}%">
+    ${preSteps}
+    <feImage href="${mapUrl}" x="0" y="0" width="${width}" height="${height}" result="map" preserveAspectRatio="none"/>
+    <feDisplacementMap in="blurred" in2="map" scale="${sR.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 0" result="red"/>
+    <feDisplacementMap in="blurred" in2="map" scale="${sG.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
     <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="green"/>
-    <feDisplacementMap in="SourceGraphic" in2="map" scale="${sB}" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
-    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="blue"/>
-    <feBlend in="red" in2="green" mode="screen" result="rg"/>
-    <feBlend in="rg" in2="blue" mode="screen" result="rgb"/>
-    <feGaussianBlur in="rgb" stdDeviation="${Math.max(0, frost)}"/>
+    <feDisplacementMap in="blurred" in2="map" scale="${sB.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 0" result="blue"/>
+    <feComposite in="red" in2="green" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rg"/>
+    <feComposite in="rg" in2="blue" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>
   </filter>`;
 }
 

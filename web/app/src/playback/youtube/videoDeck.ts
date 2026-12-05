@@ -2,6 +2,7 @@ import shaka from 'shaka-player/dist/shaka-player.compiled';
 import { getVideoElement, qualityLabel, setVideoQuality, useVideo, type VideoQuality } from '@/state/video';
 import { trackLog } from '../trackLog';
 import type { YouTubeEngine } from './engine';
+import { registerMediaProxyFilter } from './shakaHelpers';
 
 /**
  * A music video's picture, as Apple Music plays one: a second Shaka player,
@@ -59,6 +60,7 @@ async function ensurePlayer(): Promise<shaka.Player> {
     },
   });
   await created.attach(getVideoElement());
+  registerMediaProxyFilter(created);
   created.addEventListener('error', (event) => {
     const error = (event as unknown as { detail: shaka.util.Error }).detail;
     trackLog.d(`video: Shaka error ${error.code} (severity ${error.severity})`, loaded);

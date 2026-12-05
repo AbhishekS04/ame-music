@@ -12,7 +12,7 @@ import { TrackMenu } from './TrackMenu';
 
 type Variant = 'album' | 'playlist';
 
-const ROW_HEIGHT: Record<Variant, number> = { album: 46, playlist: 54 };
+const ROW_HEIGHT: Record<Variant, number> = { album: 56, playlist: 60 };
 /** Below this, plain rows: an album or a short playlist gains nothing from virtualizing. */
 const VIRTUALIZE_FROM = 80;
 
@@ -53,8 +53,8 @@ const row = [
 ].join(' ');
 
 const rowVariant: Record<Variant, string> = {
-  album: 'h-[46px] grid-cols-[minmax(0,1fr)_auto] rounded-row',
-  playlist: `h-[54px] ${playlistColumns} rounded-[12px] max-md:grid-cols-[minmax(0,1fr)_auto]`,
+  album: 'h-[56px] grid-cols-[minmax(0,1fr)_auto] rounded-row',
+  playlist: `h-[60px] ${playlistColumns} rounded-[12px] max-md:grid-cols-[minmax(0,1fr)_auto]`,
 };
 
 function Artists({ artists }: { artists: ArtistRef[] }) {
@@ -108,11 +108,11 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
       title={unavailable === 'matching' ? 'Looking for this on YouTube Music…' : unavailable === 'missing' ? 'Not found on YouTube Music' : undefined}
       onDoubleClick={onPlay}
     >
-      <div className={`${cell} gap-3`}>
-        <div className={`relative grid w-10 shrink-0 place-items-center${variant === 'playlist' ? ' ms-[7px]' : ''}`}>
+      <div className={`${cell} gap-3.5`}>
+        <div className={`relative grid shrink-0 place-items-center ${variant === 'playlist' ? 'w-[52px] ms-[4px]' : 'w-6'}`}>
           {variant === 'playlist' ? (
             <>
-              <Artwork src={track.thumbnail ?? fallbackArtwork ?? null} displayWidth={40} radius="var(--radius-artwork-small)" />
+              <Artwork src={track.thumbnail ?? fallbackArtwork ?? null} displayWidth={52} radius="8px" />
               {current && (
                 // The playing row's marker: a still play glyph over the artwork (or where the number was).
                 <span
@@ -146,14 +146,14 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
           </button>
         </div>
         <div
-          className={`flex min-w-0 flex-col ${dimmed} group-data-[unavailable=matching]/row:animate-matching motion-reduce:group-data-[unavailable=matching]/row:animate-none`}
+          className={`flex min-w-0 flex-col gap-0.5 ${dimmed} group-data-[unavailable=matching]/row:animate-matching motion-reduce:group-data-[unavailable=matching]/row:animate-none`}
         >
           <div className="flex min-w-0 items-center">
-            <span className="truncate type-body text-primary">{track.title}</span>
+            <span className="truncate type-title-medium tracking-[0.05px] text-primary">{track.title}</span>
             {track.explicit && <ExplicitBadge />}
           </div>
           {variant === 'album' && track.artists.length > 0 && (
-            <div className="truncate type-callout">
+            <div className="truncate type-body-medium tracking-[0.3px] text-secondary">
               <Artists artists={track.artists} />
             </div>
           )}

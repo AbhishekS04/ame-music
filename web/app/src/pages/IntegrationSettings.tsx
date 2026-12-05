@@ -2,6 +2,7 @@ import type { DiscordPresenceOptions } from '@ame/shared/bridge';
 import { APPLE_ORIGINS, useAppleAccess } from '@/data/apple/artistArt';
 import { useAppleSettings } from '@/data/apple/motionArt';
 import { useHostAccess } from '@/extension/useHostAccess';
+import { hasProxy, isExtensionActive } from '@/extension/transport';
 import { LYRIC_EXTENSION_ORIGINS } from '@/lyrics/http';
 import { useSpotifySettings } from '@/data/spotify/canvas';
 import {
@@ -10,12 +11,14 @@ import {
   useDiscordDisconnect,
   useDiscordEnabled,
   useDiscordOptions,
+  useSetWebDiscordToken,
   type DiscordStatus,
 } from '@/extension/useDiscord';
 import {
   openSpotifySignIn,
   useRefreshSpotifyAuth,
   useSetSpotifyConnected,
+  useSetWebSpDc,
   useSpotifyAuth,
   type SpotifyAuthStatus,
 } from '@/extension/useSpotifyAuth';
@@ -24,7 +27,10 @@ import { Select } from '@/components/Select';
 
 /** Allowed, or an Allow button that opens the extension's permission page. */
 function HostAccessValue({ access, request }: ReturnType<typeof useHostAccess>) {
-  const text = { checking: 'Checking…', unavailable: 'Needs the extension', granted: 'Allowed', needed: 'Not allowed' }[access];
+  const viaProxy = access === 'unavailable' && !isExtensionActive() && hasProxy();
+  const text = viaProxy
+    ? 'Allowed (Proxy)'
+    : { checking: 'Checking…', unavailable: 'Needs the extension', granted: 'Allowed', needed: 'Not allowed' }[access];
   return (
     <span className={settingsUi.value}>
       <span>{text}</span>
@@ -78,10 +84,21 @@ export function SpotifyIntegration() {
   const auth = useSpotifyAuth();
   const connect = useSetSpotifyConnected();
   const retry = useRefreshSpotifyAuth();
+  const setWebSpDc = useSetWebSpDc();
   if (auth.state !== 'ready') return <span className={settingsUi.value}>{spotifyText(auth)}</span>;
   const { browserSignedIn, connected, signedIn } = auth.auth;
   const action = !browserSignedIn
-    ? { label: 'Sign In', run: openSpotifySignIn }
+    ? {
+        label: 'Sign In',
+        run: () => {
+          if (isExtensionActive()) {
+            openSpotifySignIn();
+            return;
+          }
+          const spDc = window.prompt('Paste your open.spotify.com sp_dc cookie value:');
+          if (spDc?.trim()) setWebSpDc.mutate(spDc.trim());
+        },
+      }
     : !connected
       ? { label: 'Connect', run: () => connect.mutate(true) }
       : !signedIn
@@ -110,6 +127,7 @@ export function DiscordIntegration() {
   const status = useDiscord();
   const connect = useDiscordConnect();
   const disconnect = useDiscordDisconnect();
+  const setWebToken = useSetWebDiscordToken();
   const text = discordText(status);
   if (status.state !== 'ready' || !status.discord.available) return <span className={settingsUi.value}>{text}</span>;
   const connected = status.discord.connected;
@@ -118,8 +136,17 @@ export function DiscordIntegration() {
       <span title={status.discord.problem ?? undefined}>{text}</span>
       <button
         className={settingsUi.inlineButton}
-        onClick={() => (connected ? disconnect.mutate() : connect.mutate())}
-        disabled={connect.isPending || disconnect.isPending}
+        onClick={() => {
+          if (connected) {
+            disconnect.mutate();
+          } else if (isExtensionActive()) {
+            connect.mutate();
+          } else {
+            const token = window.prompt('Paste your Discord account token:');
+            if (token?.trim()) setWebToken.mutate(token.trim());
+          }
+        }}
+        disabled={connect.isPending || disconnect.isPending || setWebToken.isPending}
       >
         {connected ? 'Disconnect' : 'Connect'}
       </button>

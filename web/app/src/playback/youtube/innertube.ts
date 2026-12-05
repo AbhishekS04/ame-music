@@ -1,5 +1,13 @@
 import type { Innertube, Types } from 'youtubei.js/web';
 import { getBridge } from '@/extension/bridge';
+import {
+  getYtSessionCookie,
+  hasProxy,
+  isGooglevideoUrl,
+  isYouTubeProxyableUrl,
+  proxyMediaUrl,
+  proxyYtUrl,
+} from '@/extension/transport';
 import { ensureYtAuth, identityOf, noteMusicIdentity } from '@/extension/useYtAuth';
 import { trackLog } from '../trackLog';
 
@@ -46,6 +54,11 @@ export function getSignedInnertube(): Promise<Innertube> {
 
 /** The instance browse requests should use: signed in when the user is, anonymous otherwise. */
 export async function getMusicClient(): Promise<Innertube> {
+  if (!getBridge() && hasProxy()) {
+    const cookie = getYtSessionCookie();
+    noteMusicIdentity(cookie ? 'proxy-signed' : 'anonymous');
+    return cookie ? getSignedInnertube() : getInnertube();
+  }
   const auth = await ensureYtAuth().catch(() => null);
   // A failed auth read browses anonymously, and says so, so the answer that
   // does come later reloads what was read meanwhile (useYtAuth.adopt).
@@ -69,6 +82,32 @@ const SAFELISTED = new Set(['accept', 'accept-language', 'content-language']);
 async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : null;
   const url = new URL(request ? request.url : input.toString());
+
+  if (!getBridge() && hasProxy()) {
+    const targetUrl = url.toString();
+    if (isGooglevideoUrl(targetUrl)) {
+      return fetch(proxyMediaUrl(targetUrl), init);
+    }
+    if (isYouTubeProxyableUrl(targetUrl)) {
+      const method = init?.method ?? request?.method ?? 'GET';
+      const source = new Headers(init?.headers ?? request?.headers);
+      const headers = new Headers();
+      for (const h of ['content-type', 'accept', 'accept-language', 'x-youtube-client-name', 'x-youtube-client-version', 'x-goog-visitor-id']) {
+        const val = source.get(h);
+        if (val) headers.set(h, val);
+      }
+      let body: BodyInit | null | undefined = init?.body;
+      if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+        body = await request.text();
+      }
+      return fetch(proxyYtUrl(targetUrl), {
+        method,
+        headers,
+        body: body ?? null,
+        signal: init?.signal ?? request?.signal ?? null,
+      });
+    }
+  }
 
   if (!YOUTUBE_HOSTS.has(url.hostname) || url.pathname.startsWith('/api/jnn/')) {
     return fetch(input, init);
@@ -112,7 +151,27 @@ async function signedFetch(input: RequestInfo | URL, init?: RequestInit): Promis
   if (!isInnertubeCall(url)) return simpleRequestFetch(input, init);
 
   const bridge = getBridge();
-  if (!bridge) throw new Error('Signed-in requests need the Ame extension');
+  if (!bridge) {
+    const cookie = getYtSessionCookie();
+    if (!hasProxy() || !cookie) throw new Error('Signed-in requests need the Ame extension or imported YouTube session');
+    const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';
+    const headers = new Headers();
+    const source = new Headers(init?.headers ?? request?.headers);
+    for (const h of ['content-type', 'accept', 'accept-language', 'x-youtube-client-name', 'x-youtube-client-version', 'x-goog-visitor-id']) {
+      const val = source.get(h);
+      if (val) headers.set(h, val);
+    }
+    headers.set('X-Ame-Yt-Cookie', cookie);
+    let body = init?.body ?? undefined;
+    if (body === undefined && request && method !== 'GET') body = await request.text();
+    if (body != null && typeof body !== 'string') body = await new Response(body).text();
+    return fetch(proxyYtUrl(url.toString()), {
+      method,
+      headers,
+      body: typeof body === 'string' ? body : null,
+      signal: init?.signal ?? request?.signal ?? null,
+    });
+  }
   const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';
   const headers: Record<string, string> = {};
   new Headers(init?.headers ?? request?.headers).forEach((value, key) => (headers[key] = value));

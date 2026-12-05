@@ -181,7 +181,7 @@ export async function playerRequest(
 }
 
 /** Why a playability status is a verdict on the track rather than on the client, or null if it isn't. */
-const AGE_GATE = /confirm your age|age-restricted|inappropriate for some users|sign in to confirm/;
+const AGE_GATE = /confirm your age|age-restricted|inappropriate for some users|sign in to confirm your age/;
 
 function permanentReason(status: string | undefined, reason: string | undefined, signedIn: boolean): string | null {
   const text = (reason ?? '').toLowerCase();
@@ -189,6 +189,9 @@ function permanentReason(status: string | undefined, reason: string | undefined,
     return signedIn
       ? 'YouTube won’t serve this age-restricted track to this account. Check the account’s age is verified on YouTube.'
       : 'This track is age-restricted. Sign in to YouTube Music in this browser to play it.';
+  }
+  if (/not a bot|confirm you.?re human/.test(text)) {
+    return 'YouTube blocked this proxy IP as a bot. Install the Ame extension or sign in to YouTube Music in Settings.';
   }
   if (/country|region/.test(text)) return 'This track isn’t available in your country';
   if (/private/.test(text)) return 'This track is private';

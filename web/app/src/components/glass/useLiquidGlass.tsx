@@ -8,14 +8,17 @@ function hash(value: string): string {
   return (h >>> 0).toString(36);
 }
 
+// Constants from GlassEffect.kt
+const LENS_MAX_PX = 48;
+const LENS_MAX_SHARE = 0.45;
+const MIN_PANE_PX = 24;
+
 /**
  * Builds the displacement map + SVG filter for one glass element and returns
  * the inline `backdrop-filter` that makes Chromium refract the live page.
- * The element is measured, so each pill gets a map matched to its own shape.
  *
- * Values map straight from the phone's config: lensAmount → displacement
- * strength, lensHeight → bevel band, blurRadius → frost, vibrancy →
- * saturation, and chromatic dispersion → the per-channel spread.
+ * Matches Android's `GlassEffect.kt` 4-layer pipeline:
+ * `colorControls(saturation)` -> `blur(blurPx)` -> `lens(refractionHeight, refractionAmount, depthEffect, chromaticAberration)`.
  */
 export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: GlassConfig): {
   svg: string;
@@ -39,49 +42,68 @@ export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: Glass
   }, [ref]);
 
   const flat = config.profile === 'performance';
+  const minDim = Math.min(size.width, size.height);
+  const canLens = !flat && minDim > MIN_PANE_PX;
   const radius = Math.max(1, size.height / 2);
-  const bevel = flat ? 0 : Math.min(radius, Math.max(8, config.lensHeight * 80));
-  const scale = flat ? 0 : config.lensAmount * 130;
-  const aberration = flat || !config.chromaticAberration ? 0 : Math.max(4, config.lensAmount * 12);
-  const frost = flat ? 0 : config.blurRadius * 1.8;
-  const saturation = 1 + 0.5 * config.vibrancy;
+  const reach = minDim * LENS_MAX_SHARE;
+  const bevel = canLens ? Math.min(reach, Math.max(2, config.lensHeight * LENS_MAX_PX)) : 0;
+  const scale = canLens ? Math.min(reach * 1.5, config.lensAmount * LENS_MAX_PX * 1.6) : 0;
+  const aberration = canLens && config.chromaticAberration ? Math.max(3, config.lensAmount * 10) : 0;
+  const frost = flat ? 0 : config.blurRadius * 1.25;
+  const saturation = 1 + 0.5 * Math.min(2, Math.max(0, config.vibrancy));
 
   const mapUrl = useMemo(() => {
-    if (flat || size.width < 2 || size.height < 2) return '';
+    if (!canLens || size.width < 2 || size.height < 2) return '';
     return generateDisplacementMap({
       width: size.width,
       height: size.height,
       radius,
       bevelDepth: bevel,
-      dpr: typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1,
+      depthEffect: config.depthEffect,
+      // Downsample displacement map (matches LIQUID_GLASS_COMPONENT.md §1 resolution scaling)
+      dpr: 0.5,
     });
-  }, [flat, size.width, size.height, radius, bevel]);
+  }, [canLens, size.width, size.height, radius, bevel, config.depthEffect]);
 
   const base = useId().replace(/:/g, '');
   const filterId = useMemo(
-    () => `glass-${base}-${hash(`${size.width}x${size.height}-${radius}-${bevel}-${scale}-${aberration}-${frost}`)}`,
-    [base, size.width, size.height, radius, bevel, scale, aberration, frost],
+    () =>
+      `glass-${base}-${hash(
+        `${size.width}x${size.height}-${radius}-${bevel.toFixed(1)}-${scale.toFixed(1)}-${aberration.toFixed(1)}-${frost.toFixed(1)}-${saturation.toFixed(2)}-${config.depthEffect}`,
+      )}`,
+    [base, size.width, size.height, radius, bevel, scale, aberration, frost, saturation, config.depthEffect],
   );
 
   const svg = useMemo(() => {
     if (!mapUrl) return '';
-    return buildFilterSvg({ id: filterId, mapUrl, width: size.width, height: size.height, scale, aberration, frost });
-  }, [filterId, mapUrl, size.width, size.height, scale, aberration, frost]);
+    return buildFilterSvg({
+      id: filterId,
+      mapUrl,
+      width: size.width,
+      height: size.height,
+      scale,
+      aberration,
+      frost,
+      saturation,
+    });
+  }, [filterId, mapUrl, size.width, size.height, scale, aberration, frost, saturation]);
 
-  const backdropFilter = mapUrl ? `url(#${filterId}) saturate(${saturation.toFixed(2)})` : undefined;
+  const backdropFilter = mapUrl ? `url(#${filterId})` : undefined;
   return { svg, backdropFilter };
 }
 
-/** Moves the glossy sheen to the pointer, as the popular web glasses do. */
+/** Moves the glossy sheen to the pointer, matching InteractiveHighlight. */
 export function pointerSheen(event: ReactPointerEvent<HTMLElement>): void {
   const rect = event.currentTarget.getBoundingClientRect();
   event.currentTarget.style.setProperty('--glass-pointer-x', `${((event.clientX - rect.left) / rect.width) * 100}%`);
   event.currentTarget.style.setProperty('--glass-pointer-y', `${((event.clientY - rect.top) / rect.height) * 100}%`);
+  event.currentTarget.style.setProperty('--glass-pointer-alpha', '0.26');
 }
 
 export function resetSheen(event: ReactPointerEvent<HTMLElement>): void {
   event.currentTarget.style.setProperty('--glass-pointer-x', '18%');
   event.currentTarget.style.setProperty('--glass-pointer-y', '0%');
+  event.currentTarget.style.setProperty('--glass-pointer-alpha', '0.14');
 }
 
 /** Injects the filter markup; zero-sized and out of flow, so grids ignore it. */

@@ -1,5 +1,6 @@
 import { BridgeCallError } from '@ame/shared/bridge';
 import { getBridge } from '@/extension/bridge';
+import { hasProxy, proxyHttpUrl } from '@/extension/transport';
 
 /**
  * The providers' one way out (LyricsHttp.kt): a GET that answers with the body
@@ -74,7 +75,22 @@ export interface GetOptions {
 
 async function viaExtension(url: string, headers: Record<string, string> | undefined): Promise<string | null> {
   const bridge = getBridge();
-  if (!bridge) return null;
+  if (!bridge) {
+    if (!hasProxy()) return null;
+    try {
+      const reqHeaders: Record<string, string> = {};
+      if (headers && Object.keys(headers).length > 0) {
+        reqHeaders['X-Ame-Target-Headers'] = JSON.stringify(headers);
+      }
+      const response = await fetch(proxyHttpUrl(url), {
+        headers: reqHeaders,
+        signal: AbortSignal.timeout(EXTENSION_TIMEOUT_MS),
+      });
+      return response.ok ? await response.text() : null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const response = await bridge.call(
       'lyrics.fetch',

@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import { useSearchParams } from 'react-router';
+import { PageHeader } from '@/components/PageHeader';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { Artwork } from '@/components/music/Artwork';
 import { CategoryTiles } from '@/components/music/CategoryTiles';
@@ -38,18 +40,14 @@ function shelvesFor(results: SearchResults): Shelf[] {
   ].filter((s): s is Shelf => !!s);
 }
 
-const sectionTitle = 'mx-(--body-gutter) mt-3 type-title-2-emphasized';
-// Top Results: 3 columns, gap 20px; 118px cards with 90px artwork.
+const sectionTitle = 'mx-(--body-gutter) mt-4 type-headline-medium tracking-[-0.25px]';
 const topGrid =
-  'mx-(--body-gutter) mt-3 mb-8 grid grid-cols-3 gap-5 max-lg:grid-cols-2 max-[607px]:grid-cols-[minmax(0,1fr)] max-[607px]:gap-1';
-// The card is a relative box and the play/link layer fills it: a playable
-// item's track menu is a sibling over the card's bottom-right corner, because a
-// button can't be nested inside the card's own link or button.
-const topCard = 'group/top relative rounded-[8px] bg-quinary hover:bg-quaternary';
+  'mx-(--body-gutter) mt-3 mb-6 grid grid-cols-3 gap-3.5 max-lg:grid-cols-2 max-[607px]:grid-cols-[minmax(0,1fr)] max-[607px]:gap-2';
+const topCard = 'group/top relative rounded-[12px] bg-surface-variant transition-colors duration-150 ease-out hover:bg-quinary';
 const top =
-  'grid min-h-[118px] w-full grid-cols-[90px_minmax(0,1fr)] items-center gap-x-3.5 px-3 py-3.5 text-left';
+  'grid min-h-[96px] w-full grid-cols-[72px_minmax(0,1fr)] items-center gap-x-3.5 px-3 py-3 text-left';
 const topMenu =
-  'absolute right-2 bottom-2 z-3 grid size-7 place-items-center rounded-full text-key opacity-0 transition-opacity duration-100 ease-in group-hover/top:opacity-100 focus-visible:opacity-100 hover:bg-quinary data-open:opacity-100';
+  'absolute right-2.5 top-1/2 -translate-y-1/2 z-3 grid size-8 place-items-center rounded-full text-secondary opacity-70 transition-opacity duration-150 ease-out hover:bg-quaternary hover:text-primary sm:opacity-0 sm:group-hover/top:opacity-100 sm:focus-visible:opacity-100 data-open:opacity-100';
 const topText = 'flex min-w-0 flex-col gap-0.5';
 
 function TopResult({ item }: { item: MusicItem }) {
@@ -57,12 +55,12 @@ function TopResult({ item }: { item: MusicItem }) {
   const playable = item.kind === 'song' || item.kind === 'video';
   const body = (
     <>
-      <div className="w-[90px]">
-        <Artwork src={item.thumbnail} displayWidth={90} radius={item.kind === 'artist' ? '50%' : 'var(--radius-artwork-small)'} />
+      <div className="w-[72px]">
+        <Artwork src={item.thumbnail} displayWidth={72} radius={item.kind === 'artist' ? '50%' : '10px'} />
       </div>
       <div className={playable ? `${topText} pr-9` : topText}>
-        <span className="line-clamp-2 type-title-3">{item.title}</span>
-        <span className="truncate type-callout text-secondary">
+        <span className="line-clamp-2 type-title-large">{item.title}</span>
+        <span className="truncate type-body-medium text-secondary">
           {[KIND_LABEL[item.kind], item.kind === 'artist' ? null : item.artists.map((a) => a.name).join(', ')].filter(Boolean).join(' · ')}
         </span>
       </div>
@@ -107,18 +105,50 @@ function ResultsSkeleton() {
   );
 }
 
+type SearchFilter = 'all' | 'songs' | 'albums' | 'artists' | 'playlists' | 'videos';
+
+const FILTERS: { id: SearchFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'songs', label: 'Songs' },
+  { id: 'albums', label: 'Albums' },
+  { id: 'artists', label: 'Artists' },
+  { id: 'playlists', label: 'Playlists' },
+  { id: 'videos', label: 'Videos' },
+];
+
 function Results({ query }: { query: string }) {
   const search = useSearch(query);
+  const [filter, setFilter] = useState<SearchFilter>('all');
   if (search.isError) return <LoadError error={search.error} onRetry={() => void search.refetch()} />;
   if (!search.data) return <ResultsSkeleton />;
   const results = search.data;
-  const shelves = shelvesFor(results);
-  if (!results.top.length && !shelves.length) {
+  const allShelves = shelvesFor(results);
+  const shelves = filter === 'all' ? allShelves : allShelves.filter((s) => s.title.toLowerCase() === filter);
+  if (!results.top.length && !allShelves.length) {
     return <EmptyState title="No Results" detail={`Try a new search for something other than “${query}”.`} />;
   }
   return (
     <>
-      {results.top.length > 0 && (
+      {/* PillSegmentedControl for SearchFilter */}
+      <div className="mx-(--body-gutter) mb-3 flex gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {FILTERS.map((f) => {
+          const active = filter === f.id;
+          return (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setFilter(f.id)}
+              className={`shrink-0 rounded-pill px-3.5 py-1.5 type-label-medium transition-colors duration-150 ease-out ${
+                active ? 'bg-primary text-page' : 'bg-surface-variant text-primary hover:bg-quaternary'
+              }`}
+            >
+              {f.label}
+            </button>
+          );
+        })}
+      </div>
+      {filter === 'all' && results.top.length > 0 && (
         <section aria-label="Top Results">
           <h2 className={sectionTitle}>Top Results</h2>
           <div className={topGrid}>
@@ -148,7 +178,7 @@ function Landing() {
   return <CategoryTiles groups={categories.data.map((g) => ({ ...g, title: g.title || 'Browse Categories' }))} />;
 }
 
-/** Search (report §6): a sticky bar with the field, then categories or grouped results. */
+/** Mobile Search (SearchScreen.kt): displayLarge header, 46px surfaceVariant SearchField, then categories or filtered results. */
 export default function SearchPage() {
   const { missing } = useYouTubeReady();
   const [params, setParams] = useSearchParams();
@@ -156,12 +186,8 @@ export default function SearchPage() {
 
   return (
     <>
-      {/*
-        The sticky scope bar holding the field (report §6: 62px, padding 12px 0). Its glass sits on
-        a layer behind it, not on the bar: an element with a backdrop-filter is a backdrop root, so
-        the suggestions inside it could only blur the bar itself and showed the page underneath unblurred.
-      */}
-      <div className="sticky top-0 z-[calc(var(--z-default)+5)] flex justify-center px-(--body-gutter) py-3 before:absolute before:inset-0 before:-z-1 before:bg-header-material before:[backdrop-filter:saturate(180%)_blur(20px)]">
+      <PageHeader title="Search" />
+      <div className="sticky top-0 z-[calc(var(--z-default)+5)] mx-(--body-gutter) mb-3 max-w-[560px] pt-1 pb-2">
         <SearchField initial={query} onSearch={(q) => setParams(q ? { q } : {})} />
       </div>
       {missing ? <NeedsExtension what="and search YouTube Music" /> : query ? <Results query={query} /> : <Landing />}
