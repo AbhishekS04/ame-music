@@ -1,7 +1,8 @@
 import { lazy, Suspense } from 'react';
 import { useUi } from '@/state/ui';
-import { UpNext } from './UpNext';
 
+// Loaded the first time the panel opens.
+const UpNext = lazy(() => import('./UpNext').then((m) => ({ default: m.UpNext })));
 // am-lyrics is large; it loads the first time the panel opens (prompt §3).
 const LyricsPanel = lazy(() => import('./LyricsPanel').then((m) => ({ default: m.LyricsPanel })));
 
@@ -17,13 +18,9 @@ export function SidePanel() {
       className="absolute inset-y-0 right-0 z-(--z-web-chrome) flex w-(--side-panel-width) animate-slide-in flex-col glass-material shadow-glass max-sm:w-full"
       aria-label={panel === 'up-next' ? 'Up Next' : 'Lyrics'}
     >
-      {panel === 'up-next' ? (
-        <UpNext />
-      ) : (
-        <Suspense fallback={null}>
-          <LyricsPanel />
-        </Suspense>
-      )}
+      <Suspense fallback={null}>
+        {panel === 'up-next' ? <UpNext /> : <LyricsPanel />}
+      </Suspense>
     </aside>
   );
 }

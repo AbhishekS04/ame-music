@@ -1,5 +1,5 @@
 import { ChevronDown, Infinity as InfinityIcon, Maximize, Minimize } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { useLocation } from 'react-router';
 import {
   BackwardIcon,
@@ -28,14 +28,15 @@ import { useUi } from '@/state/ui';
 import { useHasVideo, useVideo } from '@/state/video';
 import { ArtworkBackdrop } from './ArtworkBackdrop';
 import { Credits, PageLink, pageLink } from './Lcd';
-import { LyricsPanel } from './LyricsPanel';
 import { MixWindowHighlight, NerdStats } from './NerdStats';
 import { albumPageFor } from './nowPlayingLinks';
 import { usePlayerDock, type DockRect } from './playerDock';
-import { UpNext } from './UpNext';
 import { useScrubber } from './useScrubber';
 import { VideoQuality } from './VideoQuality';
 import { nextVolumeFromWheel } from './wheelVolume';
+
+const LyricsPanel = lazy(() => import('./LyricsPanel').then((m) => ({ default: m.LyricsPanel })));
+const UpNext = lazy(() => import('./UpNext').then((m) => ({ default: m.UpNext })));
 
 function useBrowserFullScreen(): boolean {
   return useSyncExternalStore(
@@ -847,7 +848,9 @@ export function FullScreenPlayer() {
             className="my-3 flex min-h-0 flex-1 animate-fade-in flex-col self-stretch min-[900px]:my-0 min-[900px]:h-[min(76dvh,700px)]"
             aria-label="Lyrics"
           >
-            <LyricsPanel variant="full" />
+            <Suspense fallback={null}>
+              <LyricsPanel variant="full" />
+            </Suspense>
           </section>
         )}
         {showQueue && (
@@ -855,7 +858,9 @@ export function FullScreenPlayer() {
             className="my-3 flex min-h-0 flex-1 animate-fade-in flex-col self-stretch [mask-image:linear-gradient(180deg,#000_calc(100%-36px),transparent)] min-[900px]:my-0 min-[900px]:h-[min(76dvh,700px)]"
             aria-label="Up Next"
           >
-            <UpNext />
+            <Suspense fallback={null}>
+              <UpNext />
+            </Suspense>
           </section>
         )}
       </div>

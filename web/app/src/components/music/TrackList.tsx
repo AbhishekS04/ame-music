@@ -96,7 +96,7 @@ interface RowProps {
 function Row({ track, variant, showAlbum, position, fallbackArtwork, onPlayRow }: RowProps) {
   const current = usePlayer((s) => s.nowPlaying?.videoId === track.videoId);
   const playing = usePlayer((s) => s.nowPlaying?.videoId === track.videoId && (s.status === 'playing' || s.status === 'buffering'));
-  const togglePlay = usePlayer((s) => s.togglePlay);
+  const { togglePlay } = usePlayer.getState();
   const unavailable = track.unavailable;
   const onPlay = () => (unavailable ? undefined : current ? togglePlay() : onPlayRow());
 

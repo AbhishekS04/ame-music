@@ -1,5 +1,6 @@
 import { Loader2 } from 'lucide-react';
 import { useEffect, useRef, type CSSProperties, type PointerEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { GlassFilterSvg, pointerSheen, resetSheen, useLiquidGlass } from '@/components/glass/useLiquidGlass';
 import { ForwardIcon, PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import { ExplicitBadge } from '@/components/music/ExplicitBadge';
@@ -34,7 +35,17 @@ export function MiniPlayer() {
   const setFullScreen = useUi((s) => s.setFullScreen);
   const video = useHasVideo(nowPlaying?.videoId);
 
-  const glass = useGlass();
+  const glass = useGlass(
+    useShallow((s) => ({
+      profile: s.profile,
+      vibrancy: s.vibrancy,
+      blurRadius: s.blurRadius,
+      lensHeight: s.lensHeight,
+      lensAmount: s.lensAmount,
+      chromaticAberration: s.chromaticAberration,
+      depthEffect: s.depthEffect,
+    })),
+  );
   const pillRef = useRef<HTMLDivElement>(null);
   const liquid = useLiquidGlass(pillRef, glass);
   const setMiniArtEl = usePlayerDock((s) => s.setMiniArtEl);
@@ -149,7 +160,7 @@ export function MiniPlayer() {
           ? ({ backdropFilter: liquid.backdropFilter, WebkitBackdropFilter: liquid.backdropFilter } as CSSProperties)
           : undefined
       }
-      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none items-center gap-2.5 rounded-pill border border-black/8 px-3 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.16)] will-change-transform dark:border-white/10 dark:shadow-[0_10px_32px_rgba(0,0,0,0.5)]"
+      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none items-center gap-2.5 rounded-pill px-3 py-2 will-change-transform"
     >
         <GlassFilterSvg svg={liquid.svg} />
 

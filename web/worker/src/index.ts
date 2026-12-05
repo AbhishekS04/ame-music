@@ -179,9 +179,11 @@ export function extractSapisid(cookieHeader: string): string | null {
   return fallback;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
 export async function computeSapisidHash(sapisid: string, origin: string, nowMs = Date.now()): Promise<string> {
   const ts = Math.floor(nowMs / 1000);
-  const digest = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(`${ts} ${sapisid} ${origin}`));
+  const digest = await crypto.subtle.digest('SHA-1', TEXT_ENCODER.encode(`${ts} ${sapisid} ${origin}`));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
   return `SAPISIDHASH ${ts}_${hex}`;
 }

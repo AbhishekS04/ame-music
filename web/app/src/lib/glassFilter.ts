@@ -94,8 +94,18 @@ export function computeDisplacementData(options: DisplacementOptions): {
   return { data, width, height };
 }
 
-/** The map as a PNG data URL (needs a DOM canvas). */
+const DISPLACEMENT_CACHE_MAX = 16;
+const displacementCache = new Map<string, string>();
+
+/** The map as a PNG data URL (needs a DOM canvas), LRU-cached by geometry. */
 export function generateDisplacementMap(options: DisplacementOptions): string {
+  const key = `${options.width}x${options.height}-${options.radius.toFixed(1)}-${options.bevelDepth.toFixed(1)}-${Boolean(options.depthEffect)}-${options.dpr ?? 1}`;
+  const cached = displacementCache.get(key);
+  if (cached !== undefined) {
+    displacementCache.delete(key);
+    displacementCache.set(key, cached);
+    return cached;
+  }
   const { data, width, height } = computeDisplacementData(options);
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -103,7 +113,12 @@ export function generateDisplacementMap(options: DisplacementOptions): string {
   const context = canvas.getContext('2d');
   if (!context) return '';
   context.putImageData(new ImageData(data, width, height), 0, 0);
-  return canvas.toDataURL('image/png');
+  const url = canvas.toDataURL('image/png');
+  displacementCache.set(key, url);
+  if (displacementCache.size > DISPLACEMENT_CACHE_MAX) {
+    displacementCache.delete(displacementCache.keys().next().value!);
+  }
+  return url;
 }
 
 export interface GlassFilterOptions {
@@ -151,13 +166,14 @@ export function buildFilterMarkup(options: GlassFilterOptions): string {
     ${preSteps}
     <feImage href="${mapUrl}" x="0" y="0" width="${width}" height="${height}" result="map" preserveAspectRatio="none"/>
     <feDisplacementMap in="blurred" in2="map" scale="${sR.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 0" result="red"/>
+    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="red"/>
     <feDisplacementMap in="blurred" in2="map" scale="${sG.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
     <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="green"/>
     <feDisplacementMap in="blurred" in2="map" scale="${sB.toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
-    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 0" result="blue"/>
-    <feComposite in="red" in2="green" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rg"/>
-    <feComposite in="rg" in2="blue" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>
+    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="blue"/>
+    <feBlend in="red" in2="green" mode="screen" result="rg"/>
+    <feBlend in="rg" in2="blue" mode="screen" result="displaced"/>
+    <feGaussianBlur in="displaced" stdDeviation="0.5"/>
   </filter>`;
 }
 

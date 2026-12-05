@@ -13,6 +13,28 @@ const LENS_MAX_PX = 48;
 const LENS_MAX_SHARE = 0.45;
 const MIN_PANE_PX = 24;
 
+let cachedSvgBackdropSupport: boolean | null = null;
+
+/**
+ * Chromium supports `backdrop-filter: url(#id)` for live DOM refraction;
+ * Safari and Firefox ignore it and would drop the blur if applied inline.
+ */
+function supportsSvgBackdropFilter(): boolean {
+  if (cachedSvgBackdropSupport !== null) return cachedSvgBackdropSupport;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  const ua = navigator.userAgent;
+  const isWebkit = /Safari/.test(ua) && !/Chrome/.test(ua);
+  const isFirefox = /Firefox/.test(ua);
+  if (isWebkit || isFirefox) {
+    cachedSvgBackdropSupport = false;
+    return false;
+  }
+  const probe = document.createElement('div');
+  probe.style.backdropFilter = 'url(#glass-probe)';
+  cachedSvgBackdropSupport = probe.style.backdropFilter !== '';
+  return cachedSvgBackdropSupport;
+}
+
 /**
  * Builds the displacement map + SVG filter for one glass element and returns
  * the inline `backdrop-filter` that makes Chromium refract the live page.
@@ -20,7 +42,12 @@ const MIN_PANE_PX = 24;
  * Matches Android's `GlassEffect.kt` 4-layer pipeline:
  * `colorControls(saturation)` -> `blur(blurPx)` -> `lens(refractionHeight, refractionAmount, depthEffect, chromaticAberration)`.
  */
-export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: GlassConfig): {
+export type LiquidGlassConfig = Pick<
+  GlassConfig,
+  'profile' | 'vibrancy' | 'blurRadius' | 'lensHeight' | 'lensAmount' | 'chromaticAberration' | 'depthEffect'
+>;
+
+export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: LiquidGlassConfig): {
   svg: string;
   backdropFilter: string | undefined;
 } {
@@ -41,9 +68,10 @@ export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: Glass
     return () => observer.disconnect();
   }, [ref]);
 
+  const svgSupported = supportsSvgBackdropFilter();
   const flat = config.profile === 'performance';
   const minDim = Math.min(size.width, size.height);
-  const canLens = !flat && minDim > MIN_PANE_PX;
+  const canLens = svgSupported && !flat && minDim > MIN_PANE_PX;
   const radius = Math.max(1, size.height / 2);
   const reach = minDim * LENS_MAX_SHARE;
   const bevel = canLens ? Math.min(reach, Math.max(2, config.lensHeight * LENS_MAX_PX)) : 0;

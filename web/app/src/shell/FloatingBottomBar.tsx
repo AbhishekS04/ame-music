@@ -1,5 +1,6 @@
 import { Settings } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useLocation, useNavigate } from 'react-router';
 import { GlassFilterSvg, pointerSheen, resetSheen, useLiquidGlass } from '@/components/glass/useLiquidGlass';
 import { AllPlaylistsIcon, HomeIcon, NewIcon, SearchIcon, type NavIconProps } from '@/components/icons/NavIcons';
@@ -66,7 +67,17 @@ const GAP_PX = 6;
 export function FloatingBottomBar() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const glass = useGlass();
+  const glass = useGlass(
+    useShallow((s) => ({
+      profile: s.profile,
+      vibrancy: s.vibrancy,
+      blurRadius: s.blurRadius,
+      lensHeight: s.lensHeight,
+      lensAmount: s.lensAmount,
+      chromaticAberration: s.chromaticAberration,
+      depthEffect: s.depthEffect,
+    })),
+  );
   const barRef = useRef<HTMLElement>(null);
   const pillRef = useRef<HTMLDivElement>(null);
   const liquid = useLiquidGlass(barRef, glass);
@@ -218,7 +229,7 @@ export function FloatingBottomBar() {
           ? ({ backdropFilter: liquid.backdropFilter, WebkitBackdropFilter: liquid.backdropFilter } as CSSProperties)
           : undefined
       }
-      className="glass-pill pointer-events-auto relative grid h-(--bottom-bar-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none grid-cols-5 items-center gap-[6px] rounded-pill border border-black/8 p-1 shadow-[0_10px_32px_rgba(0,0,0,0.16)] select-none dark:border-white/10 dark:shadow-[0_12px_36px_rgba(0,0,0,0.55)]"
+      className="glass-pill pointer-events-auto relative grid h-(--bottom-bar-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none grid-cols-5 items-center gap-[6px] rounded-pill p-1 select-none"
     >
       <GlassFilterSvg svg={liquid.svg} />
 
@@ -226,7 +237,7 @@ export function FloatingBottomBar() {
       <div
         ref={pillRef}
         aria-hidden="true"
-        className="pointer-events-none absolute inset-y-1 left-1 rounded-pill bg-primary/14 will-change-transform"
+        className="pointer-events-none absolute inset-y-1 left-1 rounded-pill bg-[linear-gradient(180deg,rgb(255_255_255/0.55),rgb(255_255_255/0.22))] ring-1 ring-black/6 shadow-[inset_0_1px_0_rgb(255_255_255/0.75),inset_0_-0.5px_0_rgb(255_255_255/0.25),0_2px_10px_rgb(0_0_0/0.08)] will-change-transform dark:bg-[linear-gradient(180deg,rgb(255_255_255/0.16),rgb(255_255_255/0.06))] dark:ring-white/12 dark:shadow-[inset_0_1px_0_rgb(255_255_255/0.28),inset_0_-0.5px_0_rgb(255_255_255/0.08),0_2px_10px_rgb(0_0_0/0.25)]"
         style={{
           width: tabWidth > 0 ? `${tabWidth}px` : `calc((100% - 8px - ${GAP_PX * (n - 1)}px) / ${n})`,
         }}
