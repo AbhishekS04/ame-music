@@ -2,8 +2,10 @@ import type { DetectedExtension } from '@ame/shared/bridge';
 import { create } from 'zustand';
 import type { Track } from '@/data/music/types';
 import { extensionQueryKey } from '@/extension/useExtension';
+import { hasProxy } from '@/extension/transport';
 import { artworkAtPixels } from '@/lib/artwork';
 import { queryClient } from '@/lib/queryClient';
+import { safeStorageSet } from '@/lib/safe';
 import { extendStation } from '@/playback/queue/builder';
 import {
   applyJump,
@@ -21,6 +23,7 @@ import {
   type QueueSource,
 } from '@/playback/queue/timeline';
 import { trackLog } from '@/playback/trackLog';
+import { useLocalHistory } from '@/playback/localHistory';
 import type { LoadedTrack, StreamStats, YouTubeEngine } from '@/playback/youtube/engine';
 import type { AutomixGraph, AutoDJSnapshot } from '@/playback/automix';
 
@@ -129,7 +132,8 @@ function loadSettings(): Settings {
 
 function saveSettings(state: Settings) {
   const { shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats } = state;
-  localStorage.setItem(
+  safeStorageSet(
+    localStorage,
     SETTINGS_KEY,
     JSON.stringify({ shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats }),
   );
@@ -369,7 +373,7 @@ function syncAutomix() {
 
 function extensionReady(): boolean {
   const detected = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
-  return !!detected?.info.capabilities.includes('yt');
+  return !!detected?.info.capabilities.includes('yt') || hasProxy();
 }
 
 const artistNames = (track: Track) => track.artists.map((a) => a.name).join(', ');
@@ -971,6 +975,21 @@ function applyTrack(track: LoadedTrack, from?: Track) {
     stream: { ...track.stream, client: track.client },
   };
   usePlayer.setState({ nowPlaying, error: null });
+  useLocalHistory.getState().recordPlay({
+    videoId: track.videoId,
+    title: nowPlaying.title,
+    artists: from?.artists.length
+      ? from.artists
+      : nowPlaying.artist
+        ? [{ name: nowPlaying.artist, id: null }]
+        : [],
+    album: from?.album ?? null,
+    durationSec: nowPlaying.durationSec || null,
+    explicit: from?.explicit ?? false,
+    thumbnail: nowPlaying.artworkUrl,
+    index: from?.index ?? null,
+    plays: from?.plays ?? null,
+  });
   updateMediaSession(nowPlaying);
   followVideo();
 }

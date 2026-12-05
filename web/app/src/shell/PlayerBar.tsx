@@ -1,4 +1,5 @@
 import { useRef, useState, type CSSProperties } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { GlassFilterSvg, pointerSheen, resetSheen, useLiquidGlass } from '@/components/glass/useLiquidGlass';
 import {
   BackwardIcon,
@@ -45,7 +46,17 @@ export function PlayerBar() {
   const repeat = usePlayer((s) => s.repeat);
   const { togglePlay, next, previous, toggleShuffle, cycleRepeat } = usePlayer.getState();
   const [volumeOpen, setVolumeOpen] = useState(false);
-  const glass = useGlass();
+  const glass = useGlass(
+    useShallow((s) => ({
+      profile: s.profile,
+      vibrancy: s.vibrancy,
+      blurRadius: s.blurRadius,
+      lensHeight: s.lensHeight,
+      lensAmount: s.lensAmount,
+      chromaticAberration: s.chromaticAberration,
+      depthEffect: s.depthEffect,
+    })),
+  );
   const pill = useRef<HTMLDivElement>(null);
   // The live SVG refraction over whatever page sits behind the pill.
   const liquid = useLiquidGlass(pill, glass);

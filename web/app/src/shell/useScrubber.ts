@@ -86,6 +86,8 @@ export function useScrubber() {
     const element = bar.current;
     if (!audio || !element) return;
     let frame = 0;
+    let lastElapsed = '';
+    let lastRemaining = '';
     const draw = () => {
       const duration = audio.duration;
       // during a loop mix the element is paused under the decks: the mix's own playhead
@@ -97,8 +99,16 @@ export function useScrubber() {
       const mix = stepPulse(pulse.current, performance.now(), beat, paused);
       element.style.setProperty('--progress', String(base + (1 - base) * mix.cover));
       element.style.opacity = mix.active ? String(mix.alpha) : '';
-      if (elapsed.current) elapsed.current.textContent = clock(time);
-      if (remaining.current) remaining.current.textContent = `-${clock((duration || 0) - time)}`;
+      const elapsedText = clock(time);
+      if (elapsed.current && elapsedText !== lastElapsed) {
+        lastElapsed = elapsedText;
+        elapsed.current.textContent = elapsedText;
+      }
+      const remainingText = `-${clock((duration || 0) - time)}`;
+      if (remaining.current && remainingText !== lastRemaining) {
+        lastRemaining = remainingText;
+        remaining.current.textContent = remainingText;
+      }
       for (const span of [elapsed.current, remaining.current]) {
         if (span) span.style.opacity = mix.active ? String(1 - mix.cover) : '';
       }

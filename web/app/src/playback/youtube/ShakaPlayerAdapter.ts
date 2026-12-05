@@ -27,7 +27,8 @@ import {
   asMap,
   createRecoverableError,
   headersToGenericObject,
-  makeResponse
+  makeResponse,
+  rewriteMediaUrl
 } from './shakaHelpers';
 
 interface ShakaResponseArgs {
@@ -309,7 +310,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
       }
 
 
-      const response = await fetch(uri, init);
+      const response = await fetch(rewriteMediaUrl(uri), init);
       headersReceived(headersToGenericObject(response.headers));
 
       if (requestMetadata && init.method !== 'HEAD' && response.headers.get('content-type') === 'application/vnd.yt-ump') {
@@ -471,12 +472,13 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
   }
 
   public createShakaResponse(args: ShakaResponseArgs): shaka.extern.Response {
+    const proxied = rewriteMediaUrl(args.uri) !== args.uri;
     return makeResponse(
       headersToGenericObject(args.response.headers),
       args.arrayBuffer as any || new ArrayBuffer(0),
       args.response.status,
       args.uri,
-      args.response.url,
+      proxied ? args.uri : args.response.url,
       args.request,
       args.requestType
     );
