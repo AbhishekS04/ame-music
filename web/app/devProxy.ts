@@ -48,15 +48,90 @@ const SPOTIFY_COOKIE_HOSTS = new Set([
 
 const YT_ANON_PREFIXES = ['/youtubei/v1/', '/sw.js_data', '/iframe_api', '/s/player/', '/api/jnn/'];
 const YT_SIGNED_PREFIXES = ['/youtubei/v1/', '/api/stats/playback', '/api/stats/watchtime', '/api/stats/atr'];
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const API_TIMEOUT_MS = 20_000;
+const MEDIA_TIMEOUT_MS = 30_000;
+const MAX_REDIRECTS = 3;
+const STRIPPED_TARGET_HEADERS = new Set([
+  'cookie',
+  'host',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'content-length',
+  'x-forwarded-for',
+  'x-real-ip',
+  'cf-connecting-ip',
+]);
+
+class PayloadTooLargeError extends Error {}
 
 function parseTargetUrl(raw: string | null): URL | null {
   if (!raw) return null;
   try {
     const u = new URL(raw);
-    return u.protocol === 'https:' && u.hostname ? u : null;
+    return u.protocol === 'https:' && u.hostname && u.port === '' && u.username === '' && u.password === '' ? u : null;
   } catch {
     return null;
   }
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (h === 'localhost' || h === '[::1]' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  return (
+    a === 127 ||
+    a === 10 ||
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+async function safeFetch(
+  initialUrl: URL,
+  init: RequestInit,
+  timeoutMs: number,
+  allowRedirectTarget: (next: URL) => boolean,
+): Promise<Response> {
+  let current = initialUrl;
+  let method = (init.method ?? 'GET').toUpperCase();
+  let body = init.body;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetch(current.toString(), {
+      ...init,
+      method,
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status < 300 || res.status >= 400) return res;
+    const loc = res.headers.get('Location');
+    if (!loc || hop === MAX_REDIRECTS) return res;
+    let next: URL;
+    try {
+      next = new URL(loc, current);
+    } catch {
+      return new Response('invalid upstream redirect', { status: 502 });
+    }
+    if (next.protocol !== 'https:' || next.port !== '' || next.username !== '' || next.password !== '' || !allowRedirectTarget(next)) {
+      return new Response('forbidden upstream redirect', { status: 403 });
+    }
+    if (res.status === 301 || res.status === 302 || res.status === 303) {
+      method = 'GET';
+      body = undefined;
+    }
+    current = next;
+  }
+  return new Response('too many redirects', { status: 502 });
 }
 
 function headerStr(req: IncomingMessage, name: string): string | undefined {
@@ -81,8 +156,12 @@ function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
 async function readBody(req: IncomingMessage): Promise<Uint8Array<ArrayBuffer> | undefined> {
   if (req.method !== 'POST') return undefined;
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new PayloadTooLargeError('payload too large');
+    chunks.push(buf);
   }
   if (!chunks.length) return undefined;
   const buf = Buffer.concat(chunks);
@@ -128,6 +207,9 @@ async function sendUpstream(res: ServerResponse, upstream: Response, forwardHead
   const readable = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
   readable.on('error', () => {
     if (!res.writableEnded) res.end();
+  });
+  res.on('close', () => {
+    if (!readable.destroyed) readable.destroy();
   });
   readable.pipe(res);
 }
@@ -190,7 +272,12 @@ async function handleYouTube(req: IncomingMessage, res: ServerResponse, reqUrl: 
   }
 
   const body = await readBody(req);
-  const upstream = await fetch(target.toString(), { method: req.method, headers, body });
+  const upstream = await safeFetch(
+    target,
+    { method: req.method, headers, body },
+    API_TIMEOUT_MS,
+    (next) => YT_HOSTS.has(next.hostname),
+  );
   await sendUpstream(res, upstream, ['Content-Type', 'Cache-Control', 'Retry-After'], {
     'X-Ame-Final-Url': upstream.url || target.toString(),
   });
@@ -222,7 +309,12 @@ async function handleMedia(req: IncomingMessage, res: ServerResponse, reqUrl: UR
   }
 
   const body = await readBody(req);
-  const upstream = await fetch(target.toString(), { method: req.method, headers, body });
+  const upstream = await safeFetch(
+    target,
+    { method: req.method, headers, body },
+    MEDIA_TIMEOUT_MS,
+    (next) => next.hostname.endsWith('.googlevideo.com'),
+  );
   await sendUpstream(res, upstream, ['Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'Cache-Control']);
 }
 
@@ -242,15 +334,24 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, reqUrl: URL
   const headers = new Headers();
   const rawCustom = headerStr(req, 'x-ame-target-headers');
   if (rawCustom) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(rawCustom) as Record<string, string>;
-      for (const [k, v] of Object.entries(parsed)) {
-        const lk = k.toLowerCase();
-        if (lk === 'cookie' || lk === 'host') continue;
-        headers.set(k, v);
-      }
+      parsed = JSON.parse(rawCustom);
     } catch {
-      // ignore malformed custom headers
+      res.statusCode = 400;
+      res.end('invalid X-Ame-Target-Headers JSON');
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      res.statusCode = 400;
+      res.end('X-Ame-Target-Headers must be a JSON object');
+      return;
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v !== 'string') continue;
+      const lk = k.toLowerCase();
+      if (STRIPPED_TARGET_HEADERS.has(lk) || lk.startsWith('cf-')) continue;
+      headers.set(k, v);
     }
   }
   const ct = headerStr(req, 'content-type');
@@ -267,7 +368,12 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, reqUrl: URL
   }
 
   const body = await readBody(req);
-  const upstream = await fetch(target.toString(), { method: req.method, headers, body });
+  const upstream = await safeFetch(
+    target,
+    { method: req.method, headers, body },
+    API_TIMEOUT_MS,
+    (next) => !isPrivateOrLocalHostname(next.hostname),
+  );
   await sendUpstream(res, upstream, ['Content-Type', 'Cache-Control', 'Retry-After'], {
     'X-Ame-Final-Url': upstream.url || target.toString(),
   });
@@ -307,7 +413,9 @@ export function devProxyPlugin(): Plugin {
 
         void handler(req, res, reqUrl).catch((error: unknown) => {
           if (!res.headersSent) {
-            res.statusCode = 502;
+            const isTooLarge = error instanceof PayloadTooLargeError;
+            const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+            res.statusCode = isTooLarge ? 413 : isTimeout ? 504 : 502;
             res.end(error instanceof Error ? error.message : String(error));
           } else if (!res.writableEnded) {
             res.end();

@@ -9,6 +9,7 @@ import { LoadError, NeedsExtension } from '@/components/music/States';
 import { requestAppleAccess, useAppleArtistArt, useUngrantedAppleOrigins, type AppleArtistArt } from '@/data/apple/artistArt';
 import { useArtist, useYouTubeReady } from '@/data/music/queries';
 import type { ArtworkColor } from '@/lib/artworkColor';
+import { safeDecodeURIComponent } from '@/lib/safe';
 import { usePageTint } from '@/lib/usePageTint';
 import { ArtistSkeleton } from '@/skeletons/PageSkeletons';
 
@@ -58,7 +59,7 @@ function ArtistName({ name, apple }: { name: string; apple: AppleArtistArt | nul
  * colour behind the whole page, and its colour on the Play button.
  */
 export default function ArtistPage() {
-  const id = decodeURIComponent(useParams().id ?? '');
+  const id = safeDecodeURIComponent(useParams().id ?? '');
   const { missing } = useYouTubeReady();
   const artist = useArtist(id);
   const apple = useAppleArtistArt(artist.data?.name);

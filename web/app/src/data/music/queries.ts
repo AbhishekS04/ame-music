@@ -12,6 +12,7 @@ import { extensionQueryKey, useExtension } from '@/extension/useExtension';
 import { hasProxy } from '@/extension/transport';
 import { useYtAuth, ytAuthSnapshot } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
+import { safeDecodeURIComponent } from '@/lib/safe';
 import {
   addToPlaylist,
   fetchAlbum,
@@ -104,9 +105,9 @@ export function useArtist(id: string) {
   const { ready } = useYouTubeReady();
   return useQuery({ ...artistQuery(id), enabled: ready });
 }
-export function useExplore() {
+export function useExplore(enabled = true) {
   const { ready } = useYouTubeReady();
-  return useQuery({ ...exploreQuery(), enabled: ready });
+  return useQuery({ ...exploreQuery(), enabled: ready && enabled });
 }
 export function useCategories() {
   const { ready } = useYouTubeReady();
@@ -156,7 +157,7 @@ export function prefetchPageData(pathname: string): void {
     if (kind === 'new') void queryClient.prefetchQuery(exploreQuery());
     return;
   }
-  const decoded = decodeURIComponent(id);
+  const decoded = safeDecodeURIComponent(id);
   if (kind === 'album') void queryClient.prefetchQuery(albumQuery(decoded));
   else if (kind === 'artist') void queryClient.prefetchQuery(artistQuery(decoded));
   else if (kind === 'playlist') void queryClient.prefetchInfiniteQuery(playlistQuery(decoded));

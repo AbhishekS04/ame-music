@@ -3,6 +3,7 @@ import { getBridge } from '@/extension/bridge';
 import {
   getYtSessionCookie,
   hasProxy,
+  hasSapisidCookie,
   isGooglevideoUrl,
   isYouTubeProxyableUrl,
   proxyMediaUrl,
@@ -56,8 +57,9 @@ export function getSignedInnertube(): Promise<Innertube> {
 export async function getMusicClient(): Promise<Innertube> {
   if (!getBridge() && hasProxy()) {
     const cookie = getYtSessionCookie();
-    noteMusicIdentity(cookie ? 'proxy-signed' : 'anonymous');
-    return cookie ? getSignedInnertube() : getInnertube();
+    const signed = Boolean(cookie && hasSapisidCookie(cookie));
+    noteMusicIdentity(signed ? 'proxy' : 'anonymous');
+    return signed ? getSignedInnertube() : getInnertube();
   }
   const auth = await ensureYtAuth().catch(() => null);
   // A failed auth read browses anonymously, and says so, so the answer that
@@ -70,6 +72,13 @@ const YOUTUBE_HOSTS = new Set(['music.youtube.com', 'www.youtube.com', 'youtube.
 
 /** Headers a page may send without triggering a CORS preflight. */
 const SAFELISTED = new Set(['accept', 'accept-language', 'content-language']);
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function withTimeoutSignal(signal?: AbortSignal | null): AbortSignal {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  if (!signal) return timeout;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal;
+}
 
 /**
  * youtubei answers CORS preflights with 400 (measured; web/fixtures/README.md),
@@ -104,7 +113,7 @@ async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit):
         method,
         headers,
         body: body ?? null,
-        signal: init?.signal ?? request?.signal ?? null,
+        signal: withTimeoutSignal(init?.signal ?? request?.signal),
       });
     }
   }
@@ -130,7 +139,7 @@ async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit):
     method,
     headers,
     body: body ?? null,
-    signal: init?.signal ?? request?.signal ?? null,
+    signal: withTimeoutSignal(init?.signal ?? request?.signal),
     // Anonymous: the user's YouTube cookies never ride along on page requests.
     credentials: 'omit',
   });
@@ -169,7 +178,7 @@ async function signedFetch(input: RequestInfo | URL, init?: RequestInit): Promis
       method,
       headers,
       body: typeof body === 'string' ? body : null,
-      signal: init?.signal ?? request?.signal ?? null,
+      signal: withTimeoutSignal(init?.signal ?? request?.signal),
     });
   }
   const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';

@@ -504,13 +504,15 @@ export function FullScreenPlayer() {
     closeRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if ((e.target as HTMLElement | null)?.closest('[role="menu"], [role="dialog"]:not([data-full-screen])')) return;
+        e.preventDefault();
         e.stopPropagation();
         dismiss();
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       if (enteredBrowserFullScreen.current && document.fullscreenElement) void document.exitFullscreen();
       opener?.focus({ preventScroll: true });
     };
@@ -540,6 +542,12 @@ export function FullScreenPlayer() {
     if ((e.target as HTMLElement).closest('button')) return;
     cancelSheetSpring.current?.();
     miniRectRef.current = usePlayerDock.getState().measureMiniArt();
+    if (sleeveRef.current && !column && !theater) {
+      const r = sleeveRef.current.getBoundingClientRect();
+      fullRectRef.current = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height, radius: 12 } : null;
+    } else {
+      fullRectRef.current = null;
+    }
     sheetDragStart.current = { id: e.pointerId, y: e.clientY, t: performance.now() };
     e.currentTarget.setPointerCapture(e.pointerId);
   };

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router';
 import type { SkulletTheme } from 'skullet';
 import { SkulletProvider } from 'skullet/react';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { queryClient } from '@/lib/queryClient';
 import { routes } from '@/routes';
 import '@/state/glass';
@@ -32,10 +33,12 @@ const router = createBrowserRouter(routes);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <SkulletProvider theme={skulletTheme} mode="system">
-      <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    </SkulletProvider>
+    <ErrorBoundary>
+      <SkulletProvider theme={skulletTheme} mode="system">
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </SkulletProvider>
+    </ErrorBoundary>
   </StrictMode>,
 );

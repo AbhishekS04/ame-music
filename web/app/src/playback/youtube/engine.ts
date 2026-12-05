@@ -17,7 +17,7 @@ import {
   type ResolvedPlayer,
 } from './resolver';
 import { ShakaPlayerAdapter } from './ShakaPlayerAdapter';
-import { registerMediaProxyFilter } from './shakaHelpers';
+import { encodeBase64Utf8, registerMediaProxyFilter, setMediaProxyEnabled } from './shakaHelpers';
 
 /** What the engine knows about the track it loaded. */
 export interface LoadedTrack {
@@ -232,6 +232,10 @@ export class YouTubeEngine {
     this.direct = null;
 
     const direct = hasDirectAudio(info);
+    // ShakaPlayerAdapter rewrites googlevideo URLs at fetch time; the request
+    // filter must stay off during SABR so SabrStreamingAdapter still sees
+    // *.googlevideo.com URIs in its own request/response interceptors.
+    setMediaProxyEnabled(player, direct);
     const manifest = direct ? await this.directManifest(resolved) : await this.sabrManifest(player, resolved);
     this.checkCurrent(generation);
     const mode = direct ? 'direct' : 'SABR';
@@ -361,10 +365,17 @@ export class YouTubeEngine {
     adapter.onMintPoToken(async () => {
       if (!webPoToken && !minting) {
         minting = true;
-        void botguard.mint(videoId).then((token) => {
-          webPoToken = token;
-          minting = false;
-        });
+        void botguard
+          .mint(videoId)
+          .then((token) => {
+            webPoToken = token;
+          })
+          .catch(() => {
+            // allow subsequent mint attempts on transient BotGuard failure
+          })
+          .finally(() => {
+            minting = false;
+          });
       }
       return webPoToken ?? coldStart;
     });
@@ -423,17 +434,27 @@ export class YouTubeEngine {
     const audio = this.audio;
     if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const done = () => {
+      const cleanup = () => {
         clearTimeout(timer);
-        audio.removeEventListener('canplay', done);
+        audio.removeEventListener('canplay', onCanPlay);
+        audio.removeEventListener('error', onError);
+      };
+      const onCanPlay = () => {
+        cleanup();
         if (generation !== this.generation) reject(new SupersededError('Replaced by a newer load'));
         else resolve();
       };
+      const onError = () => {
+        cleanup();
+        if (generation !== this.generation) reject(new SupersededError('Replaced by a newer load'));
+        else reject(new Error(audio.error?.message || 'audio element error before playback'));
+      };
       const timer = setTimeout(() => {
-        audio.removeEventListener('canplay', done);
+        cleanup();
         reject(new Error(`no audio within ${FIRST_AUDIO_TIMEOUT_MS / 1000}s`));
       }, FIRST_AUDIO_TIMEOUT_MS);
-      audio.addEventListener('canplay', done);
+      audio.addEventListener('canplay', onCanPlay);
+      audio.addEventListener('error', onError);
     });
   }
 
@@ -470,9 +491,12 @@ export class YouTubeEngine {
     this.generation++;
     this.current = null;
     this.direct = null;
-    await this.player?.unload();
-    this.adapter?.dispose();
-    this.adapter = null;
+    try {
+      await this.player?.unload();
+    } finally {
+      this.adapter?.dispose();
+      this.adapter = null;
+    }
   }
 }
 
@@ -497,13 +521,6 @@ function isRefusal(error: shaka.util.Error): boolean {
   if (error.code === shaka.util.Error.Code.BAD_HTTP_STATUS && (status === 401 || status === 403)) return true;
   // The adapter's "Server streaming error": stream protection status 3, a token is required.
   return error.code === shaka.util.Error.Code.HTTP_ERROR && error.data?.[0] === 'Server streaming error';
-}
-
-function encodeBase64Utf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary);
 }
 
 function describe(error: unknown): string {

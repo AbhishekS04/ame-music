@@ -60,16 +60,18 @@ function useQuickPicks(seedVideoId: string | undefined, enabled: boolean): Track
     enabled: enabled && ready && Boolean(seedVideoId),
     staleTime: 10 * 60_000,
   });
-  const explore = useExplore();
+  const fromRadio = useMemo(
+    () => (radio.data?.candidates ?? []).map((c) => c.track).filter((t) => t.videoId !== seedVideoId),
+    [radio.data, seedVideoId],
+  );
+  const needsExploreFallback = enabled && (!seedVideoId || (radio.isFetched && fromRadio.length === 0));
+  const explore = useExplore(needsExploreFallback);
 
   return useMemo(() => {
     if (!enabled) return [];
-    const fromRadio = (radio.data?.candidates ?? [])
-      .map((c) => c.track)
-      .filter((t) => t.videoId !== seedVideoId);
     if (fromRadio.length > 0) return fromRadio.slice(0, QUICK_PICKS_LIMIT);
 
-    if (!seedVideoId && explore.data) {
+    if (explore.data) {
       const trackShelf = explore.data.find((s) => s.layout === 'tracks');
       if (trackShelf) {
         return trackShelf.items
@@ -89,7 +91,7 @@ function useQuickPicks(seedVideoId: string | undefined, enabled: boolean): Track
       }
     }
     return [];
-  }, [enabled, radio.data, seedVideoId, explore.data]);
+  }, [enabled, fromRadio, explore.data]);
 }
 
 /** YouTube Music's home feed, as Apple's Home: shelf after shelf, more as you scroll. */

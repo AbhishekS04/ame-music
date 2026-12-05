@@ -74,6 +74,16 @@ export function getYtSessionCookie(): string | null {
   return readStorage(YT_COOKIE_KEY);
 }
 
+export function hasSapisidCookie(cookie: string): boolean {
+  return cookie.split(';').some((part) => {
+    const eq = part.indexOf('=');
+    if (eq === -1) return false;
+    const name = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    return Boolean(val) && (name === 'SAPISID' || name === '__Secure-3PAPISID' || name === '__Secure-1PAPISID');
+  });
+}
+
 export function setYtSessionCookie(cookie: string | null): void {
   writeStorage(YT_COOKIE_KEY, cookie);
 }

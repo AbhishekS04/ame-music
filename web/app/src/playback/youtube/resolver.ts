@@ -1,4 +1,5 @@
 import type { ApiResponse, Innertube, YT } from 'youtubei.js/web';
+import { safeDecodeURIComponent, safeStorageGet } from '@/lib/safe';
 import { trackLog } from '../trackLog';
 import { botguard } from './botguard';
 
@@ -33,7 +34,7 @@ async function playerRequestToken(yt: Innertube, client: PlayerClientName): Prom
   if (!WEBPO_CLIENTS.has(client)) return undefined;
   const visitorData = yt.session.context.client.visitorData;
   if (!visitorData) return undefined;
-  return botguard.mint(decodeURIComponent(visitorData));
+  return botguard.mint(safeDecodeURIComponent(visitorData));
 }
 
 /** StreamResolver: how many clients are worth trying for one track. */
@@ -118,7 +119,7 @@ export function excludeClient(videoId: string, client: PlayerClientName, why: st
 export const DEBUG_CLIENTS_KEY = 'ame:debug:clients';
 
 function clientOrder(): readonly PlayerClientName[] {
-  const forced = localStorage.getItem(DEBUG_CLIENTS_KEY)
+  const forced = safeStorageGet(localStorage, DEBUG_CLIENTS_KEY)
     ?.split(',')
     .map((c) => c.trim())
     .filter((c): c is PlayerClientName => (CLIENT_ORDER as readonly string[]).includes(c));

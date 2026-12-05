@@ -85,6 +85,7 @@ export function FloatingBottomBar() {
   const cancelSpringRef = useRef<(() => void) | null>(null);
   const dragStartRef = useRef<{ id: number; x: number; startOffset: number } | null>(null);
   const didDragRef = useRef(false);
+  const hasPositionedRef = useRef(false);
 
   const n = TABS.length;
   const innerWidth = Math.max(0, rowWidth - 8); // p-1 (4px each side)
@@ -118,8 +119,9 @@ export function FloatingBottomBar() {
     targetPxRef.current = to;
     cancelSpringRef.current?.();
 
-    // First mount: snap immediately without flying from 0
-    if (currentPxRef.current === 0 && activeIndex > 0 && !didDragRef.current) {
+    // First layout: snap immediately without flying from 0
+    if (!hasPositionedRef.current) {
+      hasPositionedRef.current = true;
       currentPxRef.current = to;
       applyPillTransform(to, to);
       return;

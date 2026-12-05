@@ -14,6 +14,7 @@ import { hasProxy } from '@/extension/transport';
 import { useExtension } from '@/extension/useExtension';
 import { useSpotifySignedIn } from '@/extension/useSpotifyAuth';
 import { useArtworkColor } from '@/lib/artworkColor';
+import { safeDecodeURIComponent } from '@/lib/safe';
 import { usePageTint } from '@/lib/usePageTint';
 import { PlaylistSkeleton } from '@/skeletons/PageSkeletons';
 import { detailFooter } from './pageStyles';
@@ -25,7 +26,7 @@ import { detailFooter } from './pageStyles';
  * (SpotifyImportAlert), with the songs that found nothing left out and named.
  */
 export default function SpotifyPlaylistPage() {
-  const id = decodeURIComponent(useParams().id ?? '');
+  const id = safeDecodeURIComponent(useParams().id ?? '');
   const extension = useExtension();
   const signedIn = useSpotifySignedIn();
   const info = useSpotifyPlaylistInfo(id);

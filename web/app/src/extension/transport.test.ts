@@ -13,7 +13,8 @@ import {
   setSpDc,
   setYtSessionCookie,
 } from './transport';
-import { rewriteMediaUrl } from '@/playback/youtube/shakaHelpers';
+import { ytAuthSnapshot } from './useYtAuth';
+import { encodeBase64Utf8, registerMediaProxyFilter, rewriteMediaUrl, setMediaProxyEnabled } from '@/playback/youtube/shakaHelpers';
 
 vi.mock('@/config', () => ({
   config: {
@@ -70,5 +71,47 @@ describe('extensionless transport', () => {
     expect(getDiscordToken()).toBe('disc-tok');
     setDiscordToken(null);
     expect(getDiscordToken()).toBeNull();
+  });
+
+  it('encodes UTF-8 DASH manifests without throwing on non-Latin1 characters', () => {
+    const manifest = '<MPD><Label>日本語テスト 🎵</Label></MPD>';
+    const encoded = encodeBase64Utf8(manifest);
+    const decoded = new TextDecoder().decode(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)));
+    expect(decoded).toBe(manifest);
+  });
+
+  it('skips media proxy request filter when disabled for SABR', () => {
+    let filterFn: ((type: number, req: { uris: string[] }) => void) | null = null;
+    const fakePlayer = {
+      getNetworkingEngine: () => ({
+        registerRequestFilter: (fn: (type: number, req: { uris: string[] }) => void) => {
+          filterFn = fn;
+        },
+      }),
+    };
+    registerMediaProxyFilter(fakePlayer as never);
+    const media = 'https://rr2---sn-xyz.googlevideo.com/videoplayback?c=WEB_REMIX';
+
+    setMediaProxyEnabled(fakePlayer as never, false);
+    const sabrReq = { uris: [media] };
+    filterFn!(0, sabrReq);
+    expect(sabrReq.uris[0]).toBe(media);
+
+    setMediaProxyEnabled(fakePlayer as never, true);
+    const directReq = { uris: [media] };
+    filterFn!(0, directReq);
+    expect(directReq.uris[0]).toBe(proxyMediaUrl(media));
+  });
+
+  it('validates SAPISID presence in extensionless proxy YouTube auth snapshot', () => {
+    setYtSessionCookie('SID=only_sid; HSID=abc');
+    const missing = ytAuthSnapshot();
+    expect(missing.signedIn).toBe(false);
+    expect(missing.problem).toContain('SAPISID');
+
+    setYtSessionCookie('SID=1; SAPISID=valid_secret');
+    const valid = ytAuthSnapshot();
+    expect(valid.signedIn).toBe(true);
+    expect(valid.active?.id).toBe('proxy');
   });
 });

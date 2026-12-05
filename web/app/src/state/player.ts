@@ -5,6 +5,7 @@ import { extensionQueryKey } from '@/extension/useExtension';
 import { hasProxy } from '@/extension/transport';
 import { artworkAtPixels } from '@/lib/artwork';
 import { queryClient } from '@/lib/queryClient';
+import { safeStorageSet } from '@/lib/safe';
 import { extendStation } from '@/playback/queue/builder';
 import {
   applyJump,
@@ -131,7 +132,8 @@ function loadSettings(): Settings {
 
 function saveSettings(state: Settings) {
   const { shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats } = state;
-  localStorage.setItem(
+  safeStorageSet(
+    localStorage,
     SETTINGS_KEY,
     JSON.stringify({ shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats }),
   );

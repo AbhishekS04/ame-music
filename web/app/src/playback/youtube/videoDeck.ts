@@ -2,7 +2,7 @@ import shaka from 'shaka-player/dist/shaka-player.compiled';
 import { getVideoElement, qualityLabel, setVideoQuality, useVideo, type VideoQuality } from '@/state/video';
 import { trackLog } from '../trackLog';
 import type { YouTubeEngine } from './engine';
-import { registerMediaProxyFilter } from './shakaHelpers';
+import { encodeBase64Utf8, registerMediaProxyFilter } from './shakaHelpers';
 
 /**
  * A music video's picture, as Apple Music plays one: a second Shaka player,
@@ -128,10 +128,30 @@ async function refresh(): Promise<void> {
   try {
     const shakaPlayer = await ensurePlayer();
     configureQuality(shakaPlayer, quality);
-    await shakaPlayer.load(`data:application/dash+xml;base64,${btoa(stream.manifest)}`, resumeAt, 'application/dash+xml');
+    await shakaPlayer.load(`data:application/dash+xml;base64,${encodeBase64Utf8(stream.manifest)}`, resumeAt, 'application/dash+xml');
     if (run !== generation) return;
     if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-      await new Promise<void>((resolve) => video.addEventListener('loadeddata', () => resolve(), { once: true }));
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(waitTimer);
+          video.removeEventListener('loadeddata', onLoaded);
+          video.removeEventListener('error', onError);
+        };
+        const onLoaded = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error('video element error while loading'));
+        };
+        const waitTimer = setTimeout(() => {
+          cleanup();
+          reject(new Error('video load timed out'));
+        }, 15_000);
+        video.addEventListener('loadeddata', onLoaded);
+        video.addEventListener('error', onError);
+      });
     }
     if (run !== generation) return;
     const active = shakaPlayer.getVariantTracks().find((t) => t.active);

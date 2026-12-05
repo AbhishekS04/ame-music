@@ -149,7 +149,7 @@ export function MiniPlayer() {
           ? ({ backdropFilter: liquid.backdropFilter, WebkitBackdropFilter: liquid.backdropFilter } as CSSProperties)
           : undefined
       }
-      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 items-center gap-2.5 rounded-pill border border-black/8 px-3 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.16)] will-change-transform dark:border-white/10 dark:shadow-[0_10px_32px_rgba(0,0,0,0.5)]"
+      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none items-center gap-2.5 rounded-pill border border-black/8 px-3 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.16)] will-change-transform dark:border-white/10 dark:shadow-[0_10px_32px_rgba(0,0,0,0.5)]"
     >
         <GlassFilterSvg svg={liquid.svg} />
 

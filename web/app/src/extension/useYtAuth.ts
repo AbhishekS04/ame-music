@@ -2,7 +2,7 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import type { DetectedExtension, YtAuthState } from '@ame/shared/bridge';
 import { queryClient } from '@/lib/queryClient';
-import { getYtSessionCookie, hasProxy, setYtSessionCookie } from './transport';
+import { getYtSessionCookie, hasProxy, hasSapisidCookie, setYtSessionCookie } from './transport';
 import { extensionQueryKey, useExtension } from './useExtension';
 
 /**
@@ -18,8 +18,18 @@ export const ytAuthQueryKey = ['yt', 'auth'] as const;
 const SIGNED_OUT: YtAuthState = { browserSignedIn: false, connected: true, signedIn: false, accounts: [], active: null, problem: null };
 
 function proxyAuthState(): YtAuthState {
-  const hasCookie = Boolean(getYtSessionCookie());
-  if (!hasCookie) return SIGNED_OUT;
+  const cookie = getYtSessionCookie();
+  if (!cookie) return SIGNED_OUT;
+  if (!hasSapisidCookie(cookie)) {
+    return {
+      browserSignedIn: true,
+      connected: true,
+      signedIn: false,
+      accounts: [],
+      active: null,
+      problem: 'YouTube cookie is missing SAPISID',
+    };
+  }
   const active = { id: 'proxy', name: 'YouTube Music (Session)', handle: null, avatarUrl: null, brand: false, authUser: '0' };
   return {
     browserSignedIn: true,
@@ -41,7 +51,10 @@ function supportsAuth(extension: DetectedExtension | null): boolean {
 
 /** The current state, for code outside React (the music API, the player). */
 export function ytAuthSnapshot(): YtAuthState {
-  return queryClient.getQueryData<YtAuthState>(ytAuthQueryKey) ?? SIGNED_OUT;
+  const cached = queryClient.getQueryData<YtAuthState>(ytAuthQueryKey);
+  if (cached) return cached;
+  if (!detected() && hasProxy()) return proxyAuthState();
+  return SIGNED_OUT;
 }
 
 /** A key for "who is asking", which changes whenever the answers YouTube gives would. */

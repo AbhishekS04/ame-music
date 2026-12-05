@@ -111,4 +111,72 @@ describe('ame-proxy Cloudflare Worker', () => {
     expect(calls[2]?.headers.get('Origin')).toBeNull();
     expect(calls[2]?.headers.get('Range')).toBe('bytes=0-100');
   });
+
+  it('rejects ports, embedded credentials, malformed custom headers, and oversized payloads', async () => {
+    const portRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/yt?url=${encodeURIComponent('https://music.youtube.com:8443/youtubei/v1/browse')}`, {
+        headers: { Origin: 'http://localhost:5173' },
+      }),
+      ENV,
+    );
+    expect(portRes.status).toBe(403);
+
+    const credRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/yt?url=${encodeURIComponent('https://user:pass@music.youtube.com/youtubei/v1/browse')}`, {
+        headers: { Origin: 'http://localhost:5173' },
+      }),
+      ENV,
+    );
+    expect(credRes.status).toBe(403);
+
+    const badHeadersRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/http?url=${encodeURIComponent('https://lrclib.net/api/get')}`, {
+        headers: { Origin: 'http://localhost:5173', 'X-Ame-Target-Headers': '{not-json' },
+      }),
+      ENV,
+    );
+    expect(badHeadersRes.status).toBe(400);
+
+    const bigBodyRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/yt?url=${encodeURIComponent('https://music.youtube.com/youtubei/v1/browse')}`, {
+        method: 'POST',
+        body: '{}',
+        headers: { Origin: 'http://localhost:5173', 'Content-Length': String(10 * 1024 * 1024) },
+      }),
+      ENV,
+    );
+    expect(bigBodyRes.status).toBe(413);
+  });
+
+  it('blocks SSRF redirects and returns 502/504 with CORS headers on upstream failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data/' } })),
+    );
+    const ssrfRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/http?url=${encodeURIComponent('https://lrclib.net/api/get')}`, {
+        headers: { Origin: 'http://localhost:5173' },
+      }),
+      ENV,
+    );
+    expect(ssrfRes.status).toBe(403);
+    expect(ssrfRes.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:5173');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        const err = new Error('timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }),
+    );
+    const timeoutRes = await worker.fetch(
+      new Request(`https://proxy.workers.dev/api/proxy/yt?url=${encodeURIComponent('https://music.youtube.com/youtubei/v1/browse')}`, {
+        headers: { Origin: 'http://localhost:5173' },
+      }),
+      ENV,
+    );
+    expect(timeoutRes.status).toBe(504);
+    expect(timeoutRes.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:5173');
+  });
 });

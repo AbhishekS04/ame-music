@@ -39,7 +39,7 @@ export function DetailHeader({ info, onPlay, onShuffle, canPlay, extra, motion }
   const setSaved = useSetListSaved();
   const library = signedIn ? info.library : null;
   return (
-    <div className="mx-(--body-gutter) mb-8 flex max-w-[1080px] flex-col items-center pt-2 text-center md:grid md:grid-cols-[240px_minmax(0,1fr)] md:grid-rows-[auto_auto_1fr] md:items-start md:gap-x-8 md:pt-4 md:text-left">
+    <div className="mx-auto mb-8 flex w-full max-w-[1160px] flex-col items-center px-(--body-gutter) pt-2 text-center md:grid md:grid-cols-[240px_minmax(0,1fr)] md:grid-rows-[auto_auto_1fr] md:items-start md:gap-x-8 md:pt-4 md:text-left">
       <div className="relative w-[min(74vw,300px)] rounded-[12px] shadow-[0_18px_36px_0_var(--radiosityShadowColor)] md:row-span-3 md:w-[240px]">
         {info.thumbnail && (
           <div className="absolute inset-0 -z-1 scale-90 opacity-35 blur-[22px] saturate-200" aria-hidden="true">
@@ -56,7 +56,7 @@ export function DetailHeader({ info, onPlay, onShuffle, canPlay, extra, motion }
         )}
       </div>
 
-      <div className="mt-5 flex max-w-[540px] flex-col items-center md:mt-2 md:items-start">
+      <div className="mt-5 flex max-w-[680px] flex-col items-center md:mt-2 md:items-start">
         <h1 className="flex items-center justify-center type-headline-medium tracking-[-0.25px] text-balance text-primary md:justify-start md:type-headline-large md:tracking-[-0.4px]">
           {info.title}
           {info.explicit && <ExplicitBadge size={16} />}
@@ -110,7 +110,7 @@ export function DetailHeader({ info, onPlay, onShuffle, canPlay, extra, motion }
       </div>
 
       {info.description && (
-        <div className="mt-4 flex max-w-[560px] items-end type-body-medium text-secondary">
+        <div className="mt-4 flex max-w-[680px] items-end type-body-medium text-secondary">
           <p className={expanded ? 'min-w-0' : 'min-w-0 line-clamp-3'}>{info.description}</p>
           {!expanded && info.description.length > 180 && (
             <button type="button" className="shrink-0 ps-1.5 type-label-small text-primary" onClick={() => setExpanded(true)}>

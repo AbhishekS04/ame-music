@@ -472,12 +472,13 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
   }
 
   public createShakaResponse(args: ShakaResponseArgs): shaka.extern.Response {
+    const proxied = rewriteMediaUrl(args.uri) !== args.uri;
     return makeResponse(
       headersToGenericObject(args.response.headers),
       args.arrayBuffer as any || new ArrayBuffer(0),
       args.response.status,
       args.uri,
-      args.response.url,
+      proxied ? args.uri : args.response.url,
       args.request,
       args.requestType
     );

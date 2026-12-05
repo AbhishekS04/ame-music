@@ -95,8 +95,8 @@ export function useLiquidGlass(ref: RefObject<HTMLElement | null>, config: Glass
 /** Moves the glossy sheen to the pointer, matching InteractiveHighlight. */
 export function pointerSheen(event: ReactPointerEvent<HTMLElement>): void {
   const rect = event.currentTarget.getBoundingClientRect();
-  event.currentTarget.style.setProperty('--glass-pointer-x', `${((event.clientX - rect.left) / rect.width) * 100}%`);
-  event.currentTarget.style.setProperty('--glass-pointer-y', `${((event.clientY - rect.top) / rect.height) * 100}%`);
+  event.currentTarget.style.setProperty('--glass-pointer-x', `${((event.clientX - rect.left) / (rect.width || 1)) * 100}%`);
+  event.currentTarget.style.setProperty('--glass-pointer-y', `${((event.clientY - rect.top) / (rect.height || 1)) * 100}%`);
   event.currentTarget.style.setProperty('--glass-pointer-alpha', '0.26');
 }
 

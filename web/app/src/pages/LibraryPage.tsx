@@ -7,6 +7,7 @@ import { TrackList } from '@/components/music/TrackList';
 import { isLibrarySection, LIBRARY_SECTIONS } from '@/data/music/library';
 import { useLibrary, useSignedIn, useYouTubeReady } from '@/data/music/queries';
 import { useYtAuth } from '@/extension/useYtAuth';
+import { useLocalHistory } from '@/playback/localHistory';
 import { PlainSkeleton } from '@/skeletons/PageSkeletons';
 import { seeAllGrid, seeAllTracks } from './pageStyles';
 
@@ -31,6 +32,7 @@ export default function LibraryPage() {
   const { missing } = useYouTubeReady();
   const auth = useYtAuth();
   const signedIn = useSignedIn();
+  const localRecent = useLocalHistory((s) => s.tracks);
   const library = useLibrary(isLibrarySection(section) ? section : 'playlists');
   const loadMore = useLoadMore(
     library.hasNextPage && !library.isFetchingNextPage && !library.isFetchNextPageError
@@ -42,6 +44,16 @@ export default function LibraryPage() {
   const title = LIBRARY_SECTIONS[section].title;
   if (missing) return <NeedsExtension what="your library" />;
   if (auth.state === 'ready' && !signedIn) {
+    if (section === 'recent' && localRecent.length > 0) {
+      return (
+        <>
+          <PageHeader title={title} contained />
+          <div className={seeAllTracks}>
+            <TrackList tracks={localRecent} variant="playlist" source={{ title, type: 'library', id: section }} />
+          </div>
+        </>
+      );
+    }
     return (
       <>
         <PageHeader title={title} />
@@ -59,7 +71,7 @@ export default function LibraryPage() {
   const tracks = library.data.pages.flatMap((page) => page.data.tracks);
   return (
     <>
-      <PageHeader title={title} />
+      <PageHeader title={title} contained={tracks.length > 0 && !grid.length} />
       {!grid.length && !tracks.length && <EmptyState title="Nothing here yet" />}
       {grid.length > 0 && (
         <ul className={seeAllGrid} data-wide={grid.every((i) => i.wide) || undefined}>

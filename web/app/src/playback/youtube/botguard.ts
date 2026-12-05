@@ -61,6 +61,7 @@ class BotguardService {
       method: 'POST',
       headers,
       body: JSON.stringify([REQUEST_KEY]),
+      signal: AbortSignal.timeout(15_000),
     });
     if (!challengeResponse.ok) throw new Error(`Create answered ${challengeResponse.status}`);
     const challenge = parseChallengeData(await challengeResponse.json());
@@ -89,12 +90,16 @@ class BotguardService {
     const generateBody = JSON.stringify([REQUEST_KEY, botguardResponse]);
     let integrityRaw: string;
     if (bridge) {
-      const integrityResponse = await bridge.call('yt.fetch', {
-        url: generateUrl,
-        method: 'POST',
-        headers,
-        body: generateBody,
-      });
+      const integrityResponse = await bridge.call(
+        'yt.fetch',
+        {
+          url: generateUrl,
+          method: 'POST',
+          headers,
+          body: generateBody,
+        },
+        { timeoutMs: 15_000 },
+      );
       if (integrityResponse.status !== 200) throw new Error(`GenerateIT answered ${integrityResponse.status}`);
       integrityRaw = integrityResponse.body;
     } else if (hasProxy()) {
@@ -102,6 +107,7 @@ class BotguardService {
         method: 'POST',
         headers,
         body: generateBody,
+        signal: AbortSignal.timeout(15_000),
       });
       if (!integrityResponse.ok) throw new Error(`GenerateIT answered ${integrityResponse.status}`);
       integrityRaw = await integrityResponse.text();
@@ -139,6 +145,10 @@ class BotguardService {
         await this.init();
         if (!this.minter) return undefined;
         const token = await this.minter.mintAsWebsafeString(contentBinding);
+        if (this.tokens.size >= 200) {
+          const oldest = this.tokens.keys().next().value;
+          if (oldest !== undefined) this.tokens.delete(oldest);
+        }
         this.tokens.set(contentBinding, token);
         trackLog.d('WebPO token minted', contentBinding);
         return token;
