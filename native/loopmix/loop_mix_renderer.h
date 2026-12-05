@@ -28,7 +28,7 @@ struct Envelope {
   /** Interpolate in the log domain (a frequency sweep). */
   bool exponential = false;
 
-  bool empty() const { return times.empty(); }
+  bool empty() const { return times.empty() || values.empty(); }
   float at(double time) const;
 };
 
@@ -40,7 +40,15 @@ struct Biquad {
 
   void lowShelf(double sampleRate, double frequency, double gainDb);
   void highPass(double sampleRate, double frequency, double q);
-  void bypass() { b0 = 1; b1 = b2 = a1 = a2 = 0; }
+  void resetState() {
+    z1[0] = z1[1] = 0.f;
+    z2[0] = z2[1] = 0.f;
+  }
+  void bypass() {
+    b0 = 1.f;
+    b1 = b2 = a1 = a2 = 0.f;
+    resetState();
+  }
   inline float tick(int channel, float x) {
     const float y = b0 * x + z1[channel];
     z1[channel] = b1 * x - a1 * y + z2[channel];
@@ -108,10 +116,11 @@ struct Deck {
 
 class Renderer {
  public:
-  Renderer(int sampleRate);
+  explicit Renderer(int sampleRate);
 
   Deck& deck(int index) { return decks_[index]; }
   int sampleRate() const { return sampleRate_; }
+  bool isPrepared() const { return prepared_; }
 
   /** Call once both decks are filled in, before the first [render]. */
   void prepare();
@@ -129,6 +138,7 @@ class Renderer {
   void renderDeck(Deck& deck, int64_t frame, int frames);
 
   int sampleRate_;
+  bool prepared_ = false;
   Deck decks_[2];
   std::vector<float> inLeft_, inRight_, outLeft_, outRight_;
   std::vector<float> mixLeft_, mixRight_;

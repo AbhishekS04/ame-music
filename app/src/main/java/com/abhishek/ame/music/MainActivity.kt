@@ -994,8 +994,10 @@ private fun AmeApp(
      */
     val updateNotice = updateAvailable
 
-    LaunchedEffect(updateNotice, selectedTab) {
-        if (updateNotice != null && !updateDialogShown && selectedTab != TAB_SETTINGS) {
+    LaunchedEffect(updateNotice, selectedTab, route, detail) {
+        if (updateNotice != null && !updateDialogShown &&
+            selectedTab == TAB_HOME && route == null && detail == null
+        ) {
             updateDialogShown = true
             showUpdateDialog = true
         }
@@ -4110,7 +4112,7 @@ Box(
                     songActions != null ||
                     browseActions != null ||
                     showSpotifyImportDialog ||
-                    (showUpdateDialog && onboardingComplete && selectedTab != TAB_SETTINGS && updateNotice != null) ||
+                    (showUpdateDialog && onboardingComplete && selectedTab == TAB_HOME && route == null && detail == null && updateNotice != null) ||
                     (announcement != null && onboardingComplete && !showUpdateDialog) ||
                     (showCrashReport && pendingCrashReport != null && onboardingComplete && !showUpdateDialog && announcement == null) ||
                     showLyricsSources ||
@@ -5971,8 +5973,15 @@ Box(
             }
         }
 
-        // ---- Update available (once per launch; held until the welcome is done; suppressed on settings) ----
-        if (showUpdateDialog && onboardingComplete && selectedTab != TAB_SETTINGS) {
+        // Auto-dismiss if the user navigates off the Home screen (e.g., opens Settings or Updates)
+        LaunchedEffect(selectedTab, route, detail) {
+            if ((selectedTab != TAB_HOME || route != null || detail != null) && showUpdateDialog) {
+                showUpdateDialog = false
+            }
+        }
+
+        // ---- Update available (once per launch; held until the welcome is done; Home screen only) ----
+        if (showUpdateDialog && onboardingComplete && selectedTab == TAB_HOME && route == null && detail == null) {
             updateNotice?.let { update ->
                 UpdateAvailableDialog(
                     version = update.version,

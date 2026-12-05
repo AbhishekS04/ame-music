@@ -52,6 +52,34 @@ object AudioEffects {
             .apply()
     }
 
+    /** Exports saved audio effect settings (reverb, speed, pitch) for backup. */
+    fun exportPrefs(context: Context): Map<String, Any?> {
+        load(context.applicationContext)
+        return prefs?.all?.toMap() ?: mapOf(
+            KEY_REVERB to _reverb.value,
+            KEY_SPEED to _speed.value,
+            KEY_PITCH to _pitch.value,
+        )
+    }
+
+    /** Restores saved audio effect settings from backup and refreshes live flows. */
+    fun importPrefs(context: Context, values: Map<String, Any?>) {
+        load(context.applicationContext)
+        val store = prefs ?: return
+        val rev = (values[KEY_REVERB] as? Float)?.coerceIn(0f, 1f) ?: 0f
+        val spd = (values[KEY_SPEED] as? Float)?.coerceIn(0.25f, 3.0f) ?: 1f
+        val pch = (values[KEY_PITCH] as? Float)?.coerceIn(0.25f, 3.0f) ?: 1f
+        store.edit()
+            .clear()
+            .putFloat(KEY_REVERB, rev)
+            .putFloat(KEY_SPEED, spd)
+            .putFloat(KEY_PITCH, pch)
+            .apply()
+        _reverb.value = rev
+        _speed.value = spd
+        _pitch.value = pch
+    }
+
     private const val FILE_NAME = "audio_effects_prefs"
     private const val KEY_REVERB = "reverb"
     private const val KEY_SPEED = "speed"

@@ -464,7 +464,12 @@ fun latestIncomingCue(length: Double): Double =
  * an arrangement overlap or a stretch can still carry a cue past the line.
  */
 private fun capIncomingSkip(plan: TransitionPlan, nextAnalysis: TrackAnalysis, nextLength: Double): TransitionPlan {
-    val latest = latestIncomingCue(nextLength)
+    val maxByClearance = if (nextLength.isFinite() && nextLength > MIN_INCOMING_CLEARANCE_SECONDS) {
+        nextLength - MIN_INCOMING_CLEARANCE_SECONDS
+    } else {
+        Double.POSITIVE_INFINITY
+    }
+    val latest = min(latestIncomingCue(nextLength), maxByClearance)
     if (plan.incomingCueTime <= latest) return plan
     val beat = nextAnalysis.beatInterval.orZero().takeIf { it > 0 }
         ?: if (nextAnalysis.bpm.orZero() > 0) 60 / nextAnalysis.bpm else 0.0
@@ -538,7 +543,7 @@ private fun phraseBarPlan(
     // track's first bar lands on a downbeat rather than mid-phrase.
     val contentEnd = analysis.contentEndTime.orZero().takeIf { it != 0.0 } ?: length
     val anchor = min(mixAnchor, contentEnd).coerceAtMost(length)
-    val gridTrusted = analysis.beatConfidence.orZero() >= MIN_DJ_CONFIDENCE
+    val gridTrusted = outgoingGridConfidence(analysis) >= MIN_DJ_CONFIDENCE
     val mixEnd = if (gridTrusted) onDownbeatBefore(analysis, anchor, BEATS_PER_BAR * beatSeconds) else anchor
     if (mixEnd <= 0) return null
 
@@ -572,7 +577,7 @@ private fun phraseBarPlan(
     val alignedIncomingBpm = alignTempoOctave(outgoingBpm, nextBpm)
     val tempoFar = nextBpm > 0 && !stretchReachable(outgoingBpm, nextBpm)
     val mediaRatio =
-        if (nextBpm > 0 && !tempoFar) roundRate(1.0 / normalizedTempoRatio(outgoingBpm, nextBpm)) else 1.0
+        if (beatmatched && nextBpm > 0 && !tempoFar) roundRate(1.0 / normalizedTempoRatio(outgoingBpm, nextBpm)) else 1.0
     val incomingPlaybackRate = incomingRateFor(mediaRatio, advanced)
     val outgoingPlaybackRate = outgoingRateFor(mediaRatio, advanced)
     val incomingBeatSeconds = if (alignedIncomingBpm > 0) 60.0 / alignedIncomingBpm else beatSeconds
@@ -1208,11 +1213,11 @@ private class PairTraits(analysis: TrackAnalysis, nextAnalysis: TrackAnalysis) {
 
     /** Both grids trusted and the stretch will match the tempi, so the beats can be held in phase. */
     val phaseLockable = currentBpm > 0 && nextBpm > 0 && !tempoFar &&
-        analysis.beatConfidence.orZero() >= MIN_BEATMATCH_CONFIDENCE &&
-        nextAnalysis.beatConfidence.orZero() >= MIN_BEATMATCH_CONFIDENCE
+        outgoingGridConfidence(analysis) >= MIN_BEATMATCH_CONFIDENCE &&
+        incomingGridConfidence(nextAnalysis) >= MIN_BEATMATCH_CONFIDENCE
 
     /** Whether the outgoing grid is trusted enough to place a transition's edges on. */
-    val outgoingGrid = currentBpm > 0 && analysis.beatConfidence.orZero() >= MIN_DJ_CONFIDENCE
+    val outgoingGrid = currentBpm > 0 && outgoingGridConfidence(analysis) >= MIN_DJ_CONFIDENCE
     val outgoingMeanEnergy = meanEnergy(analysis.energyCurve)
     val incomingMeanEnergy = meanEnergy(nextAnalysis.energyCurve)
 }
@@ -1566,6 +1571,28 @@ private fun planTransitionInner(
 
     val nextLength = max(nextAnalysis.duration.orZero(), trackDurationSeconds(nextTrack))
 
+    // Short incoming interlude/skit: avoid DJ filter sweeps, cue jumps, or tempo
+    // stretching into a track too brief to absorb them; degrade cleanly to a
+    // short equal-power crossfade at the real content end.
+    if (nextLength > 0.0 && nextLength < MIN_SMART_DURATION_SECONDS) {
+        val shortFade = min(standardFade, max(minFadeSeconds, nextLength * 0.25))
+        val transitionStart = max(0.0, finalMixAnchor - shortFade)
+        val incomingCueTime = incomingStartPoint(nextAnalysis).coerceAtMost(max(0.0, nextLength - shortFade))
+        val started = playbackTime >= transitionStart
+        return TransitionPlan(
+            shouldStart = started,
+            markerVisible = true,
+            transitionStart = transitionStart,
+            transitionEnd = finalMixAnchor,
+            fadeSeconds = finalMixAnchor - transitionStart,
+            transitionStyle = TransitionStyle.EQUAL_POWER,
+            incomingCueTime = incomingCueTime,
+            incomingHandoffTime = incomingCueTime,
+            policyReasons = policy.reasons + "short-incoming-track",
+            reason = if (started) "smart-short-incoming-crossfade" else "before-short-incoming-crossfade",
+        )
+    }
+
     // A pair no speed-up can match that also clashes in key or sings on both
     // sides has nothing a DJ gesture can fix: every one of them put two loud,
     // unsynced songs on top of each other mid-arrangement. The listener's own
@@ -1700,18 +1727,26 @@ private fun mixPlan(
     } else {
         1.0
     }
-    val (overlap, transitionBeats, incomingPlaybackRate) = adaptiveOverlap(
+    val (overlap, transitionBeats, rawIncomingPlaybackRate) = adaptiveOverlap(
         analysis, nextAnalysis, traits, energy, filterVariant,
     )
     val handoffBpm = if (currentBpm > 0) currentBpm else nextBpm
-    // Advanced also blends any pair a speed-up matches on two trusted grids —
-    // the 5-10% apart that used to be left to a filter ride.
-    val sameBeatBlend = (traits == null || incomingPlaybackRate >= 1.0) && (
-        currentBpm > 0 && nextBpm > 0 &&
-            abs(1 - normalizedTempoRatio(currentBpm, nextBpm)) <= 0.05 &&
-            (analysis.beatConfidence.orZero() >= 0.2 || nextAnalysis.beatConfidence.orZero() >= 0.2) ||
-            traits?.phaseLockable == true
-        )
+    // Beatmatched DJ blends require *both* sides to have trusted beat grids
+    // (>= MIN_BEATMATCH_CONFIDENCE) and tempi inside the transparent stretch window
+    // so rubato intros/outros or weak tracks always fall back cleanly to DJ_FILTER.
+    val bothGridsTrusted = outgoingGridConfidence(analysis) >= MIN_BEATMATCH_CONFIDENCE &&
+        incomingGridConfidence(nextAnalysis) >= MIN_BEATMATCH_CONFIDENCE
+    val sameBeatBlend = currentBpm in MIN_BPM..MAX_BPM &&
+        nextBpm in MIN_BPM..MAX_BPM &&
+        bothGridsTrusted &&
+        stretchReachable(currentBpm, nextBpm) &&
+        (traits?.phaseLockable == true || abs(1 - normalizedTempoRatio(currentBpm, nextBpm)) <= 0.05)
+    // Never time-stretch an incoming track when we are not beatmatching it.
+    val incomingPlaybackRate = if (sameBeatBlend) {
+        incomingRateFor(rawIncomingPlaybackRate, traits != null)
+    } else {
+        1.0
+    }
     val outgoingArrangementOverlap =
         if (sameBeatBlend && mixOutType == "content_end") {
             min(ARRANGEMENT_OVERLAP_BEATS * 60 / currentBpm, MAX_DISCARDED_MUSIC_SECONDS)
@@ -1809,7 +1844,7 @@ private fun mixPlan(
         finalIncomingCueTime = rawIncomingCueTime
     }
 
-    val alignedOverlap = mixEnd - transitionStart
+    val alignedOverlap = (mixEnd - transitionStart).coerceAtLeast(0.0)
     val hasBassContent = analysis.lowEnergyCurve.isNotEmpty() || nextAnalysis.lowEnergyCurve.isNotEmpty()
     val measuredVocalOverlap = plannedVocalOverlap(
         analysis = analysis,
@@ -1844,7 +1879,7 @@ private fun mixPlan(
         handoffDuration = alignedOverlap,
         incomingCueTime = finalIncomingCueTime,
         incomingHandoffTime = incomingHandoffTime,
-        incomingPlaybackRate = incomingRateFor(incomingPlaybackRate, traits != null),
+        incomingPlaybackRate = incomingPlaybackRate,
         outgoingPlaybackRate = outgoingRateFor(incomingPlaybackRate, traits != null),
         pickupSeconds = pickupSeconds,
         transitionBeats = transitionBeats,

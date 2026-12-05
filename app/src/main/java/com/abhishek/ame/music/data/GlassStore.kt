@@ -201,6 +201,24 @@ class GlassStore(private val context: Context) {
     val customised: Boolean
         get() = prefs.all.keys.any { it != KEY_PROFILE }
 
+    /** Snapshot of all Liquid Glass profile & tuning preferences for backup export. */
+    fun exportPrefs(): Map<String, Any?> = buildMap {
+        put(KEY_PROFILE, _profile.value.key)
+        putAll(prefs.all)
+    }
+
+    /** Restores Liquid Glass preferences from backup and refreshes active state flows. */
+    fun importPrefs(values: Map<String, Any?>) {
+        prefs.edit().apply {
+            clear()
+            writeAllPrefs(this, values)
+        }.apply()
+        _profile.value = GlassProfile.entries.firstOrNull { it.key == prefs.getString(KEY_PROFILE, null) }
+            ?: defaultProfile(context)
+        _config.value = read()
+        _barFolds.value = prefs.getBoolean(KEY_BAR_FOLDS, true)
+    }
+
     private fun putFloat(key: String, value: Float) {
         prefs.edit().putFloat(key, value).apply()
         _config.value = read()
@@ -300,6 +318,22 @@ class GlassStore(private val context: Context) {
     }
 }
 
+private fun writeAllPrefs(
+    editor: android.content.SharedPreferences.Editor,
+    values: Map<String, Any?>,
+) {
+    values.forEach { (key, value) ->
+        when (value) {
+            is String -> editor.putString(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is Boolean -> editor.putBoolean(key, value)
+            is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+        }
+    }
+}
+
 private fun migratePrefs(context: Context, legacyName: String, newName: String) {
     val app = context.applicationContext
     val newPrefs = app.getSharedPreferences(newName, Context.MODE_PRIVATE)
@@ -307,15 +341,6 @@ private fun migratePrefs(context: Context, legacyName: String, newName: String) 
     val legacy = app.getSharedPreferences(legacyName, Context.MODE_PRIVATE)
     if (legacy.all.isEmpty()) return
     newPrefs.edit().apply {
-        legacy.all.forEach { (key, value) ->
-            when (value) {
-                is String -> putString(key, value)
-                is Int -> putInt(key, value)
-                is Long -> putLong(key, value)
-                is Float -> putFloat(key, value)
-                is Boolean -> putBoolean(key, value)
-                is Set<*> -> @Suppress("UNCHECKED_CAST") putStringSet(key, value as Set<String>)
-            }
-        }
+        writeAllPrefs(this, legacy.all)
     }.apply()
 }

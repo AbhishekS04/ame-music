@@ -54,10 +54,8 @@ val BuiltInPresets = listOf(
 )
 
 class EffectPresetStore(context: Context) {
-    private val prefs = context.getSharedPreferences("effect_presets", Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true }
-
-    private val _presets = MutableStateFlow(BuiltInPresets + loadCustom())
+    private val appContext = context.applicationContext
+    private val _presets = sharedFlow(appContext)
     val presets: StateFlow<List<EffectPreset>> = _presets.asStateFlow()
 
     fun save(name: String, speed: Float, pitch: Float, reverb: Float): EffectPreset {
@@ -69,27 +67,54 @@ class EffectPresetStore(context: Context) {
             reverbAmount = reverb,
             builtIn = false,
         )
-        _presets.value = _presets.value + preset
-        persist()
+        val next = _presets.value + preset
+        _presets.value = next
+        persistCustom(appContext, next.filter { !it.builtIn })
         return preset
     }
 
     fun delete(id: String) {
-        _presets.value = _presets.value.filterNot { it.id == id && !it.builtIn }
-        persist()
+        val next = _presets.value.filterNot { it.id == id && !it.builtIn }
+        _presets.value = next
+        persistCustom(appContext, next.filter { !it.builtIn })
     }
 
-    private fun persist() {
-        val custom = _presets.value.filter { !it.builtIn }
-        prefs.edit().putString("custom_presets", json.encodeToString(serializer, custom)).apply()
-    }
+    companion object {
+        private val serializer = ListSerializer(EffectPreset.serializer())
+        private val json = Json { ignoreUnknownKeys = true }
 
-    private fun loadCustom(): List<EffectPreset> {
-        val raw = prefs.getString("custom_presets", null) ?: return emptyList()
-        return runCatching { json.decodeFromString(serializer, raw) }.getOrDefault(emptyList())
-    }
+        @Volatile
+        private var sharedPresets: MutableStateFlow<List<EffectPreset>>? = null
 
-    private companion object {
-        val serializer = ListSerializer(EffectPreset.serializer())
+        private fun prefs(context: Context) =
+            context.applicationContext.getSharedPreferences("effect_presets", Context.MODE_PRIVATE)
+
+        private fun sharedFlow(context: Context): MutableStateFlow<List<EffectPreset>> =
+            sharedPresets ?: synchronized(this) {
+                sharedPresets ?: MutableStateFlow(BuiltInPresets + loadCustom(context)).also {
+                    sharedPresets = it
+                }
+            }
+
+        private fun loadCustom(context: Context): List<EffectPreset> {
+            val raw = prefs(context).getString("custom_presets", null) ?: return emptyList()
+            return runCatching { json.decodeFromString(serializer, raw) }.getOrDefault(emptyList())
+        }
+
+        private fun persistCustom(context: Context, custom: List<EffectPreset>) {
+            prefs(context).edit()
+                .putString("custom_presets", json.encodeToString(serializer, custom))
+                .apply()
+        }
+
+        /** Exports user-created effect presets for backup. */
+        fun exportCustomPresets(context: Context): List<EffectPreset> = loadCustom(context)
+
+        /** Replaces user-created effect presets from backup and updates live observers. */
+        fun importCustomPresets(context: Context, presets: List<EffectPreset>) {
+            val custom = presets.map { it.copy(builtIn = false) }
+            persistCustom(context, custom)
+            sharedFlow(context).value = BuiltInPresets + custom
+        }
     }
 }

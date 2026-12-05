@@ -28,6 +28,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -47,10 +48,15 @@ object VocalSpectrogram {
      * padded frame, all of which mean "no mask available" rather than an error.
      */
     fun compute(left: FloatArray, right: FloatArray, rate: Double = sampleRate): Spectrogram? {
-        if (!available || left.isEmpty() || left.size != right.size) return null
+        if (!available || left.isEmpty() || left.size != right.size || !rate.isFinite() || rate <= 0.0) {
+            return null
+        }
+        val binCount = bins
+        if (binCount <= 0) return null
         val values = nativeCompute(left, right, rate)
-        if (values.isEmpty()) return null
-        return Spectrogram(values, frames = values.size / (CHANNELS * bins), bins = bins)
+        val stride = CHANNELS * binCount
+        if (values.isEmpty() || values.size < stride || values.size % stride != 0) return null
+        return Spectrogram(values, frames = values.size / stride, bins = binCount)
     }
 
     /**
@@ -105,33 +111,91 @@ class VocalTracker(
 
     @Volatile private var session: OrtSession? = null
     @Volatile private var sessionThreads = 0
+    private var reusableBacking: ByteBuffer? = null
     private val lock = Any()
 
-    private fun session(): OrtSession? {
-        val threads = inferenceThreads()
+    /**
+     * Returns an open [OrtSession] configured for the current thread budget.
+     * Must be called while holding [lock] so [release] or a thread-count change
+     * can never close a native session while another thread is inside `run()`.
+     */
+    private fun sessionLocked(): OrtSession? {
+        val threads = inferenceThreads().coerceIn(1, MAX_INFERENCE_THREADS)
         session?.takeIf { sessionThreads == threads }?.let { return it }
-        synchronized(lock) {
-            session?.takeIf { sessionThreads == threads }?.let { return it }
-            runCatching { session?.close() }
-            session = null
-            return runCatching {
-                val file = File(modelPath())
-                val options = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(threads)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    // Same reasoning as BeatTracker: the arena retains every block it allocates for
-                    // the life of the session, which a backgrounded music player cannot justify.
-                    setCPUArenaAllocator(false)
-                    setMemoryPatternOptimization(false)
+        runCatching { session?.close() }
+        session = null
+        sessionThreads = 0
+        return runCatching {
+            val file = File(modelPath())
+            if (!file.exists() || file.length() <= 0L) {
+                AnalysisLog.warn("Vocal model file missing or empty: ${file.absolutePath}")
+                return null
+            }
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(threads)
+                // Keep inter-op execution single-threaded so ORT does not spin up a
+                // second thread pool that contends with real-time audio/UI threads.
+                options.setInterOpNumThreads(1)
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // Same reasoning as BeatTracker: the arena retains every block it allocates for
+                // the life of the session, which a backgrounded music player cannot justify.
+                options.setCPUArenaAllocator(false)
+                options.setMemoryPatternOptimization(false)
+                OrtEnvironment.getEnvironment().createSession(file.absolutePath, options).also {
+                    session = it
+                    sessionThreads = threads
                 }
-                OrtEnvironment.getEnvironment().createSession(file.absolutePath, options)
-                    .also {
-                        session = it
-                        sessionThreads = threads
-                    }
-            }.onFailure { AnalysisLog.warn("Vocal model unavailable; no mask will be produced", it) }
-                .getOrNull()
+            }
+        }.onFailure { AnalysisLog.warn("Vocal model unavailable; no mask will be produced", it) }
+            .getOrNull()
+    }
+
+    /**
+     * Reuses a single ~15.7 MB native [ByteBuffer] across all windows of an analysis pass
+     * (cleared in [release]) instead of allocating ~80 MB/track of DirectByteBuffers whose
+     * native memory waits on GC finalization. Must be called under [lock].
+     */
+    private fun backingLocked(requiredBytes: Int): ByteBuffer {
+        val current = reusableBacking
+        if (current != null && current.capacity() == requiredBytes) {
+            return current
         }
+        return ByteBuffer.allocateDirect(requiredBytes)
+            .order(ByteOrder.nativeOrder())
+            .also { reusableBacking = it }
+    }
+
+    private class PreparedInput(val frames: Int, val bins: Int)
+
+    /**
+     * Separate stack frame from [track] so the resampled stereo arrays and the
+     * ~15.7 MB Java `FloatArray` STFT are eligible for GC before `active.run()`
+     * allocates open-unmix's inference workspace. Must be called under [lock].
+     */
+    private fun prepareIntoBackingLocked(
+        left: FloatArray,
+        right: FloatArray,
+        rate: Double,
+    ): PreparedInput? {
+        val targetRate = VocalSpectrogram.sampleRate
+        val sameRate = abs(rate - targetRate) <= 1.0
+        val resampledLeft = if (sameRate) left else MelSpectrogram.resample(left, rate, targetRate) ?: return null
+        if (Thread.currentThread().isInterrupted) return null
+        val resampledRight = if (sameRate) right else MelSpectrogram.resample(right, rate, targetRate) ?: return null
+        if (Thread.currentThread().isInterrupted) return null
+
+        val spectrogram = VocalSpectrogram.compute(resampledLeft, resampledRight) ?: return null
+        if (spectrogram.frames <= 0) return null
+        if (spectrogram.frames > FIXED_FRAMES) {
+            AnalysisLog.warn("Window of ${spectrogram.frames} frames exceeds the model's $FIXED_FRAMES")
+            return null
+        }
+
+        val bins = spectrogram.bins
+        val requiredBytes = VocalSpectrogram.CHANNELS * bins * FIXED_FRAMES * Float.SIZE_BYTES
+        val backing = backingLocked(requiredBytes)
+        fillFixedFrames(backing.asFloatBuffer(), spectrogram.values, bins, spectrogram.frames)
+        return PreparedInput(frames = spectrogram.frames, bins = bins)
     }
 
     /**
@@ -142,54 +206,50 @@ class VocalTracker(
      * rather than chunked, because a transition never needs more than one window.
      */
     fun track(left: FloatArray, right: FloatArray, rate: Double): FloatArray? {
-        if (!VocalSpectrogram.available) return null
-        val resampledLeft = MelSpectrogram.resample(left, rate, VocalSpectrogram.sampleRate) ?: return null
-        val resampledRight = MelSpectrogram.resample(right, rate, VocalSpectrogram.sampleRate) ?: return null
-
-        val started = System.currentTimeMillis()
-        val spectrogram = VocalSpectrogram.compute(resampledLeft, resampledRight) ?: return null
-        if (spectrogram.frames > FIXED_FRAMES) {
-            AnalysisLog.warn("Window of ${spectrogram.frames} frames exceeds the model's $FIXED_FRAMES")
+        if (!VocalSpectrogram.available || left.isEmpty() || left.size != right.size ||
+            !rate.isFinite() || rate <= 0.0 || Thread.currentThread().isInterrupted
+        ) {
             return null
         }
-        val active = session() ?: return null
 
-        return runCatching {
-            val bins = spectrogram.bins
-            // Direct, and sized for the model rather than for the input, so the
-            // ~16MB of mix never lands on the Java heap and ORT reads it where it
-            // lies instead of copying it into native memory. Both matter: this
-            // runs on devices whose whole Java heap is 256MB, and the two copies
-            // this replaces were together enough to end the process.
-            val backing = ByteBuffer
-                .allocateDirect(VocalSpectrogram.CHANNELS * bins * FIXED_FRAMES * Float.SIZE_BYTES)
-                .order(ByteOrder.nativeOrder())
-            fillFixedFrames(backing.asFloatBuffer(), spectrogram.values, bins, spectrogram.frames)
-            val environment = OrtEnvironment.getEnvironment()
-            val shape = longArrayOf(1, VocalSpectrogram.CHANNELS.toLong(), bins.toLong(), FIXED_FRAMES.toLong())
+        val started = System.currentTimeMillis()
+        return synchronized(lock) {
+            if (Thread.currentThread().isInterrupted) return null
+            val active = sessionLocked() ?: return null
+            runCatching {
+                val prepared = prepareIntoBackingLocked(left, right, rate) ?: return null
+                if (Thread.currentThread().isInterrupted) return null
+                val backing = reusableBacking ?: return null
+                val bins = prepared.bins
+                val frames = prepared.frames
+                val inputName = active.inputNames.firstOrNull() ?: return null
+                val environment = OrtEnvironment.getEnvironment()
+                val shape = longArrayOf(1, VocalSpectrogram.CHANNELS.toLong(), bins.toLong(), FIXED_FRAMES.toLong())
 
-            // A fresh view per reader rather than rewinding one: FloatBuffer's own
-            // rewind() and position(int) are Java 9 covariant overrides that
-            // Android's FloatBuffer does not declare, so they compile against the
-            // current SDK and throw NoSuchMethodError on the API 28 devices this
-            // has to run on. asFloatBuffer() hands back a view at position 0 and
-            // has been there since API 1.
-            OnnxTensor.createTensor(environment, backing.asFloatBuffer(), shape).use { tensor ->
-                active.run(mapOf(active.inputNames.first() to tensor)).use { outputs ->
-                    // The output tensor's buffer, not `outputs.get(0).value`: that
-                    // property boxes this [1, 2, bins, FIXED_FRAMES] result into
-                    // one FloatArray per bin per channel — 4098 objects and ~16MB
-                    // per call — when the only thing read from it is a band
-                    // average.
-                    val target = (outputs.get(0) as OnnxTensor).floatBuffer
-                    val curve = reduceToBandCurve(backing.asFloatBuffer(), target, bins, spectrogram.frames)
-                    AnalysisLog.warn("vocal mask ${spectrogram.frames} frames in " +
-                            "${System.currentTimeMillis() - started}ms",
-                    )
-                    curve
+                // A fresh view per reader rather than rewinding one: FloatBuffer's own
+                // rewind() and position(int) are Java 9 covariant overrides that
+                // Android's FloatBuffer does not declare, so they compile against the
+                // current SDK and throw NoSuchMethodError on the API 28 devices this
+                // has to run on. asFloatBuffer() hands back a view at position 0 and
+                // has been there since API 1.
+                OnnxTensor.createTensor(environment, backing.asFloatBuffer(), shape).use { tensor ->
+                    active.run(mapOf(inputName to tensor)).use { outputs ->
+                        if (outputs.size() < 1) return null
+                        // The output tensor's buffer, not `outputs.get(0).value`: that
+                        // property boxes this [1, 2, bins, FIXED_FRAMES] result into
+                        // one FloatArray per bin per channel — 4098 objects and ~16MB
+                        // per call — when the only thing read from it is a band
+                        // average.
+                        val target = (outputs.get(0) as? OnnxTensor)?.floatBuffer ?: return null
+                        val curve = reduceToBandCurve(backing.asFloatBuffer(), target, bins, frames)
+                        AnalysisLog.warn(
+                            "vocal mask $frames frames in ${System.currentTimeMillis() - started}ms",
+                        )
+                        curve
+                    }
                 }
-            }
-        }.onFailure { AnalysisLog.warn("Vocal inference failed", it) }.getOrNull()
+            }.onFailure { AnalysisLog.warn("Vocal inference failed", it) }.getOrNull()
+        }
     }
 
     /**
@@ -236,6 +296,11 @@ class VocalTracker(
             .toInt().coerceAtMost(bins - 1)
         if (highBin <= lowBin || usableFrames <= 0) return FloatArray(0)
 
+        val requiredElements = VocalSpectrogram.CHANNELS * bins * FIXED_FRAMES
+        if (mix.limit() < requiredElements || target.limit() < requiredElements) {
+            return FloatArray(0)
+        }
+
         val curve = FloatArray(usableFrames)
         for (frame in 0 until usableFrames) {
             var sum = 0.0
@@ -247,10 +312,14 @@ class VocalTracker(
                     // get, so neither view's position matters.
                     val index = (channel * bins + bin) * FIXED_FRAMES + frame
                     val mixValue = mix.get(index)
-                    if (mixValue <= 1e-6f) continue
-                    val ratio = target.get(index) / mixValue
-                    sum += ratio.coerceIn(0f, 1f)
-                    count += 1
+                    if (!mixValue.isFinite() || mixValue <= 1e-6f) continue
+                    val targetValue = target.get(index)
+                    if (!targetValue.isFinite()) continue
+                    val ratio = targetValue / mixValue
+                    if (ratio.isFinite()) {
+                        sum += ratio.coerceIn(0f, 1f)
+                        count += 1
+                    }
                 }
             }
             curve[frame] = if (count > 0) (sum / count).toFloat() else 0f
@@ -263,13 +332,19 @@ class VocalTracker(
             runCatching { session?.close() }
             session = null
             sessionThreads = 0
+            reusableBacking = null
         }
     }
 
     companion object {
         private const val TAG = "AmeVocalTracker"
+
+        /** Cap intra-op worker threads to prevent starving audio/UI cores on mobile devices. */
+        private const val MAX_INFERENCE_THREADS = 4
+
         /** The weights this tracker needs, named once for every build that ships them. */
         const val MODEL_ASSET = "vocals_umxhq_int8.onnx"
+
         /** The model's fixed input width, ~22.8 s, chosen upstream to cover a transition overlap. */
         const val FIXED_FRAMES = 960
 

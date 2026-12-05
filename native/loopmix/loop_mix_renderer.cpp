@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace ame::loopmix {
 
@@ -16,67 +17,117 @@ constexpr int kControlFrames = 64;
 constexpr double kFadeSeconds = 0.025;
 constexpr double kPi = 3.14159265358979323846;
 
+/** Pre-allocated audio-thread working buffer size (matches PrecisionAudioSink::DEFAULT_CAPACITY_FRAMES). */
+constexpr int kInitialBlockFrames = 4096;
+/** Maximum safe double-to-int64 conversion ceiling (well below INT64_MAX). */
+constexpr double kMaxInt64Release = 4.0e18;
+
+/**
+ * Bit-level finite check that remains reliable even when compiled with -ffast-math.
+ * Replaces NaN / Inf with 0.0f and clamps extreme values to avoid poisoning downstream IIR stages.
+ */
+inline float SanitizeSample(float x) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  if ((bits & 0x7f800000u) == 0x7f800000u) return 0.0f;
+  if (x > 8.0f) return 8.0f;
+  if (x < -8.0f) return -8.0f;
+  return x;
+}
+
+inline bool IsFiniteDouble(double x) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+
 }  // namespace
 
 float Envelope::at(double time) const {
-  if (times.empty()) return 0;
-  if (time <= times.front()) return values.front();
-  if (time >= times.back()) return values.back();
+  const size_t count = std::min(times.size(), values.size());
+  if (count == 0) return 0.f;
+  if (time <= times[0]) return values[0];
+  if (time >= times[count - 1]) return values[count - 1];
   // Envelopes are a handful of points; a linear scan beats a search's branches.
   size_t i = 1;
-  while (i < times.size() && times[i] < time) ++i;
+  while (i < count && times[i] < time) ++i;
+  if (i >= count) return values[count - 1];
   const double t0 = times[i - 1], t1 = times[i];
-  const double f = t1 > t0 ? (time - t0) / (t1 - t0) : 1.0;
+  const double f = t1 > t0 ? std::clamp((time - t0) / (t1 - t0), 0.0, 1.0) : 1.0;
   const double v0 = values[i - 1], v1 = values[i];
   if (exponential && v0 > 0 && v1 > 0) return float(v0 * std::pow(v1 / v0, f));
   return float(v0 + (v1 - v0) * f);
 }
 
 void Biquad::lowShelf(double sampleRate, double frequency, double gainDb) {
+  if (sampleRate <= 0.0 || !IsFiniteDouble(frequency) || !IsFiniteDouble(gainDb)) {
+    bypass();
+    return;
+  }
+  const double safeFreq = std::clamp(frequency, 10.0, sampleRate * 0.45);
+  const double safeDb = std::clamp(gainDb, -48.0, 24.0);
   // RBJ cookbook, shelf slope 1: the Web Audio lowshelf the web player's EQ uses.
-  const double a = std::pow(10.0, gainDb / 40.0);
-  const double w0 = 2 * kPi * frequency / sampleRate;
+  const double a = std::pow(10.0, safeDb / 40.0);
+  const double w0 = 2.0 * kPi * safeFreq / sampleRate;
   const double cosw = std::cos(w0), sinw = std::sin(w0);
-  const double alpha = sinw / 2 * std::sqrt(2.0);
-  const double sq = 2 * std::sqrt(a) * alpha;
-  const double a0 = (a + 1) + (a - 1) * cosw + sq;
-  b0 = float(a * ((a + 1) - (a - 1) * cosw + sq) / a0);
-  b1 = float(2 * a * ((a - 1) - (a + 1) * cosw) / a0);
-  b2 = float(a * ((a + 1) - (a - 1) * cosw - sq) / a0);
-  a1 = float(-2 * ((a - 1) + (a + 1) * cosw) / a0);
-  a2 = float(((a + 1) + (a - 1) * cosw - sq) / a0);
+  const double alpha = sinw / 2.0 * std::sqrt(2.0);
+  const double sq = 2.0 * std::sqrt(a) * alpha;
+  const double a0 = (a + 1.0) + (a - 1.0) * cosw + sq;
+  if (std::abs(a0) < 1e-12) {
+    bypass();
+    return;
+  }
+  b0 = float(a * ((a + 1.0) - (a - 1.0) * cosw + sq) / a0);
+  b1 = float(2.0 * a * ((a - 1.0) - (a + 1.0) * cosw) / a0);
+  b2 = float(a * ((a + 1.0) - (a - 1.0) * cosw - sq) / a0);
+  a1 = float(-2.0 * ((a - 1.0) + (a + 1.0) * cosw) / a0);
+  a2 = float(((a + 1.0) + (a - 1.0) * cosw - sq) / a0);
 }
 
 void Biquad::highPass(double sampleRate, double frequency, double q) {
-  const double w0 = 2 * kPi * frequency / sampleRate;
+  if (sampleRate <= 0.0 || !IsFiniteDouble(frequency) || !IsFiniteDouble(q) || q <= 0.0) {
+    bypass();
+    return;
+  }
+  const double safeFreq = std::clamp(frequency, 10.0, sampleRate * 0.45);
+  const double safeQ = std::clamp(q, 0.1, 10.0);
+  const double w0 = 2.0 * kPi * safeFreq / sampleRate;
   const double cosw = std::cos(w0), sinw = std::sin(w0);
-  const double alpha = sinw / (2 * q);
-  const double a0 = 1 + alpha;
-  b0 = float((1 + cosw) / 2 / a0);
-  b1 = float(-(1 + cosw) / a0);
+  const double alpha = sinw / (2.0 * safeQ);
+  const double a0 = 1.0 + alpha;
+  if (std::abs(a0) < 1e-12) {
+    bypass();
+    return;
+  }
+  b0 = float((1.0 + cosw) / 2.0 / a0);
+  b1 = float(-(1.0 + cosw) / a0);
   b2 = b0;
-  a1 = float(-2 * cosw / a0);
-  a2 = float((1 - alpha) / a0);
+  a1 = float(-2.0 * cosw / a0);
+  a2 = float((1.0 - alpha) / a0);
 }
 
 int64_t Deck::sampleAt(int64_t unwrapped) const {
   int64_t index = unwrapped;
   const int64_t length = loopEnd - loopStart;
   if (length > 0 && unwrapped >= loopEnd) {
-    if (unwrapped < int64_t(releaseAt)) {
+    if (!IsFiniteDouble(releaseAt) || releaseAt >= kMaxInt64Release ||
+        double(unwrapped) < releaseAt) {
       index = loopStart + (unwrapped - loopStart) % length;
     } else {
       // Let go: the song carries on from the loop's end.
-      index = loopEnd + (unwrapped - int64_t(releaseAt));
+      const int64_t releaseSample = int64_t(std::llround(releaseAt));
+      index = loopEnd + (unwrapped - releaseSample);
     }
   }
-  return (index >= 0 && index < int64_t(left.size())) ? index : -1;
+  const int64_t available = int64_t(std::min(left.size(), right.size()));
+  return (index >= 0 && index < available) ? index : -1;
 }
 
 double Deck::trackSecondsAt(double unwrapped, double sampleRate) const {
+  if (sampleRate <= 0.0) return regionStart;
   double position = unwrapped;
   const double length = double(loopEnd - loopStart);
-  if (length > 0 && unwrapped >= double(loopEnd)) {
+  if (length > 0.0 && unwrapped >= double(loopEnd)) {
     if (unwrapped < releaseAt) {
       position = loopStart + std::fmod(unwrapped - loopStart, length);
     } else {
@@ -91,75 +142,120 @@ double Deck::releasedPositionOf(double seconds, double sampleRate) const {
 }
 
 double Deck::knotHeard(double t) const {
-  if (knotTimes.empty()) return 0;
-  if (t <= knotTimes.front()) {
-    return knotPositions.front() + (t - knotTimes.front()) * knotRate(knotTimes.front());
+  const size_t count = std::min(knotTimes.size(), knotPositions.size());
+  if (count == 0) return 0.0;
+  if (t <= knotTimes[0]) {
+    return knotPositions[0] + (t - knotTimes[0]) * knotRate(knotTimes[0]);
   }
-  if (t >= knotTimes.back()) return knotPositions.back();
-  size_t i = std::upper_bound(knotTimes.begin(), knotTimes.end(), t) - knotTimes.begin();
-  const double f = (t - knotTimes[i - 1]) / (knotTimes[i] - knotTimes[i - 1]);
+  if (t >= knotTimes[count - 1]) return knotPositions[count - 1];
+  auto begin = knotTimes.begin();
+  auto end = begin + static_cast<std::ptrdiff_t>(count);
+  size_t i = static_cast<size_t>(std::upper_bound(begin, end, t) - begin);
+  i = std::clamp<size_t>(i, 1, count - 1);
+  const double dt = knotTimes[i] - knotTimes[i - 1];
+  const double f = dt > 1e-9 ? std::clamp((t - knotTimes[i - 1]) / dt, 0.0, 1.0) : 1.0;
   return knotPositions[i - 1] + (knotPositions[i] - knotPositions[i - 1]) * f;
 }
 
 double Deck::knotRate(double t) const {
-  if (knotTimes.size() < 2) return 1;
-  size_t i = std::upper_bound(knotTimes.begin(), knotTimes.end(), t) - knotTimes.begin();
-  i = std::clamp<size_t>(i, 1, knotTimes.size() - 1);
-  return (knotPositions[i] - knotPositions[i - 1]) / (knotTimes[i] - knotTimes[i - 1]);
+  const size_t count = std::min(knotTimes.size(), knotPositions.size());
+  if (count < 2) return 1.0;
+  auto begin = knotTimes.begin();
+  auto end = begin + static_cast<std::ptrdiff_t>(count);
+  size_t i = static_cast<size_t>(std::upper_bound(begin, end, t) - begin);
+  i = std::clamp<size_t>(i, 1, count - 1);
+  const double dt = knotTimes[i] - knotTimes[i - 1];
+  if (dt <= 1e-9) return 1.0;
+  return std::clamp((knotPositions[i] - knotPositions[i - 1]) / dt, 0.125, 4.0);
 }
 
 Renderer::Renderer(int sampleRate) : sampleRate_(sampleRate) {}
 
 void Renderer::prepare() {
+  prepared_ = false;
+  if (sampleRate_ <= 0) {
+    for (Deck& deck : decks_) {
+      deck.started = false;
+      deck.finished = true;
+    }
+    return;
+  }
+
+  int maxSeekLength = 0;
   for (Deck& deck : decks_) {
     // The cheaper preset with its computation spread evenly: the mix is
     // written well ahead of the speaker, so latency costs nothing, and an even
     // load keeps the playback thread's blocks short.
     deck.stretch.presetCheaper(2, float(sampleRate_), true);
+    maxSeekLength = std::max(maxSeekLength, std::max(0, deck.stretch.seekLength()));
     deck.started = false;
-    deck.finished = deck.left.empty() || deck.knotTimes.size() < 2;
+    const size_t audioLen = std::min(deck.left.size(), deck.right.size());
+    const size_t knots = std::min(deck.knotTimes.size(), deck.knotPositions.size());
+    deck.finished = (audioLen == 0 || knots < 2 || deck.loopEnd <= deck.loopStart);
     deck.shelf.bypass();
     deck.highPass.bypass();
-    deck.shelfDb = 0;
-    deck.highPassFreq = 0;
+    deck.shelfDb = 0.f;
+    deck.highPassFreq = 0.f;
   }
+
+  // Pre-allocate scratch buffers off the audio thread so render() never allocates in steady state.
+  const size_t initialIn = static_cast<size_t>(std::max(maxSeekLength, kInitialBlockFrames * 4));
+  const size_t initialOut = static_cast<size_t>(kInitialBlockFrames);
+  inLeft_.assign(std::max<size_t>(1, initialIn), 0.f);
+  inRight_.assign(std::max<size_t>(1, initialIn), 0.f);
+  outLeft_.assign(initialOut, 0.f);
+  outRight_.assign(initialOut, 0.f);
+  mixLeft_.assign(initialOut, 0.f);
+  mixRight_.assign(initialOut, 0.f);
+  prepared_ = true;
 }
 
 int64_t Renderer::firstFrame() const {
-  double first = 0;
+  if (!prepared_ || sampleRate_ <= 0) return 0;
+  double first = 0.0;
   for (const Deck& deck : decks_) {
     if (deck.knotTimes.empty()) continue;
     const double latency = deck.stretch.outputLatency() / double(sampleRate_);
-    first = std::min(first, deck.knotTimes.front() / sampleRate_ - deck.preroll - latency);
+    first = std::min(first, deck.knotTimes.front() / double(sampleRate_) - deck.preroll - latency);
   }
-  return int64_t(std::floor(first * sampleRate_));
+  return int64_t(std::floor(first * double(sampleRate_)));
 }
 
 void Renderer::render(int64_t frame, float* interleaved, int frames) {
+  if (interleaved == nullptr || frames <= 0) return;
+  if (!prepared_ || sampleRate_ <= 0) {
+    std::fill(interleaved, interleaved + static_cast<size_t>(frames) * 2, 0.f);
+    return;
+  }
   if (int(mixLeft_.size()) < frames) {
-    mixLeft_.resize(frames);
-    mixRight_.resize(frames);
+    mixLeft_.resize(static_cast<size_t>(frames));
+    mixRight_.resize(static_cast<size_t>(frames));
   }
   std::fill(mixLeft_.begin(), mixLeft_.begin() + frames, 0.f);
   std::fill(mixRight_.begin(), mixRight_.begin() + frames, 0.f);
   for (Deck& deck : decks_) renderDeck(deck, frame, frames);
   for (int i = 0; i < frames; ++i) {
-    interleaved[2 * i] = mixLeft_[i];
-    interleaved[2 * i + 1] = mixRight_[i];
+    interleaved[2 * i] = SanitizeSample(mixLeft_[i]);
+    interleaved[2 * i + 1] = SanitizeSample(mixRight_[i]);
   }
 }
 
 void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   if (deck.finished) return;
-  const double sr = sampleRate_;
-  const double blockStart = frame / sr;
-  const double blockEnd = (frame + frames) / sr;
+  const size_t knots = std::min(deck.knotTimes.size(), deck.knotPositions.size());
+  if (knots < 2) {
+    deck.finished = true;
+    return;
+  }
+  const double sr = double(sampleRate_);
+  const double blockStart = double(frame) / sr;
+  const double blockEnd = double(frame + frames) / sr;
   if (blockStart >= deck.stopAt) {
     deck.finished = true;
     return;
   }
-  const double inLatency = deck.stretch.inputLatency();
-  const double outLatency = deck.stretch.outputLatency();
+  const double inLatency = double(deck.stretch.inputLatency());
+  const double outLatency = double(deck.stretch.outputLatency());
   const double startTime = deck.knotTimes.front() / sr - deck.preroll - outLatency / sr;
   const double frameStart = double(frame);
   const double frameEnd = double(frame + frames);
@@ -171,10 +267,11 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     const double rate = deck.knotRate(frameStart);
     deck.heardPos = deck.knotHeard(frameStart);
     deck.readPos = deck.heardPos + inLatency + rate * outLatency;
-    const int seekLength = deck.stretch.seekLength();
-    if (int(inLeft_.size()) < seekLength) {
-      inLeft_.resize(seekLength);
-      inRight_.resize(seekLength);
+    const int seekLength = std::max(0, deck.stretch.seekLength());
+    if (int(inLeft_.size()) < std::max(1, seekLength)) {
+      const size_t sz = static_cast<size_t>(std::max(1, seekLength));
+      inLeft_.resize(sz);
+      inRight_.resize(sz);
     }
     const int64_t first = int64_t(std::llround(deck.readPos)) - seekLength;
     for (int i = 0; i < seekLength; ++i) {
@@ -184,7 +281,9 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     }
     float* seekInput[2] = {inLeft_.data(), inRight_.data()};
     deck.stretch.reset();
-    deck.stretch.seek(seekInput, seekLength, rate);
+    if (seekLength > 0) {
+      deck.stretch.seek(seekInput, seekLength, rate);
+    }
     deck.readPos = double(first + seekLength);
     deck.started = true;
   }
@@ -193,37 +292,40 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   // incoming song running on) at rate 1.
   double heardEnd;
   double rateEnd;
-  const double lastKnot = deck.knotTimes.back();
+  const double lastKnot = deck.knotTimes[knots - 1];
   if (frameEnd <= lastKnot) {
     heardEnd = deck.knotHeard(frameEnd);
-    rateEnd = deck.knotRate(frameEnd - 1);
+    rateEnd = deck.knotRate(frameEnd - 1.0);
   } else if (deck.runOn) {
     const double from = std::max(frameStart, lastKnot);
-    const double base = frameStart < lastKnot ? deck.knotPositions.back() : deck.heardPos;
+    const double base = frameStart < lastKnot ? deck.knotPositions[knots - 1] : deck.heardPos;
     heardEnd = base + (frameEnd - from);
-    rateEnd = 1;
+    rateEnd = 1.0;
   } else {
-    heardEnd = deck.knotPositions.back();
-    rateEnd = deck.knotRate(lastKnot - 1);
+    heardEnd = deck.knotPositions[knots - 1];
+    rateEnd = deck.knotRate(lastKnot - 1.0);
   }
   const double readEnd = heardEnd + inLatency + rateEnd * outLatency;
-  int inputSamples = int(std::floor(readEnd - deck.readPos));
-  inputSamples = std::clamp(inputSamples, 0, frames * 8);
-  if (int(inLeft_.size()) < inputSamples) {
-    inLeft_.resize(inputSamples);
-    inRight_.resize(inputSamples);
+  const double rawNeeded = std::floor(readEnd - deck.readPos);
+  const int inputSamples = IsFiniteDouble(rawNeeded)
+                               ? int(std::clamp(rawNeeded, 0.0, double(frames) * 8.0))
+                               : 0;
+  if (int(inLeft_.size()) < std::max(1, inputSamples)) {
+    const size_t sz = static_cast<size_t>(std::max(1, inputSamples));
+    inLeft_.resize(sz);
+    inRight_.resize(sz);
   }
-  const int64_t readFrom = int64_t(deck.readPos);
+  const int64_t readFrom = int64_t(std::floor(deck.readPos));
   for (int i = 0; i < inputSamples; ++i) {
     const int64_t index = deck.sampleAt(readFrom + i);
     inLeft_[i] = index >= 0 ? deck.left[index] : 0.f;
     inRight_[i] = index >= 0 ? deck.right[index] : 0.f;
   }
-  deck.readPos += inputSamples;
+  deck.readPos += double(inputSamples);
 
   if (int(outLeft_.size()) < frames) {
-    outLeft_.resize(frames);
-    outRight_.resize(frames);
+    outLeft_.resize(static_cast<size_t>(frames));
+    outRight_.resize(static_cast<size_t>(frames));
   }
   float* input[2] = {inLeft_.data(), inRight_.data()};
   float* output[2] = {outLeft_.data(), outRight_.data()};
@@ -235,24 +337,24 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
 
   // Gain, bass shelf and high-pass, in control blocks; the gain ramps per sample.
   const double fadeAt = deck.fadeOutAt.load(std::memory_order_relaxed);
-  const double fadeSamples = kFadeSeconds * sr;
+  const double fadeSamples = std::max(1.0, kFadeSeconds * sr);
   for (int at = 0; at < frames; at += kControlFrames) {
     const int count = std::min(kControlFrames, frames - at);
-    const double t0 = (frame + at) / sr;
-    const double t1 = (frame + at + count) / sr;
+    const double t0 = double(frame + at) / sr;
+    const double t1 = double(frame + at + count) / sr;
     if (!deck.lowDb.empty()) {
-      const float db = deck.lowDb.at((t0 + t1) / 2);
+      const float db = deck.lowDb.at((t0 + t1) * 0.5);
       if (std::abs(db - deck.shelfDb) > 0.01f) {
         deck.shelfDb = db;
         if (std::abs(db) < 0.01f) {
           deck.shelf.bypass();
         } else {
-          deck.shelf.lowShelf(sr, 250, db);
+          deck.shelf.lowShelf(sr, 250.0, db);
         }
       }
     }
     if (!deck.highPassHz.empty()) {
-      const float hz = deck.highPassHz.at((t0 + t1) / 2);
+      const float hz = deck.highPassHz.at((t0 + t1) * 0.5);
       if (std::abs(hz - deck.highPassFreq) > 0.5f) {
         deck.highPassFreq = hz;
         if (hz <= 20.5f) {
@@ -264,23 +366,25 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     }
     const float g0 = deck.gain.empty() ? 1.f : deck.gain.at(t0);
     const float g1 = deck.gain.empty() ? 1.f : deck.gain.at(t1);
+    const float invCount = 1.f / float(count);
+    const double invFrames = 1.0 / double(frames);
     for (int i = 0; i < count; ++i) {
       const int n = at + i;
-      float g = (g0 + (g1 - g0) * (float(i) / count)) * deck.level;
-      if (fadeAt >= 0) {
-        const double heard = heardStart + (heardEnd - heardStart) * (double(n) / frames);
+      float g = (g0 + (g1 - g0) * (float(i) * invCount)) * deck.level;
+      if (fadeAt >= 0.0) {
+        const double heard = heardStart + (heardEnd - heardStart) * (double(n) * invFrames);
         const double fade = std::clamp((fadeAt + fadeSamples - heard) / fadeSamples, 0.0, 1.0);
         g *= float(fade);
       }
-      float l = deck.shelf.tick(0, outLeft_[n]);
-      float r = deck.shelf.tick(1, outRight_[n]);
+      float l = deck.shelf.tick(0, SanitizeSample(outLeft_[n]));
+      float r = deck.shelf.tick(1, SanitizeSample(outRight_[n]));
       l = deck.highPass.tick(0, l);
       r = deck.highPass.tick(1, r);
       mixLeft_[n] += l * g;
       mixRight_[n] += r * g;
     }
   }
-  if (fadeAt >= 0 && heardStart > fadeAt + fadeSamples) deck.finished = true;
+  if (fadeAt >= 0.0 && heardStart > fadeAt + fadeSamples) deck.finished = true;
 }
 
 }  // namespace ame::loopmix
