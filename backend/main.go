@@ -25,6 +25,7 @@ import (
 	"github.com/AbhishekS04/ame-music/backend/party"
 	"github.com/AbhishekS04/ame-music/backend/presence"
 	"github.com/AbhishekS04/ame-music/backend/protocol"
+	"github.com/AbhishekS04/ame-music/backend/proxy"
 )
 
 var (
@@ -74,6 +75,11 @@ func main() {
 	// WebSocket endpoint
 	mux.HandleFunc("GET /ws/parties/{code}", handleWebSocket)
 
+	// Extensionless web proxy endpoints
+	mux.HandleFunc("/api/proxy/yt", proxy.HandleYouTube)
+	mux.HandleFunc("/api/proxy/media", proxy.HandleMedia)
+	mux.HandleFunc("/api/proxy/http", proxy.HandleHTTP)
+
 	handler := corsMiddleware(mux)
 
 	addr := fmt.Sprintf("0.0.0.0:%d", config.Port)
@@ -98,7 +104,8 @@ func corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, X-Youtube-Client-Name, X-Youtube-Client-Version, X-Goog-Visitor-Id, X-Goog-Api-Key, X-User-Agent, X-Ame-Yt-Cookie, X-Ame-Yt-AuthUser, X-Ame-Yt-PageId, X-Ame-Target-Headers, X-Ame-Sp-Dc")
+			w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, Content-Type, X-Ame-Final-Url")
 		}
 		if r.Method == "OPTIONS" {
 			if origin != "" && !config.IsAllowedOrigin(origin) {

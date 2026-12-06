@@ -7,13 +7,14 @@ import { TrackList } from '@/components/music/TrackList';
 import { useAlbumMotion } from '@/data/apple/motionArt';
 import { useAlbum, useYouTubeReady } from '@/data/music/queries';
 import { useArtworkColor } from '@/lib/artworkColor';
+import { safeDecodeURIComponent } from '@/lib/safe';
 import { usePageTint } from '@/lib/usePageTint';
 import { AlbumSkeleton } from '@/skeletons/PageSkeletons';
 import { detailFooter } from './pageStyles';
 
 /** An album (report §3): header, numbered tracks, footer, "more" shelves. */
 export default function AlbumPage() {
-  const id = decodeURIComponent(useParams().id ?? '');
+  const id = safeDecodeURIComponent(useParams().id ?? '');
   const { missing } = useYouTubeReady();
   const album = useAlbum(id);
   usePageTint(useArtworkColor(album.data?.thumbnail));
@@ -56,7 +57,9 @@ export default function AlbumPage() {
       {data.more.length > 0 && (
         // "More By" and friends sit on the alternate shelf background (report §3, section--alternate).
         <div className="bg-shelf pb-5">
-          <Shelves shelves={data.more} />
+          <div className="mx-auto w-full max-w-[1160px]">
+            <Shelves shelves={data.more} />
+          </div>
         </div>
       )}
     </>

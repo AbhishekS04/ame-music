@@ -58,7 +58,7 @@ export function SearchField({ initial, onSearch }: { initial: string; onSearch: 
   };
 
   return (
-    <div className="relative w-[min(492px,100%)]">
+    <div className="relative w-full">
       <form
         className="relative flex items-center"
         role="search"
@@ -67,13 +67,13 @@ export function SearchField({ initial, onSearch }: { initial: string; onSearch: 
           pick(active >= 0 ? options[active] : undefined);
         }}
       >
-        <Search size={15} strokeWidth={2.4} className="pointer-events-none absolute left-2.5 text-secondary" aria-hidden="true" />
+        <Search size={18} strokeWidth={2.2} className="pointer-events-none absolute left-3.5 text-secondary" aria-hidden="true" />
         <input
           ref={input}
-          className="h-[38px] w-full rounded-pill border border-search-border bg-page pt-1.5 pr-[30px] pb-[5px] pl-7 type-body text-primary placeholder:text-tertiary [&::-webkit-search-cancel-button]:hidden"
+          className="h-[46px] w-full rounded-[11px] bg-surface-variant pr-11 pl-10 type-body-large text-primary transition-[background-color,box-shadow] duration-150 ease-out placeholder:text-secondary focus:bg-surface focus:ring-2 focus:ring-key/50 focus:outline-none [&::-webkit-search-cancel-button]:hidden"
           type="search"
           value={value}
-          placeholder="Artists, Songs, Lyrics, and More"
+          placeholder="Artists, Songs, Lyrics, and More…"
           aria-label="Search"
           role="combobox"
           aria-expanded={showList}
@@ -103,14 +103,14 @@ export function SearchField({ initial, onSearch }: { initial: string; onSearch: 
         {value && (
           <button
             type="button"
-            className="absolute right-[9px] grid size-4 place-items-center rounded-full bg-tertiary text-page"
+            className="absolute right-2.5 grid size-7 place-items-center rounded-full bg-quaternary text-primary transition-transform duration-150 ease-out active:scale-90"
             aria-label="Clear"
             onClick={() => {
               setValue('');
               input.current?.focus();
             }}
           >
-            <X size={12} strokeWidth={3} />
+            <X size={16} strokeWidth={2.4} />
           </button>
         )}
       </form>
@@ -118,7 +118,7 @@ export function SearchField({ initial, onSearch }: { initial: string; onSearch: 
         // The dropdown: 302px of glass, 3px under the field.
         <ul
           id={listId}
-          className="absolute top-[calc(100%+3px)] left-0 z-(--z-contextual-menus) max-h-[min(700px,70vh)] w-[302px] overflow-y-auto rounded-[9px] border border-[#00000033] bg-thick-material py-1.5 shadow-[inset_0_0_0_1px_#ffffff33,0_8px_40px_#0000008c] [backdrop-filter:blur(60px)_saturate(2.2)]"
+          className="absolute top-[calc(100%+3px)] left-0 z-(--z-contextual-menus) max-h-[min(700px,70vh)] w-[302px] origin-top-left animate-menu-in overflow-y-auto rounded-[9px] border border-[#00000033] bg-thick-material py-1.5 shadow-[inset_0_0_0_1px_#ffffff33,0_8px_40px_#0000008c] [backdrop-filter:blur(60px)_saturate(2.2)] motion-reduce:animate-none"
           role="listbox"
         >
           {options.map((option, i) => {

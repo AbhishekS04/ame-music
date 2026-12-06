@@ -108,7 +108,13 @@ export async function signedFetch(
   headers.set('X-Origin', origin);
   if (identity.pageId) headers.set('X-Goog-PageId', identity.pageId);
   else headers.delete('X-Goog-PageId');
-  return fetch(url, { method: init.method ?? 'GET', headers, body: init.body ?? null, credentials: 'include' });
+  return fetch(url, {
+    method: init.method ?? 'GET',
+    headers,
+    body: init.body ?? null,
+    credentials: 'include',
+    signal: AbortSignal.timeout(20_000),
+  });
 }
 
 async function musicApi(endpoint: string, identity: Identity): Promise<unknown> {

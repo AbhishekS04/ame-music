@@ -38,7 +38,7 @@ function useNearViewport<T extends HTMLElement>(rootMargin = '600px') {
 }
 
 const tile =
-  'relative flex aspect-video items-end overflow-hidden rounded-artwork-lg bg-[radial-gradient(120%_90%_at_100%_0%,color-mix(in_srgb,var(--tile-color)_70%,#fff)_0%,transparent_70%),linear-gradient(160deg,var(--tile-color),color-mix(in_srgb,var(--tile-color)_55%,#000))] px-3.5 py-3 text-white transition-[scale] duration-200 ease-panel hover:scale-[1.015]';
+  'relative flex aspect-[1.72] items-start overflow-hidden rounded-[18px] bg-[linear-gradient(160deg,var(--tile-color),color-mix(in_srgb,var(--tile-color)_55%,#000))] px-3.5 py-3 text-white transition-transform duration-150 ease-out active:scale-[0.97] hover:scale-[1.015]';
 
 function CategoryTile({ category }: { category: Category }) {
   const { ready } = useYouTubeReady();
@@ -98,9 +98,19 @@ function CategoryTile({ category }: { category: Category }) {
             />
           </>
         )}
-        {/* The solid stripe down the left, as on the phone. */}
-        <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2.5" style={{ background: 'var(--tile-color)' }} />
-        <span className="relative type-title-2-emphasized [text-shadow:0_1px_8px_#0000004d]">{category.title}</span>
+        {/* Mobile MoodGenreSleeve: soft-feathered left stripe + top contrast scrim */}
+        <span
+          aria-hidden="true"
+          className="absolute inset-y-0 left-0 w-[36%]"
+          style={{
+            background: 'linear-gradient(to right, color-mix(in srgb, var(--tile-color) 92%, #000) 62%, transparent)',
+          }}
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[68%] bg-[linear-gradient(to_bottom,rgba(0,0,0,0.42),transparent)]"
+        />
+        <span className="relative type-title-medium font-bold text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.5)]">{category.title}</span>
       </PrefetchLink>
     </li>
   );

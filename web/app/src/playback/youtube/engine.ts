@@ -17,6 +17,7 @@ import {
   type ResolvedPlayer,
 } from './resolver';
 import { ShakaPlayerAdapter } from './ShakaPlayerAdapter';
+import { encodeBase64Utf8, registerMediaProxyFilter, setMediaProxyEnabled } from './shakaHelpers';
 
 /** What the engine knows about the track it loaded. */
 export interface LoadedTrack {
@@ -140,6 +141,7 @@ export class YouTubeEngine {
       },
     });
     await player.attach(this.audio);
+    registerMediaProxyFilter(player);
     player.addEventListener('error', (event) => this.onShakaError((event as unknown as { detail: shaka.util.Error }).detail));
     this.player = player;
     return player;
@@ -230,12 +232,16 @@ export class YouTubeEngine {
     this.direct = null;
 
     const direct = hasDirectAudio(info);
+    // ShakaPlayerAdapter rewrites googlevideo URLs at fetch time; the request
+    // filter must stay off during SABR so SabrStreamingAdapter still sees
+    // *.googlevideo.com URIs in its own request/response interceptors.
+    setMediaProxyEnabled(player, direct);
     const manifest = direct ? await this.directManifest(resolved) : await this.sabrManifest(player, resolved);
     this.checkCurrent(generation);
     const mode = direct ? 'direct' : 'SABR';
 
     await timed(`${client} ${mode} load`, videoId, () =>
-      player.load(`data:application/dash+xml;base64,${btoa(manifest)}`, startSec, 'application/dash+xml'),
+      player.load(`data:application/dash+xml;base64,${encodeBase64Utf8(manifest)}`, startSec, 'application/dash+xml'),
     );
     this.checkCurrent(generation);
     const selected = this.selectAudio(player);
@@ -359,10 +365,17 @@ export class YouTubeEngine {
     adapter.onMintPoToken(async () => {
       if (!webPoToken && !minting) {
         minting = true;
-        void botguard.mint(videoId).then((token) => {
-          webPoToken = token;
-          minting = false;
-        });
+        void botguard
+          .mint(videoId)
+          .then((token) => {
+            webPoToken = token;
+          })
+          .catch(() => {
+            // allow subsequent mint attempts on transient BotGuard failure
+          })
+          .finally(() => {
+            minting = false;
+          });
       }
       return webPoToken ?? coldStart;
     });
@@ -421,17 +434,27 @@ export class YouTubeEngine {
     const audio = this.audio;
     if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const done = () => {
+      const cleanup = () => {
         clearTimeout(timer);
-        audio.removeEventListener('canplay', done);
+        audio.removeEventListener('canplay', onCanPlay);
+        audio.removeEventListener('error', onError);
+      };
+      const onCanPlay = () => {
+        cleanup();
         if (generation !== this.generation) reject(new SupersededError('Replaced by a newer load'));
         else resolve();
       };
+      const onError = () => {
+        cleanup();
+        if (generation !== this.generation) reject(new SupersededError('Replaced by a newer load'));
+        else reject(new Error(audio.error?.message || 'audio element error before playback'));
+      };
       const timer = setTimeout(() => {
-        audio.removeEventListener('canplay', done);
+        cleanup();
         reject(new Error(`no audio within ${FIRST_AUDIO_TIMEOUT_MS / 1000}s`));
       }, FIRST_AUDIO_TIMEOUT_MS);
-      audio.addEventListener('canplay', done);
+      audio.addEventListener('canplay', onCanPlay);
+      audio.addEventListener('error', onError);
     });
   }
 
@@ -468,9 +491,12 @@ export class YouTubeEngine {
     this.generation++;
     this.current = null;
     this.direct = null;
-    await this.player?.unload();
-    this.adapter?.dispose();
-    this.adapter = null;
+    try {
+      await this.player?.unload();
+    } finally {
+      this.adapter?.dispose();
+      this.adapter = null;
+    }
   }
 }
 

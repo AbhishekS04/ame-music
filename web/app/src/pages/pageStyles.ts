@@ -1,7 +1,10 @@
 /** Styles shared by several pages. */
 
+/** Centered max-width container for detail headers and track lists so wide screens don't stretch rows. */
+export const detailContainer = 'mx-auto w-full max-w-[1160px] px-(--body-gutter)';
+
 /** Album and playlist footer (report §3): 13px/18px secondary, release line, counts, label. */
-export const detailFooter = 'mx-(--body-gutter) mt-[34px] px-3 pb-10 type-body-tall text-secondary';
+export const detailFooter = 'mx-auto mt-[34px] w-full max-w-[1160px] px-[calc(var(--body-gutter)+12px)] pb-10 type-body-tall text-secondary';
 
 /**
  * See All grids: the shelf's column counts, wrapping instead of scrolling

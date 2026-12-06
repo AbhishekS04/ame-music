@@ -12,7 +12,7 @@ import { TrackMenu } from './TrackMenu';
 
 type Variant = 'album' | 'playlist';
 
-const ROW_HEIGHT: Record<Variant, number> = { album: 46, playlist: 54 };
+const ROW_HEIGHT: Record<Variant, number> = { album: 56, playlist: 60 };
 /** Below this, plain rows: an album or a short playlist gains nothing from virtualizing. */
 const VIRTUALIZE_FROM = 80;
 
@@ -32,8 +32,9 @@ interface TrackListProps {
 /* Track lists (report §3 album rows, §14 playlist rows). */
 
 const cell = 'flex h-full min-w-0 items-center';
-// 396 / 274 / 274 / 141 at 1440px (report §14).
-const playlistColumns = 'grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)]';
+// 396 / 274 / 274 / 141 at 1440px (report §14), or 3-col when no tracks carry an album.
+const playlistColumnsWithAlbum = 'grid-cols-[minmax(0,36.5fr)_minmax(0,25.25fr)_minmax(0,25.25fr)_minmax(0,13fr)]';
+const playlistColumnsNoAlbum = 'grid-cols-[minmax(0,52fr)_minmax(0,36fr)_minmax(0,12fr)]';
 // Artist and album: playlists only, and not below 768px.
 const secondary = `${cell} pe-2.5 max-md:hidden`;
 const tertiary = `${cell} pe-4 max-md:hidden`;
@@ -46,16 +47,15 @@ const link = 'text-inherit hover:underline group-data-current/row:text-primary';
  * a fill on hover, a stronger one for the playing row.
  */
 const row = [
-  'group/row relative grid items-center bg-transparent hover:bg-tracklist-hover data-unavailable:cursor-default',
+  'group/row relative grid items-center bg-transparent transition-[background-color] duration-150 ease-out hover:bg-tracklist-hover data-unavailable:cursor-default',
   'data-current:bg-[color-mix(in_srgb,var(--systemPrimary)_12%,transparent)]',
   'before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:border-t-[0.5px] before:border-t-divider',
   'hover:before:border-t-transparent data-current:before:border-t-transparent [&:hover+&]:before:border-t-transparent [&[data-current]+&]:before:border-t-transparent',
 ].join(' ');
 
-const rowVariant: Record<Variant, string> = {
-  album: 'h-[46px] grid-cols-[minmax(0,1fr)_auto] rounded-row',
-  playlist: `h-[54px] ${playlistColumns} rounded-[12px] max-md:grid-cols-[minmax(0,1fr)_auto]`,
-};
+function playlistRowClass(showAlbum: boolean) {
+  return `h-[60px] ${showAlbum ? playlistColumnsWithAlbum : playlistColumnsNoAlbum} rounded-[12px] max-md:grid-cols-[minmax(0,1fr)_auto]`;
+}
 
 function Artists({ artists }: { artists: ArtistRef[] }) {
   return (
@@ -87,32 +87,35 @@ const time: Record<Variant, string> = {
 interface RowProps {
   track: Track;
   variant: Variant;
+  showAlbum: boolean;
   position: number;
   fallbackArtwork: string | null | undefined;
   onPlayRow: () => void;
 }
 
-function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps) {
+function Row({ track, variant, showAlbum, position, fallbackArtwork, onPlayRow }: RowProps) {
   const current = usePlayer((s) => s.nowPlaying?.videoId === track.videoId);
   const playing = usePlayer((s) => s.nowPlaying?.videoId === track.videoId && (s.status === 'playing' || s.status === 'buffering'));
-  const togglePlay = usePlayer((s) => s.togglePlay);
+  const { togglePlay } = usePlayer.getState();
   const unavailable = track.unavailable;
   const onPlay = () => (unavailable ? undefined : current ? togglePlay() : onPlayRow());
 
+  const variantClass = variant === 'album' ? 'h-[56px] grid-cols-[minmax(0,1fr)_auto] rounded-row' : playlistRowClass(showAlbum);
+
   return (
     <div
-      className={`${row} ${rowVariant[variant]}`}
+      className={`${row} ${variantClass}`}
       data-variant={variant}
       data-current={current || undefined}
       data-unavailable={unavailable}
       title={unavailable === 'matching' ? 'Looking for this on YouTube Music…' : unavailable === 'missing' ? 'Not found on YouTube Music' : undefined}
       onDoubleClick={onPlay}
     >
-      <div className={`${cell} gap-3`}>
-        <div className={`relative grid w-10 shrink-0 place-items-center${variant === 'playlist' ? ' ms-[7px]' : ''}`}>
+      <div className={`${cell} gap-3.5`}>
+        <div className={`relative grid shrink-0 place-items-center ${variant === 'playlist' ? 'w-[52px] ms-[4px]' : 'w-6'}`}>
           {variant === 'playlist' ? (
             <>
-              <Artwork src={track.thumbnail ?? fallbackArtwork ?? null} displayWidth={40} radius="var(--radius-artwork-small)" />
+              <Artwork src={track.thumbnail ?? fallbackArtwork ?? null} displayWidth={52} radius="8px" />
               {current && (
                 // The playing row's marker: a still play glyph over the artwork (or where the number was).
                 <span
@@ -135,7 +138,7 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
             </span>
           )}
           <button
-            className={`absolute inset-0 grid place-items-center rounded-artwork-sm opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 group-data-unavailable/row:hidden ${
+            className={`absolute inset-0 grid place-items-center rounded-artwork-sm opacity-0 transition-opacity duration-150 ease-out group-hover/row:opacity-100 focus-visible:opacity-100 group-data-unavailable/row:hidden ${
               variant === 'playlist' ? 'bg-lockup-hover text-white' : 'text-primary'
             }`}
             aria-label={playing ? `Pause ${track.title}` : `Play ${track.title}`}
@@ -146,14 +149,14 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
           </button>
         </div>
         <div
-          className={`flex min-w-0 flex-col ${dimmed} group-data-[unavailable=matching]/row:animate-matching motion-reduce:group-data-[unavailable=matching]/row:animate-none`}
+          className={`flex min-w-0 flex-col gap-0.5 ${dimmed} group-data-[unavailable=matching]/row:animate-matching motion-reduce:group-data-[unavailable=matching]/row:animate-none`}
         >
           <div className="flex min-w-0 items-center">
-            <span className="truncate type-body text-primary">{track.title}</span>
+            <span className="truncate type-title-medium tracking-[0.05px] text-primary">{track.title}</span>
             {track.explicit && <ExplicitBadge />}
           </div>
           {variant === 'album' && track.artists.length > 0 && (
-            <div className="truncate type-callout">
+            <div className="truncate type-body-medium tracking-[0.3px] text-secondary">
               <Artists artists={track.artists} />
             </div>
           )}
@@ -166,18 +169,20 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
               <Artists artists={track.artists} />
             </span>
           </div>
-          <div className={`${tertiary} ${dimmed}`}>
-            <span className="truncate type-body">
-              {track.album &&
-                (albumHref(track.album.id) ? (
-                  <PrefetchLink to={albumHref(track.album.id)!} className={link}>
-                    {track.album.name}
-                  </PrefetchLink>
-                ) : (
-                  track.album.name
-                ))}
-            </span>
-          </div>
+          {showAlbum && (
+            <div className={`${tertiary} ${dimmed}`}>
+              <span className="truncate type-body">
+                {track.album &&
+                  (albumHref(track.album.id) ? (
+                    <PrefetchLink to={albumHref(track.album.id)!} className={link}>
+                      {track.album.name}
+                    </PrefetchLink>
+                  ) : (
+                    track.album.name
+                  ))}
+              </span>
+            </div>
+          )}
         </>
       )}
       <div className={`${cell} ${time[variant]} ${dimmed}`}>
@@ -196,12 +201,13 @@ function Row({ track, variant, position, fallbackArtwork, onPlayRow }: RowProps)
   );
 }
 
-function Header() {
+function Header({ showAlbum }: { showAlbum: boolean }) {
+  const cols = showAlbum ? playlistColumnsWithAlbum : playlistColumnsNoAlbum;
   return (
-    <div className={`grid h-8 items-center ${playlistColumns} type-callout-emphasized text-secondary max-md:hidden`} aria-hidden="true">
+    <div className={`grid h-8 items-center ${cols} type-callout-emphasized text-secondary max-md:hidden`} aria-hidden="true">
       <div className={`${cell} gap-3 ps-[7px]`}>Song</div>
       <div className={secondary}>Artist</div>
-      <div className={tertiary}>Album</div>
+      {showAlbum && <div className={tertiary}>Album</div>}
       <div className={`${cell} ${time.playlist}`}>Time</div>
     </div>
   );
@@ -242,9 +248,11 @@ export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, o
     if (virtual ? last && last.index >= tracks.length - 20 : true) onNearEnd();
   }, [last?.index, tracks.length, virtual, onNearEnd]);
 
+  const showAlbum = variant === 'playlist' && tracks.some((t) => Boolean(t.album?.name));
+
   return (
-    <div className="mx-(--body-gutter) type-callout text-secondary" data-variant={variant} role="table" aria-label="Songs">
-      {variant === 'playlist' && <Header />}
+    <div className="mx-auto w-full max-w-[1160px] px-(--body-gutter) type-callout text-secondary" data-variant={variant} role="table" aria-label="Songs">
+      {variant === 'playlist' && <Header showAlbum={showAlbum} />}
       <div ref={container}>
         {virtual ? (
           <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
@@ -262,6 +270,7 @@ export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, o
                 <Row
                   track={tracks[item.index]!}
                   variant={variant}
+                  showAlbum={showAlbum}
                   position={item.index + 1}
                   fallbackArtwork={fallbackArtwork}
                   onPlayRow={() => playRow(item.index)}
@@ -275,6 +284,7 @@ export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, o
               key={`${track.videoId}-${i}`}
               track={track}
               variant={variant}
+              showAlbum={showAlbum}
               position={i + 1}
               fallbackArtwork={fallbackArtwork}
               onPlayRow={() => playRow(i)}

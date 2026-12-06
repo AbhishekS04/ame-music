@@ -2,10 +2,11 @@ import { PrefetchLink } from '@/components/PrefetchLink';
 
 /** A page-sized message, centred: also the Spotify page's sign-in invitation. */
 export const stateStyles = {
-  state: 'mx-auto my-20 flex max-w-[420px] flex-col items-center gap-2 px-(--body-gutter) text-center',
+  state: 'mx-auto my-20 flex max-w-[420px] animate-enter flex-col items-center gap-2 px-(--body-gutter) text-center motion-reduce:animate-none',
   title: 'type-title-2-emphasized',
   detail: 'type-body-tall text-secondary',
-  button: 'mt-3 inline-flex h-8 items-center rounded-pill bg-key-bg px-4 type-body-emphasized text-white',
+  button:
+    'mt-3 inline-flex h-8 items-center rounded-pill bg-key-bg px-4 type-body-emphasized text-white transition-[filter,transform] duration-120 ease-out hover:brightness-110 active:scale-95',
 };
 
 /** In place of a YouTube page when the extension isn't installed (prompt §1): an invitation, not an error. */
