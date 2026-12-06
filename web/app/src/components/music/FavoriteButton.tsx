@@ -20,7 +20,7 @@ export function FavoriteButton({ videoId, className, size = 18 }: FavoriteButton
   const liked = status.data === 'LIKE';
   return (
     <button
-      className={className}
+      className={`${className ?? ''} transition-transform duration-120 ease-out active:scale-90`}
       aria-label={liked ? 'Unfavorite' : 'Favorite'}
       aria-pressed={liked}
       disabled={status.isPending}
@@ -29,7 +29,13 @@ export function FavoriteButton({ videoId, className, size = 18 }: FavoriteButton
         setLiked.mutate({ videoId, liked: !liked });
       }}
     >
-      {liked ? <StarFilledIcon size={size} /> : <StarIcon size={size} />}
+      {liked ? (
+        <span key="liked" className="inline-flex animate-favorite-pop motion-reduce:animate-none">
+          <StarFilledIcon size={size} />
+        </span>
+      ) : (
+        <StarIcon size={size} />
+      )}
     </button>
   );
 }

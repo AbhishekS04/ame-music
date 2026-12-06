@@ -98,13 +98,19 @@ function CategoryTile({ category }: { category: Category }) {
             />
           </>
         )}
-        {/* Mobile MoodGenreSleeve: 28% solid left stripe + top gradient scrim */}
-        <span aria-hidden="true" className="absolute inset-y-0 left-0 w-[28%]" style={{ background: 'color-mix(in srgb, var(--tile-color) 92%, #000)' }} />
+        {/* Mobile MoodGenreSleeve: soft-feathered left stripe + top contrast scrim */}
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[62%] bg-[linear-gradient(to_bottom,rgba(0,0,0,0.28),transparent)]"
+          className="absolute inset-y-0 left-0 w-[36%]"
+          style={{
+            background: 'linear-gradient(to right, color-mix(in srgb, var(--tile-color) 92%, #000) 62%, transparent)',
+          }}
         />
-        <span className="relative type-title-medium font-bold text-white [text-shadow:0_1px_8px_#00000059]">{category.title}</span>
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[68%] bg-[linear-gradient(to_bottom,rgba(0,0,0,0.42),transparent)]"
+        />
+        <span className="relative type-title-medium font-bold text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.5)]">{category.title}</span>
       </PrefetchLink>
     </li>
   );

@@ -42,12 +42,20 @@
   --background-image-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 
   --animate-*: initial;
-  --animate-menu-in: menu-in 0.16s var(--ease-out);
+  --animate-menu-in: menu-in var(--duration-fast) var(--ease-out) forwards;
+  --animate-menu-out: menu-out var(--duration-instant) var(--ease-out) forwards;
   --animate-slide-in: slide-in var(--duration-panel) var(--ease-drawer) forwards;
-  --animate-fade: fade 0.18s var(--ease-out);
+  --animate-slide-out: slide-out var(--duration-normal) var(--ease-drawer) forwards;
+  --animate-fade: fade var(--duration-fast) var(--ease-out);
+  --animate-fade-out: fade-out var(--duration-instant) var(--ease-out) forwards;
   --animate-zoom: zoom 0.2s var(--ease-out);
-  --animate-fade-in: fade-in 0.32s var(--ease-out);
-  --animate-enter: enter 0.42s var(--ease-drawer);
+  --animate-fade-in: fade-in var(--duration-panel) var(--ease-out);
+  --animate-enter: enter 0.38s var(--ease-drawer);
+  --animate-route-enter: route-enter var(--duration-normal) var(--ease-out);
+  --animate-mini-in: mini-in var(--duration-emphasized) var(--ease-drawer);
+  --animate-banner-in: banner-in var(--duration-normal) var(--ease-drawer);
+  --animate-banner-out: banner-out var(--duration-fast) var(--ease-out) forwards;
+  --animate-favorite-pop: favorite-pop 0.34s var(--ease-spring);
   --animate-sheet-up: sheet-up 0.44s var(--ease-drawer);
   --animate-morph: morph 0.3s var(--ease-out);
   --animate-spin: spin 1s linear infinite;
@@ -57,12 +65,65 @@
   @keyframes menu-in {
     from {
       opacity: 0;
-      transform: scale(0.95);
+      transform: scale(0.94) translateY(calc(-1 * var(--motion-distance-xs)));
+    }
+  }
+  @keyframes menu-out {
+    to {
+      opacity: 0;
+      transform: scale(0.96) translateY(calc(-1 * var(--motion-distance-xs)));
     }
   }
   @keyframes slide-in {
     from {
+      opacity: 0.6;
       transform: translateX(100%);
+    }
+  }
+  @keyframes slide-out {
+    to {
+      opacity: 0.4;
+      transform: translateX(100%);
+    }
+  }
+  @keyframes fade-out {
+    to {
+      opacity: 0;
+    }
+  }
+  @keyframes route-enter {
+    from {
+      opacity: 0;
+      transform: translateY(var(--motion-distance-sm));
+    }
+  }
+  @keyframes mini-in {
+    from {
+      opacity: 0;
+      transform: translateY(20px) scale(0.96);
+    }
+  }
+  @keyframes banner-in {
+    from {
+      opacity: 0;
+      transform: translateY(100%);
+    }
+  }
+  @keyframes banner-out {
+    to {
+      opacity: 0;
+      transform: translateY(100%);
+    }
+  }
+  @keyframes favorite-pop {
+    0% {
+      transform: scale(0.72);
+    }
+    55% {
+      transform: scale(1.22);
+    }
+    100% {
+      transform: scale(1);
     }
   }
   @keyframes sheet-up {
@@ -114,6 +175,55 @@
   @keyframes matching {
     to {
       opacity: 0.7;
+    }
+  }
+  @keyframes immersive-ken-burns {
+    0% {
+      transform: scale(1.06) translate3d(0, 0, 0);
+    }
+    50% {
+      transform: scale(1.13) translate3d(-1.2%, -0.8%, 0);
+    }
+    100% {
+      transform: scale(1.08) translate3d(1.1%, 0.7%, 0);
+    }
+  }
+  @keyframes immersive-ambient-a {
+    0% {
+      transform: translate3d(-4%, -3%, 0) scale(1);
+    }
+    50% {
+      transform: translate3d(5%, 4%, 0) scale(1.08);
+    }
+    100% {
+      transform: translate3d(-2%, 6%, 0) scale(1.02);
+    }
+  }
+  @keyframes immersive-ambient-b {
+    0% {
+      transform: translate3d(4%, 3%, 0) scale(1.04);
+    }
+    50% {
+      transform: translate3d(-5%, -4%, 0) scale(0.97);
+    }
+    100% {
+      transform: translate3d(3%, -5%, 0) scale(1.06);
+    }
+  }
+  @keyframes immersive-line-in {
+    from {
+      opacity: 0.45;
+      transform: translate3d(0, 14px, 0) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes immersive-line-prev {
+    from {
+      opacity: 0.92;
+      transform: translate3d(0, 12px, 0) scale(1.02);
     }
   }
 }

@@ -4,12 +4,13 @@ import { startPartySync } from '@/party/partySync';
 import { useDiscordPresence } from '@/playback/discordPresence';
 import { startHistoryReporting } from '@/playback/historyReporting';
 import { startLivePresence } from '@/playback/livePresence';
-import { Outlet } from 'react-router';
+import { Outlet, useLocation } from 'react-router';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { config } from '@/config';
 import { hasProxy } from '@/extension/transport';
 import { useExtension } from '@/extension/useExtension';
 import { isMobileBrowser } from '@/lib/platform';
+import { usePresence } from '@/lib/usePresence';
 import { usePlayer } from '@/state/player';
 import { useUi } from '@/state/ui';
 import { useKeyboardShortcuts } from './useKeyboardShortcuts';
@@ -42,11 +43,15 @@ export function AppShell() {
   useEffect(() => startHistoryReporting(), []);
   useEffect(() => startLivePresence(), []);
 
+  const { pathname } = useLocation();
   const extension = useExtension();
   const bannerDismissed = useUi((s) => s.installBannerDismissed);
   const dismissBanner = useUi((s) => s.dismissInstallBanner);
   const fullScreen = useUi((s) => s.fullScreen);
   const hasNowPlaying = usePlayer((s) => s.nowPlaying !== null);
+
+  const showExtensionBanner = !mobile && extension.state === 'missing' && !hasProxy() && !bannerDismissed;
+  const bannerPresence = usePresence(mobile || showExtensionBanner, 180);
 
   let banner = null;
   if (mobile) {
@@ -61,9 +66,10 @@ export function AppShell() {
         }
       />
     );
-  } else if (extension.state === 'missing' && !hasProxy() && !bannerDismissed) {
+  } else if (bannerPresence.mounted) {
     banner = (
       <Banner
+        exiting={bannerPresence.exiting}
         title="Play YouTube Music with the Ame extension."
         detail="Playback, YouTube Music sign-in, Spotify and Discord need the extension. Addons and lyrics work without it."
         action={
@@ -86,7 +92,8 @@ export function AppShell() {
           className="absolute inset-0 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] data-tint:bg-(--page-tint) data-tint:transition-[background-color] data-tint:duration-300 data-tint:ease-out"
         >
           <div
-            className={`min-h-full pt-[calc(var(--top-bar-height)+8px+env(safe-area-inset-top))] ${
+            key={pathname}
+            className={`min-h-full animate-route-enter motion-reduce:animate-none pt-[calc(var(--top-bar-height)+8px+env(safe-area-inset-top))] ${
               hasNowPlaying
                 ? 'pb-[calc(var(--bottom-bar-height)+var(--mini-player-height)+var(--player-bottom-offset)+36px+env(safe-area-inset-bottom))]'
                 : 'pb-[calc(var(--bottom-bar-height)+var(--player-bottom-offset)+28px+env(safe-area-inset-bottom))]'
@@ -95,6 +102,12 @@ export function AppShell() {
             <Outlet />
           </div>
         </main>
+
+        {/* Soft top fade scrim behind the floating FrostedTopBar */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-x-0 top-0 z-[calc(var(--z-web-chrome)-2)] h-[calc(var(--top-bar-height)+18px+env(safe-area-inset-top))] bg-[linear-gradient(to_bottom,var(--page-tint,var(--pageBG))_20%,color-mix(in_srgb,var(--page-tint,var(--pageBG))_60%,transparent)_62%,transparent)]"
+        />
 
         {/* Soft bottom fade scrim behind the floating MiniPlayer & FloatingBottomBar (BottomFadeScrim.kt) */}
         <div

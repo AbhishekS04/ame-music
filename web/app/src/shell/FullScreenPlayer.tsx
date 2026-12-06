@@ -35,7 +35,9 @@ import { useScrubber } from './useScrubber';
 import { VideoQuality } from './VideoQuality';
 import { nextVolumeFromWheel } from './wheelVolume';
 
-const LyricsPanel = lazy(() => import('./LyricsPanel').then((m) => ({ default: m.LyricsPanel })));
+const ImmersiveLyricsView = lazy(() =>
+  import('./ImmersiveLyrics/ImmersiveLyricsView').then((m) => ({ default: m.ImmersiveLyricsView })),
+);
 const UpNext = lazy(() => import('./UpNext').then((m) => ({ default: m.UpNext })));
 
 function useBrowserFullScreen(): boolean {
@@ -334,6 +336,8 @@ export function FullScreenPlayer() {
   const video = useHasVideo(nowPlaying?.videoId);
 
   const [panel, setPanel] = useState<'lyrics' | 'queue' | null>(null);
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
   const picked = useRef(false);
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -364,8 +368,8 @@ export function FullScreenPlayer() {
 
   const showLyrics = panel === 'lyrics';
   const showQueue = panel === 'queue';
-  const column = showLyrics || showQueue;
-  const theater = video && !column;
+  const column = showQueue;
+  const theater = video && !column && !showLyrics;
 
   const togglePanel = (p: 'lyrics' | 'queue') => {
     picked.current = true;
@@ -505,6 +509,7 @@ export function FullScreenPlayer() {
     closeRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (panelRef.current === 'lyrics') return;
         if ((e.target as HTMLElement | null)?.closest('[role="menu"], [role="dialog"]:not([data-full-screen])')) return;
         e.preventDefault();
         e.stopPropagation();
@@ -642,7 +647,8 @@ export function FullScreenPlayer() {
 
       {/* Top dismiss strip (32px) with drag pill + corner controls */}
       <div
-        className={`relative z-2 flex h-12 shrink-0 items-center justify-between px-5 pt-[env(safe-area-inset-top)] transition-opacity duration-300${hidden}`}
+        className={`relative z-2 flex h-12 shrink-0 items-center justify-between px-5 pt-[env(safe-area-inset-top)] transition-opacity duration-300${hidden}${showLyrics ? ' invisible pointer-events-none' : ''}`}
+        aria-hidden={showLyrics || undefined}
         onPointerDown={onHandlePointerDown}
         onPointerMove={onHandlePointerMove}
         onPointerUp={onHandlePointerUp}
@@ -677,14 +683,16 @@ export function FullScreenPlayer() {
 
       {/* Main content area */}
       <div
+        aria-hidden={showLyrics || undefined}
         className={
-          theater
+          `${showLyrics ? 'invisible pointer-events-none ' : ''}` +
+          (theater
             ? `relative z-1 mt-auto flex w-full justify-center bg-[linear-gradient(to_top,rgb(0_0_0/0.78),rgb(0_0_0/0.35)_60%,transparent)] px-[30px] pt-24 pb-10 transition-opacity duration-300${hidden}`
             : `relative z-1 mx-auto flex min-h-0 w-full flex-1 flex-col justify-between px-[30px] pb-[calc(24px+env(safe-area-inset-bottom))] ${
                 column
                   ? 'max-w-[1120px] min-[900px]:grid min-[900px]:grid-cols-[minmax(0,min(42dvh,420px))_minmax(0,1fr)] min-[900px]:items-center min-[900px]:gap-14'
                   : 'max-w-[560px]'
-              }`
+              }`)
         }
       >
         {/* Left / Main Player Column */}
@@ -843,16 +851,6 @@ export function FullScreenPlayer() {
           </div>
         </section>
 
-        {showLyrics && (
-          <section
-            className="my-3 flex min-h-0 flex-1 animate-fade-in flex-col self-stretch min-[900px]:my-0 min-[900px]:h-[min(76dvh,700px)]"
-            aria-label="Lyrics"
-          >
-            <Suspense fallback={null}>
-              <LyricsPanel variant="full" />
-            </Suspense>
-          </section>
-        )}
         {showQueue && (
           <section
             className="my-3 flex min-h-0 flex-1 animate-fade-in flex-col self-stretch [mask-image:linear-gradient(180deg,#000_calc(100%-36px),transparent)] min-[900px]:my-0 min-[900px]:h-[min(76dvh,700px)]"
@@ -864,6 +862,12 @@ export function FullScreenPlayer() {
           </section>
         )}
       </div>
+
+      {showLyrics && (
+        <Suspense fallback={null}>
+          <ImmersiveLyricsView onExit={() => setPanel(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }

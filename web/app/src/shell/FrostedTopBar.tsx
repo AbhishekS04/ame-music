@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from 'react-router';
 import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
 import { hasProxy, isExtensionActive } from '@/extension/transport';
 import { useRefreshYtAuth, useSelectChannel, useSetConnected, useSetProxyYtCookie, useYtAuth } from '@/extension/useYtAuth';
+import { usePresence } from '@/lib/usePresence';
 
 const SIGN_IN_URL = 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https://music.youtube.com/';
 
@@ -175,16 +176,19 @@ export function FrostedTopBar() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const isRoot = ROOT_TABS.has(pathname);
+  const backPresence = usePresence(!isRoot, 140);
 
   return (
     <header className="pointer-events-none fixed inset-x-0 top-0 z-(--z-web-chrome) flex h-(--top-bar-height) items-center justify-between px-4 pt-[env(safe-area-inset-top)]">
       <div>
-        {!isRoot && (
+        {backPresence.mounted && (
           <button
             type="button"
             aria-label="Back"
             onClick={() => navigate(-1)}
-            className={controlPill}
+            className={`${controlPill} motion-reduce:animate-none ${
+              backPresence.exiting ? 'pointer-events-none animate-menu-out' : 'animate-zoom'
+            }`}
           >
             <ChevronLeft size={22} strokeWidth={2.2} className="-ml-0.5 text-primary" />
           </button>

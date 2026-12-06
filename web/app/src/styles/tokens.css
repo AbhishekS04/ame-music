@@ -60,15 +60,22 @@
   --radius-track-row: 12px;
   --radius-pill: 1000px;
 
-  /* ---- Motion (Emil Kowalski animation tokens) --------------------------- */
+  /* ---- Motion (semantic tokens, Apple/Emil motion system) ----------------- */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-spring: cubic-bezier(0.34, 1.25, 0.64, 1);
   --ease-out-panel: var(--ease-drawer);
+  --duration-instant: 120ms;
+  --duration-fast: 180ms;
+  --duration-normal: 260ms;
+  --duration-emphasized: 360ms;
   --duration-panel: 0.32s;
-  --global-transition: opacity 0.15s var(--ease-out);
   --duration-arrow: 0.2s;
+  --motion-distance-xs: 4px;
+  --motion-distance-sm: 8px;
+  --motion-distance-md: 14px;
+  --global-transition: opacity var(--duration-fast) var(--ease-out);
 
   /* ---- z-index ----------------------------------------------------------- */
   --z-default: 1;

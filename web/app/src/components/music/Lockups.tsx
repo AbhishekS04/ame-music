@@ -44,7 +44,7 @@ function Byline({ item }: { item: MusicItem }) {
 function PlayPlatter({ item }: { item: MusicItem }) {
   return (
     <button
-      className="pointer-events-auto absolute bottom-2.5 left-2.5 grid size-[30px] place-items-center rounded-full bg-thin-material text-white [backdrop-filter:saturate(180%)_blur(60px)] hover:bg-key-bg"
+      className="pointer-events-auto absolute bottom-2.5 left-2.5 grid size-[30px] scale-90 place-items-center rounded-full bg-thin-material text-white transition-[background-color,transform] duration-150 ease-out [backdrop-filter:saturate(180%)_blur(60px)] group-focus-visible/art:scale-100 group-hover/art:scale-100 hover:bg-key-bg active:scale-90"
       aria-label={`Play ${item.title}`}
       onClick={(e) => {
         e.preventDefault();
@@ -125,7 +125,9 @@ export function VideoLockup({ item, width = 300 }: { item: MusicItem; width?: nu
 export function CircleLockup({ item, width = 160 }: { item: MusicItem; width?: number }) {
   return (
     <PrefetchLink to={hrefFor(item) ?? '#'} className="group/circle flex min-w-0 flex-col items-center gap-2.5">
-      <Artwork src={item.thumbnail} displayWidth={width} radius="50%" />
+      <div className="w-full rounded-full transition-transform duration-200 ease-out group-hover/circle:scale-[1.03] group-active/circle:scale-[0.97]">
+        <Artwork src={item.thumbnail} displayWidth={width} radius="50%" />
+      </div>
       <span className="max-w-full truncate text-center type-body group-hover/circle:underline">{item.title}</span>
     </PrefetchLink>
   );
@@ -135,7 +137,7 @@ export function CircleLockup({ item, width = 160 }: { item: MusicItem; width?: n
 export function TrackLockup({ item, onPlay }: { item: MusicItem; onPlay?: () => void }) {
   const play = onPlay ?? (() => playTrack(item));
   return (
-    <div className="group/track grid h-[60px] grid-cols-[48px_minmax(0,1fr)_auto] items-center gap-x-3 py-1 pr-2 pl-0">
+    <div className="group/track grid h-[60px] grid-cols-[48px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-[10px] py-1 pr-2 pl-1 transition-[background-color,transform] duration-150 ease-out hover:bg-tracklist-hover active:scale-[0.99]">
       <button className="group/art relative w-12 rounded-[7px]" aria-label={`Play ${item.title}`} onClick={play}>
         <Artwork src={item.thumbnail} displayWidth={48} radius="7px" />
         <span

@@ -139,7 +139,7 @@ function Results({ query }: { query: string }) {
               type="button"
               aria-pressed={active}
               onClick={() => setFilter(f.id)}
-              className={`shrink-0 rounded-pill px-3.5 py-1.5 type-label-medium transition-colors duration-150 ease-out ${
+              className={`shrink-0 rounded-pill px-3.5 py-1.5 type-label-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-95 ${
                 active ? 'bg-primary text-page' : 'bg-surface-variant text-primary hover:bg-quaternary'
               }`}
             >

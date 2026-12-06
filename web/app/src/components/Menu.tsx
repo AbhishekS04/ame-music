@@ -71,14 +71,17 @@ export function Menu({ anchor, placement = 'below-end', onClose, label, matchWid
     };
   }, [anchor, onClose]);
 
+  const transformOrigin =
+    placement === 'above-start' ? 'bottom left' : placement === 'above-end' ? 'bottom right' : 'top right';
+
   return createPortal(
     <>
       <div className="fixed inset-0 z-[calc(var(--z-contextual-menus)-1)]" onPointerDown={onClose} aria-hidden="true" />
       <div
         ref={panel}
         // Apple's amp-contextual-menu (report §8).
-        className="fixed z-(--z-contextual-menus) max-w-[300px] min-w-[185px] animate-menu-in overflow-y-auto rounded-[10px] bg-thick-material p-[5px] shadow-[0_0_0_0.5px_var(--vibrantDivider),0_10px_40px_var(--glassMaterialShadowColor)] [backdrop-filter:saturate(2.2)_blur(32px)]"
-        style={position}
+        className="fixed z-(--z-contextual-menus) max-w-[300px] min-w-[185px] animate-menu-in overflow-y-auto rounded-[10px] bg-thick-material p-[5px] shadow-[0_0_0_0.5px_var(--vibrantDivider),0_10px_40px_var(--glassMaterialShadowColor)] [backdrop-filter:saturate(2.2)_blur(32px)] motion-reduce:animate-none"
+        style={{ ...position, transformOrigin }}
         role="menu"
         aria-label={label}
       >

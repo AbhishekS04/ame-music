@@ -160,7 +160,7 @@ export function MiniPlayer() {
           ? ({ backdropFilter: liquid.backdropFilter, WebkitBackdropFilter: liquid.backdropFilter } as CSSProperties)
           : undefined
       }
-      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none items-center gap-2.5 rounded-pill px-3 py-2 will-change-transform"
+      className="glass-pill pointer-events-auto relative flex h-(--mini-player-height) w-[min(var(--floating-bar-max-width),100%)] shrink-0 touch-none animate-mini-in items-center gap-2.5 rounded-pill px-3 py-2 will-change-transform motion-reduce:animate-none"
     >
         <GlassFilterSvg svg={liquid.svg} />
 
@@ -175,7 +175,7 @@ export function MiniPlayer() {
         >
           <div
             ref={setMiniArtEl}
-            className={`artwork-stroke relative h-10 shrink-0 overflow-hidden rounded-[8px] bg-joe transition-opacity duration-75 ${
+            className={`artwork-stroke relative h-10 shrink-0 overflow-hidden rounded-[8px] bg-joe transition-[width,opacity] duration-200 ease-out ${
               video ? 'w-[71px] bg-black' : 'w-10'
             } ${coversMiniArt ? 'opacity-0' : 'opacity-100'}`}
           >
@@ -188,13 +188,13 @@ export function MiniPlayer() {
                 height={40}
                 referrerPolicy="no-referrer"
                 decoding="async"
-                className="size-full object-cover"
+                className="size-full animate-fade object-cover motion-reduce:animate-none"
               />
             )}
             {video && <VideoSurface className="absolute inset-0" />}
           </div>
 
-          <div className="flex min-w-0 flex-1 flex-col">
+          <div key={nowPlaying.videoId} className="flex min-w-0 flex-1 animate-fade flex-col motion-reduce:animate-none">
             <div className="flex min-w-0 items-center gap-1">
               <span className="truncate type-title-medium text-primary">
                 {nowPlaying.title || (status === 'loading' ? 'Loading…' : 'Untitled')}
