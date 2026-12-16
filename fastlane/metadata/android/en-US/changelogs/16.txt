@@ -1,3 +1,0 @@
-- Hardened Automix beat-matching and transition stability
-- Expanded local settings backup and restore support
-- Added F-Droid (FOSS) build flavor without proprietary Google Play Services

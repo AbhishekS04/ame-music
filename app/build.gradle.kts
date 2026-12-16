@@ -101,21 +101,16 @@ android {
         // the same GitHub release, told apart by file name. See
         // AppUpdateChecker.apkAssetUrl.
         buildConfigField("String", "UPDATE_APK_PREFIX", "\"ame-\"")
-        buildConfigField("String", "ANNOUNCEMENT_URL", "\"${announcementUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
-        val oboeSrcDir = (localProps.getProperty("OBOE_SRC_DIR") ?: System.getenv("OBOE_SRC_DIR"))?.trim()
-        val libusbSrcDir = (localProps.getProperty("LIBUSB_SRC_DIR") ?: System.getenv("LIBUSB_SRC_DIR"))?.trim()
-        if (!oboeSrcDir.isNullOrEmpty() || !libusbSrcDir.isNullOrEmpty()) {
-            externalNativeBuild {
-                cmake {
-                    if (!oboeSrcDir.isNullOrEmpty()) {
-                        arguments += "-DFETCHCONTENT_SOURCE_DIR_OBOE=$oboeSrcDir"
-                    }
-                    if (!libusbSrcDir.isNullOrEmpty()) {
-                        arguments += "-DFETCHCONTENT_SOURCE_DIR_LIBUSB=$libusbSrcDir"
-                    }
-                }
-            }
-        }
+        buildConfigField(
+            "String",
+            "ANNOUNCEMENT_URL",
+            "\"${announcementUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
+        buildConfigField(
+            "String",
+            "SENTRY_DSN",
+            "\"${sentryDsn.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
     }
 
     splits {
@@ -137,9 +132,7 @@ android {
     // applicationId can only be overridden per flavor, not per build type, so a
     // dev/prod dimension exists purely to let both sit installed side by side
     // on the same device instead of the dev build overwriting the prod one.
-    // The dist dimension separates the full GitHub/sideload build (Cast, Drive
-    // Backup, Sentry, in-app APK updater) from the F-Droid build (pure FOSS).
-    flavorDimensions += listOf("env", "dist")
+    flavorDimensions += "env"
     productFlavors {
         create("dev") {
             dimension = "env"
@@ -150,27 +143,6 @@ android {
             dimension = "env"
             // Matches defaultConfig — this is the package already shipped/installed.
         }
-        create("full") {
-            dimension = "dist"
-            buildConfigField("boolean", "IS_FOSS", "false")
-            buildConfigField(
-                "String",
-                "SENTRY_DSN",
-                "\"${sentryDsn.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
-            )
-        }
-        create("foss") {
-            dimension = "dist"
-            buildConfigField("boolean", "IS_FOSS", "true")
-            buildConfigField("String", "SENTRY_DSN", "\"\"")
-        }
-    }
-
-    // Omit Google's encrypted DependencyInfo block so F-Droid reproducible builds
-    // produce byte-for-byte deterministic APKs.
-    dependenciesInfo {
-        includeInApk = false
-        includeInBundle = false
     }
 
     signingConfigs {
@@ -315,8 +287,8 @@ dependencies {
     implementation(project(":shared"))
     implementation(project(":sharedUi"))
 
-    // Sentry Crash Reporting (Privacy-preserved, user-toggled; full builds only)
-    "fullImplementation"("io.sentry:sentry-android:8.63.0")
+    // Sentry Crash Reporting (Privacy-preserved, user-toggled)
+    implementation("io.sentry:sentry-android:8.63.0")
 
     // ---- Compose (Material 3) ----
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
@@ -459,14 +431,14 @@ dependencies {
     // the app for a saving that does not matter in a self-distributed APK.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
 
-    // ---- Casting: Google Cast sender + the route discovery it sits on (full builds only) ----
+    // ---- Casting: Google Cast sender + the route discovery it sits on ----
     // The framework and the router only. media3-cast is left out on purpose:
     // its CastPlayer hands the receiver whatever URI a MediaItem carries, and
     // ours are `ame://` addresses that only the service's resolver can
     // turn into a real stream — see [com.abhishek.ame.music.playback.cast.CastPlayback].
-    "fullImplementation"("com.google.android.gms:play-services-cast-framework:22.2.0")
-    "fullImplementation"("com.google.android.gms:play-services-auth:21.3.0")
-    "fullImplementation"("androidx.mediarouter:mediarouter:1.8.1")
+    implementation("com.google.android.gms:play-services-cast-framework:22.2.0")
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    implementation("androidx.mediarouter:mediarouter:1.8.1")
 
     testImplementation("junit:junit:4.13.2")
     // A real HTTP server for the addon tests. The addon protocol is entirely
@@ -511,7 +483,5 @@ val verifyDevInstall = tasks.register("verifyDevInstall") {
         }
     }
 }
-tasks.matching { it.name == "installDevFullDebug" || it.name == "installDevFossDebug" }.configureEach {
-    finalizedBy(verifyDevInstall)
-}
+tasks.matching { it.name == "installDevDebug" }.configureEach { finalizedBy(verifyDevInstall) }
 

@@ -28,7 +28,7 @@ API=26
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="${WORK:-$REPO/build/ffmpeg}"
-NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_HOME:-${LOCALAPPDATA:-$HOME}/Android/Sdk}/ndk/27.0.12077973}}"
+NDK="${ANDROID_NDK:-${LOCALAPPDATA:-/c/Users/$USER/AppData/Local}/Android/Sdk/ndk/27.0.12077973}"
 NDK="$(cd "$NDK" && pwd)"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) HOST=windows-x86_64; EXE=.exe ;;
@@ -40,18 +40,14 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
 DECODERS=ac4,alac,ac3,eac3,truehd,mlp,dca,flac,mp3,aac,vorbis,opus,pcm_alaw,pcm_mulaw
 
-if [ -n "${LIBREMPEG_SRC:-}" ]; then
-    SRC="$LIBREMPEG_SRC"
-else
-    SRC="$WORK/librempeg"
-    if [ ! -d "$SRC/.git" ]; then
-        mkdir -p "$WORK"
-        # autocrlf off: configure is a shell script and dies on CRLF.
-        git -c core.autocrlf=false clone "$LIBREMPEG_URL" "$SRC"
-    fi
-    git -C "$SRC" -c core.autocrlf=false fetch --depth 1 origin "$LIBREMPEG_COMMIT" 2>/dev/null || true
-    git -C "$SRC" -c advice.detachedHead=false checkout -q "$LIBREMPEG_COMMIT"
+SRC="$WORK/librempeg"
+if [ ! -d "$SRC/.git" ]; then
+    mkdir -p "$WORK"
+    # autocrlf off: configure is a shell script and dies on CRLF.
+    git -c core.autocrlf=false clone "$LIBREMPEG_URL" "$SRC"
 fi
+git -C "$SRC" -c core.autocrlf=false fetch --depth 1 origin "$LIBREMPEG_COMMIT" 2>/dev/null || true
+git -C "$SRC" -c advice.detachedHead=false checkout -q "$LIBREMPEG_COMMIT"
 
 build_abi() {
     local abi=$1 triple=$2 arch=$3 cpu=$4 extra=$5

@@ -44,16 +44,16 @@ jobs:
       - run: chmod +x gradlew
 
       - name: Tests
-        run: ./gradlew testDevFullDebugUnitTest testDevFossDebugUnitTest
+        run: ./gradlew testDevDebugUnitTest
 
-      - name: Build the dev APKs
-        run: ./gradlew assembleDevFullDebug assembleDevFossDebug
+      - name: Build the dev APK
+        run: ./gradlew assembleDevDebug
 
       - name: Upload the dev APK
         uses: actions/upload-artifact@v4
         with:
           name: ame-dev-debug
-          path: app/build/outputs/apk/devFull/debug/*.apk
+          path: app/build/outputs/apk/dev/debug/*.apk
 
       - name: Upload test reports
         if: failure()

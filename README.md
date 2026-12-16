@@ -86,13 +86,9 @@
 
 <h1><a id="download"></a>Download</h1>
 
-<a href="https://github.com/AbhishekS04/ame-music/releases" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/supported/android/cozy.svg" alt="Download from GitHub Releases" height="55"/></a>
-&nbsp;
-<a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.abhishek.ame.music%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FAbhishekS04%2Fame-music%22%2C%22author%22%3A%22AbhishekS04%22%2C%22name%22%3A%22Ame%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eame-%5B0-9%5D%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22includePrereleases%5C%22%3Afalse%7D%22%7D" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Obtainium-Get%20it%20on-blueviolet?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="55"/></a>
-&nbsp;
-<a href="https://f-droid.org/packages/com.abhishek.ame.music/" target="_blank" rel="noopener noreferrer"><img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png" alt="Get it on F-Droid" height="55"/></a>
+<a href="https://github.com/AbhishekS04/ame-music/releases" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/supported/android/cozy.svg" alt="Download for Android" height="55"/></a>
 
-Grab the latest signed APK from [GitHub Releases](https://github.com/AbhishekS04/ame-music/releases), add directly via [Obtainium](obtainium/ame.json) (includes Google Cast, Google Drive Backup, Sentry, and Stable/Beta channel switching), or use the pure-FOSS F-Droid build (stable releases only, without proprietary Google Play Services; see [F-Droid setup](docs/FDROID.md)). Sideloading requires enabling "Install unknown apps" for whichever app you download it with.
+Grab the latest signed APK from the [Releases](https://github.com/AbhishekS04/ame-music/releases) page. Sideloading requires enabling "Install unknown apps" for whichever app you download it with.
 
 </div>
 

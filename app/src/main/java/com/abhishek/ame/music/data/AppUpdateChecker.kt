@@ -87,7 +87,6 @@ object AppUpdateChecker {
      * Reads the repository's published releases to find the latest Stable and Beta builds.
      */
     suspend fun check(force: Boolean = false) = withContext(Dispatchers.IO) {
-        if (BuildConfig.IS_FOSS) return@withContext
         if (_isChecking.value && !force) return@withContext
         _isChecking.value = true
         runCatching {
@@ -224,7 +223,6 @@ object AppUpdateChecker {
      * Streams the APK into the app cache, reporting progress through [download].
      */
     suspend fun downloadApk(context: Context, specificInfo: UpdateInfo? = null): Unit = withContext(Dispatchers.IO) {
-        if (BuildConfig.IS_FOSS) return@withContext
         val info = specificInfo ?: _available.value ?: return@withContext
         val url = info.apkUrl ?: return@withContext
         downloadCancelled = false
@@ -286,7 +284,6 @@ object AppUpdateChecker {
      * Hands a downloaded APK to the system installer.
      */
     fun installApk(context: Context, file: File) {
-        if (BuildConfig.IS_FOSS) return
         if (!file.exists() || file.length() == 0L) {
             _download.value = DownloadState.Failed("Downloaded APK file is missing or corrupted")
             return

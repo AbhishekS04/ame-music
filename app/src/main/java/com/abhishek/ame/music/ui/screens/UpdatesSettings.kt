@@ -88,7 +88,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abhishek.ame.music.BuildConfig
-import com.abhishek.ame.music.crash.SentryBridge
 import com.abhishek.ame.music.data.AppUpdateChecker
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.ui.icons.SfIcons
@@ -833,8 +832,8 @@ fun UpdatesSettingsContent(
             }
         }
 
-        // ---- SECTION 5: SENTRY DIAGNOSTICS (DEV FULL BUILDS ONLY) ----
-        if (!BuildConfig.IS_FOSS && (BuildConfig.BUILD_TYPE == "debug" || BuildConfig.APPLICATION_ID.endsWith(".dev"))) {
+        // ---- SECTION 5: SENTRY DIAGNOSTICS (DEV BUILDS ONLY) ----
+        if (BuildConfig.BUILD_TYPE == "debug" || BuildConfig.APPLICATION_ID.endsWith(".dev")) {
             SectionHeader("SENTRY DIAGNOSTICS (DEV ONLY)")
 
             Column(
@@ -851,7 +850,7 @@ fun UpdatesSettingsContent(
                             val ex = RuntimeException(
                                 "Ame Dev Test Error: Sentry verification [${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}]",
                             )
-                            SentryBridge.captureException(ex)
+                            io.sentry.Sentry.captureException(ex)
                             Toast.makeText(context, "Captured & sent test error to Sentry!", Toast.LENGTH_SHORT).show()
                         }
                         .padding(horizontal = 18.dp, vertical = 14.dp),

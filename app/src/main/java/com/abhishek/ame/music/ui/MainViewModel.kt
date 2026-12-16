@@ -3,7 +3,6 @@ package com.abhishek.ame.music.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.R
 import com.abhishek.ame.music.auth.AuthStore
 import com.abhishek.ame.music.auth.SignedIn
@@ -1528,10 +1527,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             // A leftover APK only means "Install Now" for the session that
             // downloaded it — see AppUpdateChecker.clearCache.
-            if (!BuildConfig.IS_FOSS) {
-                AppUpdateChecker.clearCache(getApplication())
-                AppUpdateChecker.check()
-            }
+            AppUpdateChecker.clearCache(getApplication())
+            AppUpdateChecker.check()
             Announcements.check()
         }
     }

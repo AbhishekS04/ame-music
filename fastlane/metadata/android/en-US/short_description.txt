@@ -1,1 +1,0 @@
-Aesthetic YouTube Music client with lossless audio, lyrics, and offline cache
