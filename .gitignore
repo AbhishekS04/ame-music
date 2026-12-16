@@ -93,6 +93,8 @@ Thumbs.db
 /output/
 **/output/
 automix-new/
+ame-os-backup-2026-12-05/
+bkp/
 
 # ── AI agent configuration (contains personal prompt/config state) ───────────
 .commandcode/

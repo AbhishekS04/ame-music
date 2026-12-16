@@ -1,0 +1,12 @@
+Ame is a free, open-source YouTube Music and local audio player built with Jetpack Compose and Media3.
+
+Features:
+* Search, browse, and stream music from YouTube Music, or play local audio files and SMB/WebDAV shares.
+* Hi-Res and lossless audio decoding (FLAC, ALAC, DSD/DST, AC-4, E-AC-3, DTS, Opus) with gapless playback, crossfade (0-12s), and Automix beat-matching.
+* Bit-perfect USB exclusive DAC output.
+* Word-synced and translated lyrics from multiple providers.
+* Offline downloads with embedded metadata, sleep timer, playback speed, and skip silence.
+* Dynamic artwork-driven Material 3 theming with frosted-glass UI.
+* Optional integrations: Google account sign-in, Spotify playlist import, Last.fm/ListenBrainz scrobbling, Discord Rich Presence, and Listen Together synchronized rooms.
+
+Note: In the F-Droid (FOSS) build, proprietary Google Play Services features (Google Cast and Google Drive cloud backup), Sentry crash telemetry, and the GitHub self-updater are omitted. Local backup export/import remains available.

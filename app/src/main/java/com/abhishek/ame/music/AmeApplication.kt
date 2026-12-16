@@ -43,8 +43,7 @@ import com.abhishek.ame.music.data.stats.ListeningStats
 import com.abhishek.ame.music.download.Downloads
 import com.abhishek.ame.music.download.PlaylistSync
 import androidx.work.Configuration
-import io.sentry.SentryOptions
-import io.sentry.android.core.SentryAndroid
+import com.abhishek.ame.music.crash.SentryBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -311,23 +310,7 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
     }
 
     private fun initSentry() {
-        val dsn = BuildConfig.SENTRY_DSN
-        if (dsn.isBlank()) return
-
-        SentryAndroid.init(this) { options ->
-            options.dsn = dsn
-            // Privacy first: strip PII and sensitive context
-            options.isSendDefaultPii = false
-            // Crash reporting only: disable performance profiling & tracing
-            options.tracesSampleRate = 0.0
-            options.isEnableUserInteractionTracing = false
-            options.isEnableUserInteractionBreadcrumbs = false
-            options.isEnableAutoSessionTracking = false
-            // Respect user choice: drop events if crash reporting is toggled off
-            options.beforeSend = SentryOptions.BeforeSendCallback { event, _ ->
-                if (AppSettings.automaticCrashReporting.value) event else null
-            }
-        }
+        SentryBridge.init(this)
     }
 
     companion object {

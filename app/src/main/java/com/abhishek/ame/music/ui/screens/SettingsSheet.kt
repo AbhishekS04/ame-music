@@ -89,6 +89,7 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
+import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.AppUpdateChecker
 import com.abhishek.ame.music.data.lyrics.translationLanguageName
 import com.abhishek.ame.music.ui.components.sky.AndroidSkyLocationProvider
@@ -525,7 +526,7 @@ fun SettingsScreen(
                         onClick = onAccountScrobbling,
                     )
                 }
-                row(
+                if (!BuildConfig.IS_FOSS) row(
                     "Google Drive Backup",
                     "google drive",
                     "cloud backup",
@@ -708,7 +709,7 @@ fun SettingsScreen(
             }
         }
 
-        if (shows(SettingsCategory.UPDATES)) {
+        if (!BuildConfig.IS_FOSS && shows(SettingsCategory.UPDATES)) {
             UpdatesSettingsContent()
         }
 
@@ -1601,7 +1602,7 @@ fun SettingsScreen(
                     onClick = { confirmImport = true },
                 )
             }
-            row("Google Drive Backup", "drive", "cloud", "sync", "restore") {
+            if (!BuildConfig.IS_FOSS) row("Google Drive Backup", "drive", "cloud", "sync", "restore") {
                 SettingsRow(
                     icon = if (!driveAccountEmail.isNullOrBlank()) SfIcons.CloudDone else SfIcons.Cloud,
                     title = "Google Drive Backup",
@@ -1617,7 +1618,7 @@ fun SettingsScreen(
         // which sits four rows above it and says the same thing in fewer words.
         if (shows(SettingsCategory.MISCELLANEOUS)) SearchableSettingsGroup(search, header = stringResource(R.string.miscellaneous)) {
             val autoCrashReportTitle = stringResource(R.string.automatic_crash_reporting_title)
-            row(autoCrashReportTitle, "crash", "sentry", "report", "bug", "diagnostics") {
+            if (!BuildConfig.IS_FOSS) row(autoCrashReportTitle, "crash", "sentry", "report", "bug", "diagnostics") {
                 SettingsRow(
                     icon = SfIcons.Bug,
                     title = autoCrashReportTitle,
@@ -2942,7 +2943,11 @@ private fun SettingsCategoryList(
 ) {
     val updateAvailable by AppUpdateChecker.available.collectAsStateWithLifecycle()
     SettingsGroup {
-        val rootCategories = remember { SettingsCategory.entries.filter { it != SettingsCategory.GLASS } }
+        val rootCategories = remember {
+            SettingsCategory.entries.filter {
+                it != SettingsCategory.GLASS && (!BuildConfig.IS_FOSS || it != SettingsCategory.UPDATES)
+            }
+        }
         rootCategories.forEachIndexed { index, category ->
             if (index > 0) RowDivider()
             val badge = if (category == SettingsCategory.UPDATES && updateAvailable != null) "1" else null

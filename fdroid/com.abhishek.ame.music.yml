@@ -1,0 +1,61 @@
+Categories:
+  - Multimedia
+License: GPL-3.0-only
+AuthorName: AbhishekS04
+SourceCode: https://github.com/AbhishekS04/ame-music
+IssueTracker: https://github.com/AbhishekS04/ame-music/issues
+Changelog: https://github.com/AbhishekS04/ame-music/releases
+
+AutoName: Ame
+Description: |-
+  Ame is an open-source YouTube Music and local audio player built with Jetpack Compose and Media3.
+
+  Features:
+  * Search, browse, and play music from YouTube Music, local storage, and SMB/WebDAV shares.
+  * Hi-Res and lossless decoding (FLAC, ALAC, DSD/DST, AC-4, E-AC-3, DTS, Opus) with gapless playback, crossfade, and Automix beat-matching.
+  * Bit-perfect USB exclusive DAC output.
+  * Word-synced and translated lyrics from multiple providers.
+  * Offline downloads with embedded metadata, sleep timer, playback speed, and skip silence.
+  * Dynamic artwork-driven Material 3 theming.
+
+  In the F-Droid build, proprietary Google Play Services features (Google Cast and Google Drive backup), Sentry crash telemetry, and the GitHub self-updater are disabled.
+
+AntiFeatures:
+  NonFreeNet:
+    en-US: Streams music and metadata from YouTube Music and third-party lyrics services.
+
+RepoType: git
+Repo: https://github.com/AbhishekS04/ame-music.git
+
+Builds:
+  - versionName: 0.1.7
+    versionCode: 16
+    commit: v0.1.7
+    subdir: app
+    gradle:
+      - prodFoss
+    rm:
+      - app/src/main/jniLibs
+      - native/innertube_parser/target
+    sudo:
+      - apt-get update
+      - apt-get install -y --no-install-recommends build-essential curl git make pkg-config
+    prebuild:
+      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - . "$HOME/.cargo/env" && rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android && cargo install cargo-ndk --locked
+      - export ANDROID_NDK_HOME="$$NDK$$"
+      - . "$HOME/.cargo/env" && bash ../native/innertube_parser/build-android.sh
+      - ANDROID_NDK="$$NDK$$" bash ../native/ffmpeg/build.sh
+      - rm -rf ../build/ffmpeg ../native/innertube_parser/target
+      - mkdir -p ../.fdroid-deps
+      - git clone --depth 1 --branch 1.11.0 https://github.com/google/oboe.git ../.fdroid-deps/oboe
+      - git clone --depth 1 --branch v1.0.27 https://github.com/libusb/libusb.git ../.fdroid-deps/libusb
+      - echo "OBOE_SRC_DIR=$(cd ../.fdroid-deps/oboe && pwd)" >> ../local.properties
+      - echo "LIBUSB_SRC_DIR=$(cd ../.fdroid-deps/libusb && pwd)" >> ../local.properties
+    output: build/outputs/apk/prodFoss/release/app-prod-foss-universal-release-unsigned.apk
+    ndk: 27.0.12077973
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 0.1.7
+CurrentVersionCode: 16
