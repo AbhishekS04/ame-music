@@ -1,0 +1,11 @@
+{
+  "apps": [
+    {
+      "id": "com.abhishek.ame.music",
+      "url": "https://github.com/AbhishekS04/ame-music",
+      "author": "AbhishekS04",
+      "name": "Ame",
+      "additionalSettings": "{\"apkFilterRegEx\":\"^ame-[0-9]\",\"invertAPKFilter\":false,\"includePrereleases\":false}"
+    }
+  ]
+}

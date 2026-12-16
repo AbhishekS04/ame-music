@@ -19,6 +19,8 @@ in [README.md](README.md).
 - [Security policy](SECURITY.md) — which files must never be committed and why.
 - [Publishing checklist](docs/PUBLISH_CHECKLIST.md) — final checks before a
   public push or release.
+- [F-Droid guide](docs/FDROID.md) — FOSS flavor details and `fdroiddata` submission.
+- [Obtainium config](obtainium/ame.json) — import config for GitHub Release tracking.
 - [Code of conduct](CODE_OF_CONDUCT.md).
 
 ## Platform guides
