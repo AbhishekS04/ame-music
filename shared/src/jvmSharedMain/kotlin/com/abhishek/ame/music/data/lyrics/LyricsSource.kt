@@ -112,6 +112,11 @@ enum class LyricsSource(
         detail = "Whole lines, strong outside the English catalogue",
         wordSynced = false,
     ),
+    NETEASE(
+        label = "NetEase Cloud",
+        detail = "Synced LRC lines across Asian & Indian catalogues",
+        wordSynced = false,
+    ),
     LRCLIB(
         label = "LRCLIB",
         detail = "Whole lines only, and always up",
@@ -119,7 +124,17 @@ enum class LyricsSource(
     ),
     MUSIXMATCH(
         label = "Musixmatch",
-        detail = "Whole lines, from the biggest lyrics database there is",
+        detail = "Whole lines, strong Indian & global database",
+        wordSynced = false,
+    ),
+    JIOSAAVN(
+        label = "JioSaavn",
+        detail = "Indian regional & Bollywood lyrics (Hindi, Punjabi, Tamil, Telugu+)",
+        wordSynced = false,
+    ),
+    LYRICS_OVH(
+        label = "Lyrics.ovh",
+        detail = "Plain-text keyless lyrics catalogue",
         wordSynced = false,
     ),
     GENIUS(

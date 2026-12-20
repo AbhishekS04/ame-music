@@ -11,6 +11,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -102,10 +103,51 @@ internal object QuickJsExecutor {
     fun isLoaded(moduleId: String): Boolean =
         synchronized(engineLock) { pools.containsKey(moduleId) }
 
+    private val ALLOWED_EXPORTS = setOf("searchTracks", "getTrackStreamUrl")
+    private const val MAX_FETCH_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MiB
+    private const val MAX_FETCH_REDIRECTS = 5
+    private const val MAX_TIMEOUT_DELAY_MS = 15_000L
+
+    private fun isBlockedAddress(addr: java.net.InetAddress): Boolean {
+        if (addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress
+        ) return true
+        val bytes = addr.address
+        // Block IPv4 CGNAT (100.64.0.0/10) and 0.0.0.0/8
+        if (bytes.size == 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64)) return true
+        }
+        // Block IPv6 ULA (fc00::/7) and IPv4-mapped private addresses
+        if (bytes.size == 16) {
+            val b0 = bytes[0].toInt() and 0xFF
+            if ((b0 and 0xFE) == 0xFC) return true
+        }
+        return false
+    }
+
+    private val publicOnlyDns = object : okhttp3.Dns {
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            val resolved = okhttp3.Dns.SYSTEM.lookup(hostname)
+            if (resolved.isEmpty() || resolved.any(::isBlockedAddress)) {
+                throw java.io.IOException("Blocked non-public address for $hostname")
+            }
+            return resolved
+        }
+    }
+
     private val syncHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
+            .dns(publicOnlyDns)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
             .build()
     }
 
@@ -132,7 +174,7 @@ internal object QuickJsExecutor {
         }
         evicted.forEach { runCatching { it.close() } }
 
-        TrackLog.d(TAG, "QuickJsExecutor.loadModule($moduleId) fetchBase=$fetchBase jsCodeLength=${jsCode.length}")
+        TrackLog.d(TAG, "QuickJsExecutor.loadModule($moduleId) fetchBase=${redactModuleUrl(fetchBase)} jsCodeLength=${jsCode.length}")
         return withContext(Dispatchers.Default) {
             runCatching { newEngine(jsCode, fetchBase) }
                 .onSuccess { qjs ->
@@ -259,6 +301,9 @@ internal object QuickJsExecutor {
     ): Result<String> =
         run {
             runCatching {
+                if (functionName !in ALLOWED_EXPORTS) {
+                    throw IllegalArgumentException("Disallowed module export: $functionName")
+                }
                 val hasFn = qjs.evaluate<String>("typeof __spine_mod['$functionName']")
                 if (hasFn != "function") {
                     throw IllegalStateException("$functionName is not a function on module $moduleId")
@@ -402,7 +447,8 @@ internal object QuickJsExecutor {
             })
             asyncFunction("setTimeout", object : AsyncFunctionBinding<String> {
                 override suspend fun invoke(args: Array<Any?>): String {
-                    val ms = args.getOrNull(1)?.toString()?.toLongOrNull() ?: 0L
+                    val ms = (args.getOrNull(1)?.toString()?.toLongOrNull() ?: 0L)
+                        .coerceIn(0L, MAX_TIMEOUT_DELAY_MS)
                     kotlinx.coroutines.delay(ms)
                     return "0"
                 }
@@ -479,39 +525,83 @@ internal object QuickJsExecutor {
         headersJson: String,
         body: String?,
     ): Pair<Int, String> {
-        val builder = Request.Builder().url(url)
+        var currentUrl = url.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("Invalid fetch URL")
+        if (!currentUrl.isHttps) {
+            throw SecurityException("Module fetch requires HTTPS")
+        }
 
+        val parsedHeaders = mutableListOf<Pair<String, String>>()
         var hasUserAgent = false
         try {
             val headersObj = JSONObject(headersJson)
             for (key in headersObj.keys()) {
                 val value = headersObj.optString(key, "")
-                builder.header(key, value)
+                parsedHeaders += key to value
                 if (key.equals("user-agent", ignoreCase = true)) hasUserAgent = true
             }
         } catch (_: Exception) {
         }
 
-        if (!hasUserAgent) {
-            builder.header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-            )
-        }
+        var currentMethod = method.uppercase(Locale.ROOT)
+        var currentBody = body
+        for (hop in 0..MAX_FETCH_REDIRECTS) {
+            val builder = Request.Builder().url(currentUrl)
+            for ((k, v) in parsedHeaders) {
+                // Drop sensitive auth headers on cross-host redirects.
+                if (hop > 0 && (k.equals("authorization", true) || k.equals("cookie", true))) continue
+                builder.header(k, v)
+            }
+            if (!hasUserAgent) {
+                builder.header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+                )
+            }
+            when (currentMethod) {
+                "POST" -> builder.post((currentBody ?: "").toRequestBody("application/json; charset=utf-8".toMediaType()))
+                "PUT" -> builder.put((currentBody ?: "").toRequestBody("application/json; charset=utf-8".toMediaType()))
+                "DELETE" -> builder.delete()
+                "HEAD" -> builder.head()
+                else -> builder.get()
+            }
 
-        when (method.uppercase(Locale.ROOT)) {
-            "POST" -> builder.post((body ?: "").toRequestBody("application/json; charset=utf-8".toMediaType()))
-            "PUT" -> builder.put((body ?: "").toRequestBody("application/json; charset=utf-8".toMediaType()))
-            "DELETE" -> builder.delete()
-            "HEAD" -> builder.head()
-            else -> builder.get()
+            syncHttpClient.newCall(builder.build()).execute().use { response ->
+                if (response.isRedirect && hop < MAX_FETCH_REDIRECTS) {
+                    val loc = response.header("Location")
+                        ?: return response.code to ""
+                    val nextUrl = currentUrl.resolve(loc)
+                        ?: throw java.io.IOException("Invalid redirect target")
+                    if (!nextUrl.isHttps) {
+                        throw SecurityException("Blocked non-HTTPS redirect")
+                    }
+                    if (response.code == 301 || response.code == 302 || response.code == 303) {
+                        currentMethod = "GET"
+                        currentBody = null
+                    }
+                    currentUrl = nextUrl
+                    return@use
+                }
+                val responseBody = response.body?.source()?.use { src ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_FETCH_RESPONSE_BYTES) {
+                            throw java.io.IOException("Module response exceeded ${MAX_FETCH_RESPONSE_BYTES / (1024 * 1024)} MiB limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                } ?: ""
+                return response.code to responseBody
+            }
         }
-
-        syncHttpClient.newCall(builder.build()).execute().use { response ->
-            val responseBody = response.body?.string() ?: ""
-            return response.code to responseBody
-        }
+        throw java.io.IOException("Too many redirects in module fetch")
     }
 
     // ── Polyfills ────────────────────────────────────────────────────────

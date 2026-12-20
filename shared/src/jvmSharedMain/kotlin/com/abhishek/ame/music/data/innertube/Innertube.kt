@@ -150,6 +150,16 @@ object Innertube {
     private var visitorDataIsSessionBound = false
 
     /**
+     * Separate anonymous visitor id minted from `/sw.js_data`, never overwritten
+     * by the signed-in `music.youtube.com` shell. Anonymous direct stream
+     * clients (e.g. VISIONOS) fail with HTTP 400 FAILED_PRECONDITION when sent a
+     * signed-in WEB_REMIX session-bound visitor id without matching cookies.
+     */
+    @Volatile
+    private var anonymousVisitorData: String? = null
+    private val anonymousVisitorLock = Mutex()
+
+    /**
      * A visitor id for this session, minting one if there isn't one yet.
      *
      * @param refresh discard the current id and take a fresh one — worth doing
@@ -162,12 +172,45 @@ object Innertube {
             .onFailure { Log.w(TAG, "could not mint a visitor id: ${it.message}") }
             .getOrNull()
             ?.let {
+                anonymousVisitorData = it
                 if (refresh || !visitorDataIsSessionBound) {
                     visitorData = it
                     visitorDataIsSessionBound = false
                 }
             }
         return visitorData
+    }
+
+    /**
+     * An anonymous, session-independent visitor id for unauthenticated direct
+     * playback clients. Cached across requests and never replaced by the
+     * signed-in `music.youtube.com` shell's `VISITOR_DATA`.
+     */
+    suspend fun ensureAnonymousVisitorData(refresh: Boolean = false): String? {
+        if (!refresh) {
+            anonymousVisitorData?.let { return it }
+            if (!visitorDataIsSessionBound) {
+                visitorData?.let {
+                    anonymousVisitorData = it
+                    return it
+                }
+            }
+        }
+        return anonymousVisitorLock.withLock {
+            if (!refresh) {
+                anonymousVisitorData?.let { return@withLock it }
+            }
+            runCatching { fetchVisitorData() }
+                .onFailure { Log.w(TAG, "could not mint an anonymous visitor id: ${it.message}") }
+                .getOrNull()
+                ?.also { fresh ->
+                    anonymousVisitorData = fresh
+                    if (visitorData == null && !visitorDataIsSessionBound) {
+                        visitorData = fresh
+                    }
+                }
+                ?: anonymousVisitorData
+        }
     }
 
     /**

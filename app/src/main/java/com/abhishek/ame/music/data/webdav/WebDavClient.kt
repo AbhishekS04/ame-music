@@ -4,6 +4,7 @@ import com.abhishek.ame.music.data.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -80,18 +81,31 @@ object WebDavClient {
         runCatching {
             val root = WebDavConfig.normalizeUrl(baseUrl)
             require(WebDavConfig.isConfigured(root)) { "WebDAV is not configured" }
+            val rootUrl = root.toHttpUrlOrNull()
+                ?: error("Invalid WebDAV URL")
+            val rootPathPrefix = rootUrl.encodedPath.trimEnd('/')
             val foundAudio = LinkedHashMap<String, Entry>()
             val foundImages = LinkedHashMap<String, Entry>()
             val dirs = ArrayDeque<String>()
             dirs.add(root)
             val visited = HashSet<String>()
-            while (dirs.isNotEmpty() && foundAudio.size < maxFiles) {
+            val maxDirs = 500
+            while (dirs.isNotEmpty() && foundAudio.size < maxFiles && visited.size < maxDirs) {
                 val dir = dirs.removeFirst()
                 if (!visited.add(dir.lowercase())) continue
                 val entries = propfind(dir, username, password).getOrThrow()
                 for (entry in entries) {
+                    // Reject any foreign-origin <d:href> so Basic auth never leaves the configured WebDAV origin.
+                    val entryUrl = entry.url.toHttpUrlOrNull() ?: continue
+                    val sameOrigin = entryUrl.scheme.equals(rootUrl.scheme, ignoreCase = true) &&
+                        entryUrl.host.equals(rootUrl.host, ignoreCase = true) &&
+                        entryUrl.port == rootUrl.port
+                    if (!sameOrigin) continue
+
                     if (entry.isCollection) {
-                        if (!visited.contains(entry.url.lowercase())) dirs.add(entry.url)
+                        if (!visited.contains(entry.url.lowercase()) && visited.size + dirs.size < maxDirs) {
+                            dirs.add(entry.url)
+                        }
                     } else {
                         val name = entry.displayName.ifBlank { entry.url }
                         when {
@@ -213,10 +227,17 @@ object WebDavClient {
             }
         }
 
+    private val propfindClient by lazy {
+        Http.client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
     private fun propfind(dirUrl: String, username: String, password: String): Result<List<Entry>> {
         return runCatching {
             val request = propfindRequest(dirUrl, depth = "1", username, password)
-            Http.client.newCall(request).execute().use { response ->
+            propfindClient.newCall(request).execute().use { response ->
                 if (response.code != 207 && response.code !in 200..299) {
                     throw WebDavException("Listing failed with ${response.code}")
                 }
@@ -235,7 +256,14 @@ object WebDavClient {
     fun parseMultistatus(xml: String, dirUrl: String): List<Entry> {
         if (xml.isBlank()) return emptyList()
         val doc = runCatching {
-            val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isExpandEntityReferences = false
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            }
             factory.newDocumentBuilder().parse(xml.byteInputStream(Charsets.UTF_8))
         }.getOrNull() ?: return emptyList()
         val responses = doc.getElementsByTagNameNS("*", "response")

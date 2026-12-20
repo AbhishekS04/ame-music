@@ -210,6 +210,8 @@
     <string name="crossfade">Кроссфейд</string>
     <string name="crossfade_subtitle">Плавно переходит от одного трека к другому</string>
     <string name="automix">Автомикс</string>
+    <string name="pause_on_other_audio">Pause for other media</string>
+    <string name="pause_on_other_audio_subtitle">Pause automatically when another music source or video starts playing</string>
     <string name="skip_silence">Пропускать тишину</string>
     <string name="skip_silence_subtitle">Обрезает паузы длиннее секунды</string>
     <string name="skip_silence_float_subtitle">Недоступно при 32-битном выводе с плавающей точкой</string>
@@ -1437,6 +1439,10 @@
     <string name="bit_perfect_status_unavailable">Недоступно для этого трека (%1$s)</string>
     <string name="glass_performance">Fastest</string>
     <string name="glass_performance_note">A tinted film, with nothing sampled from behind it. Costs about as much as drawing a rectangle.</string>
+    <string name="glass_frost">Frost Blur</string>
+    <string name="glass_frost_note">Smooth frosted blur without edge lens distortion. Looks clean while saving GPU work on mid-range phones.</string>
+    <string name="glass_full">Full Liquid</string>
+    <string name="glass_full_note">Signature Liquid Glass with blurred refraction, vibrant colour bleed and specular rim.</string>
     <string name="glass_balanced">Balanced</string>
     <string name="glass_balanced_note">Frost and refraction, at the strengths the app was designed against.</string>
     <string name="glass_quality">Quality</string>

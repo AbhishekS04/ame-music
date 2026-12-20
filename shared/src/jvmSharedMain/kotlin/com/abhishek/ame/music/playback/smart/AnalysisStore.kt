@@ -279,6 +279,9 @@ class AnalysisStore(
         val tailBeats: StoredBeats? = null,
         val vocalWindows: List<StoredCurve> = emptyList(),
         val levelWindows: List<StoredCurve> = emptyList(),
+        val protectedTailEndTime: Double = 0.0,
+        val tailSalience: Double = 0.0,
+        val endingProfile: String = "",
     ) {
         fun toAnalysis(trackId: String) = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
@@ -309,6 +312,9 @@ class AnalysisStore(
             tailBeats = tailBeats?.toSide(),
             vocalWindows = vocalWindows.mapNotNull { it.toWindow() },
             levelWindows = levelWindows.mapNotNull { it.toWindow() },
+            protectedTailEndTime = finiteOrZero(protectedTailEndTime),
+            tailSalience = finiteOrZero(tailSalience).coerceIn(0.0, 1.0),
+            endingProfile = endingProfile,
         )
 
         companion object {
@@ -340,6 +346,9 @@ class AnalysisStore(
                 tailBeats = analysis.tailBeats?.let(StoredBeats::of),
                 vocalWindows = analysis.vocalWindows.mapNotNull(StoredCurve::of),
                 levelWindows = analysis.levelWindows.mapNotNull(StoredCurve::of),
+                protectedTailEndTime = round(analysis.protectedTailEndTime),
+                tailSalience = round(analysis.tailSalience.coerceIn(0.0, 1.0)),
+                endingProfile = analysis.endingProfile,
             )
         }
     }
@@ -436,10 +445,10 @@ class AnalysisStore(
 
         /**
          * Bump whenever a stored number starts being computed differently.
-         * v4: embeds verified `trackId` (SHA-256 filenames) and invalidates v3
-         * grids scored under the old rubato-permissive beat confidence formula.
+         * v6: meter-regularized downbeats, independent per-side beat confidence,
+         * seam-deduplicated beats, and refined head/tail coverage.
          */
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 6
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
         const val MAX_ENTRIES = 2_000

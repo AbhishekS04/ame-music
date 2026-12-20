@@ -66,6 +66,10 @@ class AddonClient(rawBaseUrl: String) {
     @Volatile
     private var quietUntilMs = 0L
 
+    /** Short cooldown after HTTP 401/403 so an expired/unauthorized addon doesn't hammer the server on every track. */
+    @Volatile
+    private var authRejectedUntilMs = 0L
+
     // ── Manifest ──────────────────────────────────────────────────────────
 
     /**
@@ -330,6 +334,9 @@ class AddonClient(rawBaseUrl: String) {
      * to log as a fault.
      */
     private suspend fun body(url: String): String = withContext(Dispatchers.IO) {
+        if (System.currentTimeMillis() < authRejectedUntilMs) {
+            throw AddonException("HTTP 401 (cooling down)")
+        }
         var attempt = 0
         while (true) {
             (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let { delay(it) }
@@ -341,10 +348,16 @@ class AddonClient(rawBaseUrl: String) {
 
             val wait = client.newCall(request).execute().use { response ->
                 when {
-                    response.isSuccessful ->
+                    response.isSuccessful -> {
+                        authRejectedUntilMs = 0L
                         return@withContext response.body?.string()?.takeIf { it.isNotBlank() }
                             ?: throw AddonException("Empty response")
+                    }
                     response.code == 404 -> throw AddonNotFound()
+                    response.code == 401 || response.code == 403 -> {
+                        authRejectedUntilMs = System.currentTimeMillis() + AUTH_COOLDOWN_MS
+                        throw AddonException("HTTP ${response.code}")
+                    }
                     // A 5xx is a server having a bad minute and will be tried
                     // again on the next track; a 4xx is this app asking for
                     // something it will never be given — a wrong URL, a token
@@ -386,6 +399,7 @@ class AddonClient(rawBaseUrl: String) {
         searches.clear()
         streams.clear()
         quietUntilMs = 0L
+        authRejectedUntilMs = 0L
     }
 
     /**
@@ -400,6 +414,7 @@ class AddonClient(rawBaseUrl: String) {
     fun clearCompletedTrackCalls() {
         searches.clearCompleted()
         streams.clearCompleted()
+        authRejectedUntilMs = 0L
     }
 
     /** Parts joined length-prefixed, so no byte a part may contain can act as a delimiter. */
@@ -407,6 +422,7 @@ class AddonClient(rawBaseUrl: String) {
 
     companion object {
         private const val TAG = "Ame"
+        private const val AUTH_COOLDOWN_MS = 60_000L
 
         /** The tiers [AddonSource][com.abhishek.ame.music.data.sources.AddonSource] asks in. */
         const val TIER_LOSSLESS = "LOSSLESS"

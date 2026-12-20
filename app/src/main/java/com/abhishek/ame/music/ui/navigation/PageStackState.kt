@@ -100,6 +100,10 @@ class PageStackState(initial: AppDestination, private val scope: CoroutineScope)
     /** A commit is in flight: further back presses are swallowed rather than stacked on it. */
     val isBusy: Boolean get() = phase == GesturePhase.Committing
 
+    /** True while a finger drag is peeking or cancelling before committing back. */
+    val isGesturePeeking: Boolean
+        get() = phase == GesturePhase.Dragging || phase == GesturePhase.Cancelling
+
 
     // ---- Following the app's navigation ----
 
@@ -412,6 +416,82 @@ fun PageStackHost(
                         .graphicsLayer { state.applyToLayer(this, isIncoming) },
                 ) {
                     content(page)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Mirrors [PageStackHost]'s layer ordering and [PageStackState.applyToLayer]
+ * transforms for floating top-bar chrome sitting *outside* `hazeSource` /
+ * `layerBackdrop`, so each page's buttons travel 1:1 with that page during
+ * pushes, pops, and interactive predictive-back drags.
+ */
+@Composable
+fun PageStackLayerOverlay(
+    state: PageStackState,
+    modifier: Modifier = Modifier,
+    content: @Composable (destination: AppDestination, isIncoming: Boolean) -> Unit,
+) {
+    Box(modifier = modifier) {
+        val settled = state.settled
+        val incoming = state.incoming
+        val layers = when {
+            incoming == null -> listOf(settled to false)
+            state.kind == PageTransition.Pop -> listOf(incoming to true, settled to false)
+            else -> listOf(settled to false, incoming to true)
+        }
+        for ((page, isIncoming) in layers) {
+            key(page.key) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            when {
+                                state.kind == PageTransition.Fade -> {
+                                    val p = state.progress.coerceIn(0f, 1f)
+                                    alpha = if (isIncoming) p else 1f - p
+                                }
+                                state.kind == PageTransition.Push -> {
+                                    // Top-bar chrome sits in an overlay above both pages, so
+                                    // sliding both bars horizontally makes the outgoing profile
+                                    // icon & logo drag over the incoming page while the incoming
+                                    // back button drags across the entire screen width. Fade the
+                                    // outgoing chrome cleanly in place and settle the incoming
+                                    // chrome crisply into position as the page arrives.
+                                    val p = state.progress.coerceIn(0f, 1f)
+                                    if (isIncoming) {
+                                        val reveal = ((p - 0.16f) / 0.52f).coerceIn(0f, 1f)
+                                        alpha = reveal
+                                        translationX = 12.dp.toPx() * (1f - reveal)
+                                    } else {
+                                        alpha = (1f - p / 0.24f).coerceIn(0f, 1f)
+                                    }
+                                }
+                                state.kind == PageTransition.Pop -> {
+                                    val p = state.progress.coerceIn(0f, 1f)
+                                    if (isIncoming) {
+                                        // Keep the revealed screen's top-bar controls (e.g. Home
+                                        // logo and profile icon) hidden while dragging/peeking so
+                                        // they never bleed under the current page's back/search
+                                        // buttons; reveal them cleanly only once going back commits.
+                                        if (state.isGesturePeeking) {
+                                            alpha = 0f
+                                        } else {
+                                            val commitReveal = ((p - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                                            alpha = commitReveal
+                                        }
+                                    } else {
+                                        alpha = (1f - p / 0.45f).coerceIn(0f, 1f)
+                                        translationX = 12.dp.toPx() * p
+                                    }
+                                }
+                                else -> state.applyToLayer(this, isIncoming)
+                            }
+                        },
+                ) {
+                    content(page, isIncoming)
                 }
             }
         }

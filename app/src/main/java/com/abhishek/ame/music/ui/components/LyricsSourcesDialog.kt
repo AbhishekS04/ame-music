@@ -9,8 +9,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -95,7 +96,7 @@ fun LyricsSourcesDialog(
     var showPaxSenixKeyDialog by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(ALERT_CORNER)
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(SCRIM_COLOR)
@@ -109,6 +110,7 @@ fun LyricsSourcesDialog(
         Column(
             modifier = Modifier
                 .width(ALERT_WIDTH)
+                .heightIn(max = maxHeight * 0.86f)
                 .clip(shape)
                 .then(
                     if (reduceDynamicBlur) {
@@ -178,6 +180,7 @@ fun LyricsSourcesDialog(
                         if (checked) selected - source else selected + source,
                     )
                 },
+                modifier = Modifier.weight(1f, fill = false),
             )
 
             AlertRule()
@@ -312,11 +315,12 @@ private fun SyllableSyncToggle(checked: Boolean, onToggle: () -> Unit) {
  * [ScrollState] the list is drawn with.
  */
 @Composable
-private fun ReorderableSourceList(
+private fun ColumnScope.ReorderableSourceList(
     order: List<LyricsSource>,
     selected: Set<LyricsSource>,
     onReorder: (List<LyricsSource>) -> Unit,
     onToggle: (LyricsSource) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     var liveOrder by remember(order) { mutableStateOf(order) }
     var draggedSource by remember { mutableStateOf<LyricsSource?>(null) }
@@ -427,7 +431,7 @@ private fun ReorderableSourceList(
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .heightIn(max = SOURCES_MAX_HEIGHT)
             // Measured outside [verticalScroll] on purpose: inside it, this
             // would report the full, unclipped height of every row stacked up

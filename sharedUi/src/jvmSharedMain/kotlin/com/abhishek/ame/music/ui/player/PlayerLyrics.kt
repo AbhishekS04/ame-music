@@ -51,6 +51,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.CircularProgressIndicator
@@ -547,32 +548,42 @@ internal fun LyricsStatusWithChange(
 ) {
     val haptics = rememberHaptics()
     Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = status,
-            style = MaterialTheme.typography.titleMedium,
-            color = LocalPlayerTint.current.copy(alpha = 0.55f),
-            textDecoration = if (onStatusClick != null) TextDecoration.Underline else null,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .then(
-                    if (onStatusClick != null) {
-                        Modifier.clickable(
+        modifier = modifier
+            .then(
+                if (onStatusClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {
                             haptics.play(Haptic.Select)
                             onStatusClick()
                         }
-                    } else {
-                        Modifier
-                    },
-                ),
+                } else {
+                    Modifier
+                },
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = status,
+            style = MaterialTheme.typography.titleMedium,
+            color = LocalPlayerTint.current.copy(alpha = 0.65f),
+            textDecoration = if (onStatusClick != null) TextDecoration.Underline else null,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
+        if (onStatusClick != null) {
+            Spacer(Modifier.width(2.dp))
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = LocalPlayerTint.current.copy(alpha = 0.65f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

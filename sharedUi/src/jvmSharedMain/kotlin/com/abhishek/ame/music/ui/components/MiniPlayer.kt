@@ -1,9 +1,30 @@
 package com.abhishek.ame.music.ui.components
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -91,19 +112,10 @@ import kotlin.math.sqrt
  */
 private val GLYPH_SLOT = 40.dp
 
-/**
- * The play and skip glyphs themselves.
- *
- * Deliberately grown inside [GLYPH_SLOT] rather than by growing the slot: the
- * slot is level with the 40dp artwork opposite it, and it is the taller of the
- * two that sets the row's height — so a bigger slot would make the whole bar
- * taller, which is not what a bigger glyph is being asked for. At 32 there is
- * still 4dp of clearance to the slot's edge on every side.
- */
-private val GLYPH_SIZE = 32.dp
+private val GLYPH_SIZE = 26.dp
 
 /** The spinner that stands in for the play glyph, kept in proportion to it. */
-private val SPINNER_SIZE = 22.dp
+private val SPINNER_SIZE = 20.dp
 
 /**
  * The gap between the two transport controls.
@@ -123,7 +135,7 @@ private val TRANSPORT_GAP = 8.dp
  * Vertical padding, which with the 40dp artwork sets the bar's height at 56dp
  * and so its pill radius at 28.
  */
-private val ROW_PADDING_VERTICAL = 8.dp
+private val ROW_PADDING_VERTICAL = 4.dp
 
 /**
  * Horizontal padding, deliberately larger than the vertical.
@@ -145,7 +157,7 @@ private val ROW_PADDING_HORIZONTAL = 12.dp
  * height happens to be — so that constraint is gone and the artwork can go
  * back to matching [SongRow].
  */
-private val ART_CORNER = 8.dp
+private val ART_CORNER = 7.dp
 
 /** Distance that makes a horizontal drag an intentional track change. */
 private val TRACK_SWIPE_THRESHOLD = 72.dp
@@ -352,7 +364,7 @@ fun Modifier.playerDockArt(dock: PlayerDock?, corner: Dp): Modifier {
 }
 
 /** The mini player's cover for a music video: 16:9 at the cover's 40dp height. */
-private val VIDEO_ART_WIDTH = 71.dp
+private val VIDEO_ART_WIDTH = 60.dp
 
 /**
  * The skip glyph's size, from the phone's own copy. Sized against the play
@@ -439,12 +451,12 @@ fun MiniPlayer(
             // A music video plays here at its own 16:9, as the web player's
             // mini player does, rather than cropped into the square cover.
             val artWidth by animateDpAsState(
-                targetValue = if (showAsVideo) VIDEO_ART_WIDTH else 40.dp,
+                targetValue = if (showAsVideo) VIDEO_ART_WIDTH else 34.dp,
                 label = "miniArtWidth",
             )
             Box(
                 modifier = Modifier
-                    .size(width = artWidth, height = 40.dp)
+                    .size(width = artWidth, height = 34.dp)
                     .playerDockArt(dock, ART_CORNER)
                     .clip(RoundedCornerShape(ART_CORNER))
                     .thumbnailBorder(RoundedCornerShape(ART_CORNER))
@@ -485,47 +497,201 @@ fun MiniPlayer(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (isLoading) {
-                Box(Modifier.size(GLYPH_SLOT), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.onBackground,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(SPINNER_SIZE),
-                    )
-                }
-            } else {
+            val playMotion = rememberTransportMotion()
+            PlayPauseSlot(
+                isPlaying = isPlaying,
+                isLoading = isLoading,
+                spinnerSlotSize = GLYPH_SLOT,
+                spinnerSize = SPINNER_SIZE,
+                spinnerStrokeWidth = 2.dp,
+                spinnerColor = MaterialTheme.colorScheme.onBackground,
+            ) { playing ->
                 IconButton(
                     onClick = {
-                        haptics.play(if (isPlaying) Haptic.Pause else Haptic.Resume)
+                        haptics.play(if (playing) Haptic.Pause else Haptic.Resume)
+                        playMotion.trigger()
                         onPlayPause()
                     },
+                    interactionSource = playMotion.interactionSource,
                     modifier = Modifier.size(GLYPH_SLOT),
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = stringResource(if (isPlaying) Res.string.pause else Res.string.play),
-                        tint = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.size(GLYPH_SIZE),
-                    )
+                    PlayPauseMorph(isPlaying = playing) { shownPlaying ->
+                        Icon(
+                            imageVector = if (shownPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = stringResource(if (shownPlaying) Res.string.pause else Res.string.play),
+                            tint = MaterialTheme.colorScheme.onBackground,
+                            modifier = playMotion.applyTo(Modifier.size(GLYPH_SIZE)),
+                        )
+                    }
                 }
             }
             Spacer(Modifier.width(TRANSPORT_GAP))
             // Faded and inert rather than removed while the host holds the
             // controls, so the bar keeps its shape — see [controlsLocked].
+            val nextMotion = rememberTransportMotion(
+                nudgeDirection = 1f,
+                heightScale = 0.85f,
+            )
             IconButton(
                 onClick = {
                     haptics.play(Haptic.SkipNext)
+                    nextMotion.trigger()
                     onNext()
                 },
+                interactionSource = nextMotion.interactionSource,
                 enabled = !controlsLocked,
                 modifier = Modifier.size(GLYPH_SLOT),
             ) {
                 MiniPlayerNextGlyph(
                     tint = MaterialTheme.colorScheme.onBackground
                         .copy(alpha = if (controlsLocked) 0.3f else 1f),
+                    motion = nextMotion,
                 )
             }
         }
+    }
+}
+
+/**
+ * Coordinates crisp press-scale feedback and directional tap-nudge motion for
+ * transport controls (play/pause, next, previous) inside [graphicsLayer] so
+ * no frame triggers extra recompositions.
+ */
+class TransportMotionState internal constructor(
+    val interactionSource: MutableInteractionSource,
+    private val scaleState: androidx.compose.runtime.State<Float>,
+    private val heightScale: Float,
+    private val nudgePx: Animatable<Float, *>,
+    private val nudgeDistancePx: Float,
+    private val nudgeDirection: Float,
+    private val scope: CoroutineScope,
+) {
+    private var nudgeJob: kotlinx.coroutines.Job? = null
+
+    fun trigger() {
+        if (nudgeDirection == 0f || nudgeDistancePx <= 0f) return
+        nudgeJob?.cancel()
+        nudgeJob = scope.launch {
+            nudgePx.snapTo(0f)
+            nudgePx.animateTo(
+                targetValue = nudgeDirection * nudgeDistancePx,
+                animationSpec = tween(durationMillis = 85, easing = FastOutSlowInEasing),
+            )
+            nudgePx.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.80f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+    }
+
+    fun applyTo(modifier: Modifier = Modifier, includeHeightScale: Boolean = true): Modifier =
+        modifier.graphicsLayer {
+            val press = scaleState.value
+            scaleX = press
+            scaleY = if (includeHeightScale) press * heightScale else press
+            translationX = nudgePx.value
+        }
+}
+
+@Composable
+fun rememberTransportMotion(
+    nudgeDirection: Float = 0f,
+    nudgeDistance: Dp = 3.5.dp,
+    heightScale: Float = 1f,
+): TransportMotionState {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.85f,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "transportPressScale",
+    )
+    val nudgePx = remember { Animatable(0f) }
+    val nudgeDistancePx = with(LocalDensity.current) { nudgeDistance.toPx() }
+    val scope = rememberCoroutineScope()
+    return remember(interactionSource, heightScale, nudgeDistancePx, nudgeDirection) {
+        TransportMotionState(
+            interactionSource = interactionSource,
+            scaleState = scaleState,
+            heightScale = heightScale,
+            nudgePx = nudgePx,
+            nudgeDistancePx = nudgeDistancePx,
+            nudgeDirection = nudgeDirection,
+            scope = scope,
+        )
+    }
+}
+
+/**
+ * Only shows the buffering spinner if loading persists for > 450ms (e.g. slow stream resolve),
+ * preventing brief play/pause clicks or fast track skips from flashing a loader.
+ */
+@Composable
+fun PlayPauseSlot(
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    spinnerSlotSize: Dp,
+    spinnerSize: Dp,
+    spinnerStrokeWidth: Dp,
+    spinnerColor: Color,
+    content: @Composable (Boolean) -> Unit,
+) {
+    var showSpinner by remember { mutableStateOf(false) }
+    LaunchedEffect(isLoading, isPlaying) {
+        if (isLoading && !isPlaying) {
+            delay(450L)
+            showSpinner = true
+        } else {
+            showSpinner = false
+        }
+    }
+    Crossfade(
+        targetState = showSpinner,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "playPauseSpinnerCrossfade",
+    ) { spinning ->
+        if (spinning) {
+            Box(Modifier.size(spinnerSlotSize), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    color = spinnerColor,
+                    strokeWidth = spinnerStrokeWidth,
+                    modifier = Modifier.size(spinnerSize),
+                )
+            }
+        } else {
+            content(isPlaying)
+        }
+    }
+}
+
+/** Soft, subtle scale + crossfade morph when toggling between Play and Pause. */
+@Composable
+fun PlayPauseMorph(
+    isPlaying: Boolean,
+    content: @Composable (Boolean) -> Unit,
+) {
+    AnimatedContent(
+        targetState = isPlaying,
+        transitionSpec = {
+            (scaleIn(
+                initialScale = 0.88f,
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+            ) + fadeIn(animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing))) togetherWith (
+                scaleOut(
+                    targetScale = 0.88f,
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                ) + fadeOut(animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing))
+            ) using SizeTransform(clip = false)
+        },
+        label = "playPauseMorph",
+    ) { playing ->
+        content(playing)
     }
 }
 
@@ -538,13 +704,20 @@ fun MiniPlayer(
  * read as one glyph at two sizes. Shared with the glass bar's docked player.
  */
 @Composable
-fun MiniPlayerNextGlyph(tint: Color) {
+fun MiniPlayerNextGlyph(
+    tint: Color,
+    motion: TransportMotionState? = null,
+) {
     Icon(
         painter = painterResource(Res.drawable.ic_player_next),
         contentDescription = stringResource(Res.string.widget_next),
         tint = tint,
-        modifier = Modifier
-            .size(NEXT_GLYPH_SIZE)
-            .graphicsLayer { scaleY = 0.85f },
+        modifier = if (motion != null) {
+            motion.applyTo(Modifier.size(NEXT_GLYPH_SIZE))
+        } else {
+            Modifier
+                .size(NEXT_GLYPH_SIZE)
+                .graphicsLayer { scaleY = 0.85f }
+        },
     )
 }

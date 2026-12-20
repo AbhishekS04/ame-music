@@ -91,7 +91,8 @@ class AuthStore(context: Context) {
         val fallback = remaining.firstOrNull()
         select(fallback?.accountId.orEmpty(), fallback?.activeProfileId)
         prefs.edit().putString(KEY_COOKIE, fallback?.cookie).apply()
-        BrowserSession.clearGoogleCookies()
+        clearChannel()
+        BrowserSession.clearGoogleCookiesAndPrepare {}
         return fallback
     }
 
@@ -120,6 +121,34 @@ class AuthStore(context: Context) {
     var smbPassword: String?
         get() = prefs.getString(KEY_SMB_PASSWORD, null)
         set(value) = prefs.edit().putString(KEY_SMB_PASSWORD, value).apply()
+
+    var spotifySpdcToken: String?
+        get() = prefs.getString(KEY_SPOTIFY_SPDC_TOKEN, null)
+        set(value) = prefs.edit().putString(KEY_SPOTIFY_SPDC_TOKEN, value?.ifBlank { null }).apply()
+
+    var lastfmSessionKey: String?
+        get() = prefs.getString(KEY_LASTFM_SESSION_KEY, null)
+        set(value) = prefs.edit().putString(KEY_LASTFM_SESSION_KEY, value?.ifBlank { null }).apply()
+
+    var lastfmApiKey: String?
+        get() = prefs.getString(KEY_LASTFM_API_KEY, null)
+        set(value) = prefs.edit().putString(KEY_LASTFM_API_KEY, value?.ifBlank { null }).apply()
+
+    var lastfmSecret: String?
+        get() = prefs.getString(KEY_LASTFM_SECRET, null)
+        set(value) = prefs.edit().putString(KEY_LASTFM_SECRET, value?.ifBlank { null }).apply()
+
+    var listenBrainzToken: String?
+        get() = prefs.getString(KEY_LISTENBRAINZ_TOKEN, null)
+        set(value) = prefs.edit().putString(KEY_LISTENBRAINZ_TOKEN, value?.ifBlank { null }).apply()
+
+    var paxSenixApiKey: String?
+        get() = prefs.getString(KEY_PAXSENIX_API_KEY, null)
+        set(value) = prefs.edit().putString(KEY_PAXSENIX_API_KEY, value?.ifBlank { null }).apply()
+
+    var profileCloudToken: String?
+        get() = prefs.getString(KEY_PROFILE_CLOUD_TOKEN, null)
+        set(value) = prefs.edit().putString(KEY_PROFILE_CLOUD_TOKEN, value?.ifBlank { null }).apply()
 
     /**
      * The channel the listener chose to act as, if they chose one.
@@ -193,7 +222,7 @@ class AuthStore(context: Context) {
         // sign-out that leaves it in place is not one: the next sign-in is
         // waved straight through as the account just signed out of, with no
         // opportunity to choose another. See [BrowserSession].
-        BrowserSession.clearGoogleCookies()
+        BrowserSession.clearGoogleCookiesAndPrepare {}
     }
 
     companion object {
@@ -230,5 +259,12 @@ class AuthStore(context: Context) {
         private const val KEY_DISCORD_TOKEN = "discord_token"
         private const val KEY_WEBDAV_PASSWORD = "webdav_password"
         private const val KEY_SMB_PASSWORD = "smb_password"
+        private const val KEY_SPOTIFY_SPDC_TOKEN = "spotify_spdc_token"
+        private const val KEY_LASTFM_SESSION_KEY = "lastfm_session_key"
+        private const val KEY_LASTFM_API_KEY = "lastfm_api_key"
+        private const val KEY_LASTFM_SECRET = "lastfm_secret"
+        private const val KEY_LISTENBRAINZ_TOKEN = "listenbrainz_token"
+        private const val KEY_PAXSENIX_API_KEY = "paxsenix_api_key"
+        private const val KEY_PROFILE_CLOUD_TOKEN = "profile_cloud_token"
     }
 }

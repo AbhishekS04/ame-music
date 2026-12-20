@@ -35,6 +35,7 @@
 -keep class com.grack.nanojson.** { *; }
 -keep class org.jsoup.** { *; }
 -keep class com.metrolist.** { *; }
+-keep class meow.nyx.quackjs.** { *; }
 -keep class com.dokar.quickjs.** { *; }
 
 # ---- Native and crypto --------------------------------------------------------

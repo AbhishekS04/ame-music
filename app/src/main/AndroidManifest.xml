@@ -241,7 +241,7 @@
                     android:pathPattern="/invite/......" />
             </intent-filter>
 
-            <!-- Custom scheme for Listen Together invites on custom server deployments. -->
+            <!-- Custom scheme for Listen Together invites and friend profile cards. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -249,6 +249,9 @@
                 <data
                     android:scheme="ame"
                     android:host="party" />
+                <data
+                    android:scheme="ame"
+                    android:host="friend" />
             </intent-filter>
 
             <!--

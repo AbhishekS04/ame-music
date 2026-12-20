@@ -27,6 +27,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.MutableTransitionState
@@ -62,6 +63,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -89,11 +91,13 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Upgrade
 import com.abhishek.ame.music.data.listentogether.ServerConnectionState
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
@@ -128,6 +132,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -157,6 +162,8 @@ import com.abhishek.ame.music.data.AppUpdateChecker
 import com.abhishek.ame.music.data.CrashReporter
 import com.abhishek.ame.music.data.LocalMediaRepository
 import com.abhishek.ame.music.data.listentogether.JamInviteLink
+import com.abhishek.ame.music.data.profile.FriendProfileLink
+import com.abhishek.ame.music.data.profile.ProfileStore
 import com.abhishek.ame.music.data.listentogether.ListenTogether
 import com.abhishek.ame.music.data.listentogether.partyQueueIndexOf
 import com.abhishek.ame.music.data.NerdStats
@@ -185,6 +192,7 @@ import com.abhishek.ame.music.data.settings.HomeThemeBackground
 import com.abhishek.ame.music.ui.AddonBlockedAlert
 import com.abhishek.ame.music.data.settings.LibrarySort
 import com.abhishek.ame.music.data.settings.ThemeMode
+import com.abhishek.ame.music.ui.components.AccountChannelDialog
 import com.abhishek.ame.music.ui.components.AccountProfileSelector
 import com.abhishek.ame.music.ui.components.DacVolumeHud
 import com.abhishek.ame.music.ui.components.DacVolumeKeys
@@ -193,6 +201,7 @@ import com.abhishek.ame.music.ui.components.handleDacVolumeKey
 import com.abhishek.ame.music.ui.components.VolumeHud
 import com.abhishek.ame.music.ui.navigation.AppDestination
 import com.abhishek.ame.music.ui.navigation.PageStackHost
+import com.abhishek.ame.music.ui.navigation.PageStackLayerOverlay
 import com.abhishek.ame.music.ui.navigation.PageStackState
 import com.abhishek.ame.music.ui.navigation.PageTransition
 import com.abhishek.ame.music.ui.navigation.AppRoute
@@ -200,6 +209,11 @@ import com.abhishek.ame.music.ui.screens.EqualizerPresetPage
 import com.abhishek.ame.music.ui.screens.SettingsChoicePage
 import com.abhishek.ame.music.ui.components.SpotifyImportAlert
 import com.abhishek.ame.music.ui.screens.AccountAndScrobblingScreen
+import com.abhishek.ame.music.ui.screens.EditProfileScreen
+import com.abhishek.ame.music.ui.screens.FriendProfileScreen
+import com.abhishek.ame.music.ui.screens.ProfileScreen
+import com.abhishek.ame.music.ui.screens.ProfileSearchDrawer
+import com.abhishek.ame.music.ui.screens.UsersSearchTabContent
 import com.abhishek.ame.music.ui.screens.DiscordDialog
 import com.abhishek.ame.music.ui.screens.DiscordDialogHost
 import com.abhishek.ame.music.ui.screens.DiscordScreen
@@ -294,8 +308,12 @@ import com.abhishek.ame.music.ui.glass.floatingtabbar.FloatingTabBarScrollConnec
 import com.abhishek.ame.music.ui.components.FrostedTopBar
 import com.abhishek.ame.music.ui.components.HomeTopBarLogo
 import com.abhishek.ame.music.ui.components.LastfmLoginAlert
+import com.abhishek.ame.music.ui.glass.DeviceGlassTier
+import com.abhishek.ame.music.ui.glass.GlassStyle
 import com.abhishek.ame.music.ui.glass.LocalAppBackdrop
+import com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig
 import com.abhishek.ame.music.ui.glass.LocalGlassFrozen
+import com.abhishek.ame.music.ui.glass.rememberDeviceGlassTier
 import com.abhishek.ame.music.ui.components.LocalLiquidGlassEnabled
 import com.abhishek.ame.music.ui.glass.backdrop.backdrops.LayerBackdrop
 import com.abhishek.ame.music.ui.glass.backdrop.backdrops.layerBackdrop
@@ -399,6 +417,7 @@ import com.abhishek.ame.music.ui.components.sky.rememberSkyScrollMetrics
 import com.abhishek.ame.music.ui.components.sky.rememberSyncedSkyAtmosphereState
 import com.abhishek.ame.music.ui.replay.ReplayStoryPage
 import com.abhishek.ame.music.ui.replay.rememberReplayState
+import androidx.compose.ui.util.lerp
 import com.abhishek.ame.music.ui.theme.AmeTheme
 import com.abhishek.ame.music.ui.theme.rememberArtworkPalette
 import com.abhishek.ame.music.data.canvas.AppleArtistArtRepository
@@ -418,12 +437,6 @@ import java.util.Locale
 import kotlin.math.abs
 
 /** A full first screen of a native YouTube Music radio before AutoPlay tops it up. */
-/** How much of an artist page's header scrolls away before the top fade begins. */
-private const val TOP_FADE_START = 0.55f
-
-/** How much of the header's height the fade takes to reach full strength. */
-private const val TOP_FADE_RAMP = 0.3f
-
 private const val INITIAL_RADIO_TRACKS = 24
 
 private const val HOME_IDLE_RESET_MS = 120_000L
@@ -463,8 +476,10 @@ class MainActivity : AppCompatActivity() {
         // the request already standing by the time AmeApp first reads it.
         PlayerDeepLink.consume(intent)
         JamInviteLink.consume(intent)
+        FriendProfileLink.consume(intent)
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
+        handleDevSeedIntent(intent)
         setContent {
             LaunchedEffect(Unit) {
                 withFrameNanos {}
@@ -517,7 +532,13 @@ class MainActivity : AppCompatActivity() {
                     val glassStore = remember { com.abhishek.ame.music.data.GlassStore.get(context) }
                     val glassConfig by glassStore.config.collectAsStateWithLifecycle()
                     val appBackdrop = rememberLayerBackdrop(onDraw = paintBackdrop)
+                val glassSamplesWarmup = liquidGlassEnabled &&
+                    glassConfig.globalEnabled &&
+                    glassConfig.style != com.abhishek.ame.music.ui.glass.GlassStyle.TRANSPARENT &&
+                    com.abhishek.ame.music.ui.glass.isGlassAllowed()
+                if (glassSamplesWarmup) {
                     com.abhishek.ame.music.ui.glass.GlassWarmUp(backdrop = appBackdrop)
+                }
                     CompositionLocalProvider(
                         LocalOverscrollFactory provides iosOverscrollFactory,
                         LocalLiquidGlassEnabled provides (liquidGlassEnabled && glassConfig.globalEnabled),
@@ -604,7 +625,46 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         PlayerDeepLink.consume(intent)
         JamInviteLink.consume(intent)
+        FriendProfileLink.consume(intent)
         MusicLink.consume(intent)
+        handleDevSeedIntent(intent)
+    }
+
+    private fun handleDevSeedIntent(intent: Intent?) {
+        if (!BuildConfig.DEBUG || BuildConfig.FLAVOR != "dev") return
+        if (intent?.getBooleanExtra("seed_abhishek_god_stats", false) != true) return
+        intent.removeExtra("seed_abhishek_god_stats")
+        val appCtx = applicationContext
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            com.abhishek.ame.music.data.profile.ProfileStore.init(appCtx)
+            val seeded = com.abhishek.ame.music.data.stats.ListeningStats.devSeedGodStats()
+            val self = com.abhishek.ame.music.data.profile.ProfileStore.self.value
+            if (self.isCloudLinked) {
+                com.abhishek.ame.music.data.profile.ProfileCloudApi.syncSelfProfile(
+                    context = appCtx,
+                    displayName = self.customName.ifBlank { self.handle },
+                    bio = self.bio,
+                    accentColorHex = self.accentColorHex,
+                    avatarExternalUrl = self.cloudAvatarUrl,
+                    isPublic = self.isPublic,
+                    stats = seeded,
+                    force = true,
+                )
+                // Re-upload any local animated GIF/MP4 that was previously downgraded to .webp
+                self.customAvatarPath?.let { File(it) }?.takeIf { f ->
+                    f.isFile && (f.extension.equals("gif", true) || f.extension.lowercase() in ProfileStore.VIDEO_EXTENSIONS) &&
+                        self.cloudAvatarUrl?.endsWith(".webp", true) == true
+                }?.let { f ->
+                    com.abhishek.ame.music.data.profile.ProfileCloudApi.uploadMedia(appCtx, f, isAvatar = true)
+                }
+                self.customBannerPath?.let { File(it) }?.takeIf { f ->
+                    f.isFile && (f.extension.equals("gif", true) || f.extension.lowercase() in ProfileStore.VIDEO_EXTENSIONS) &&
+                        self.cloudBannerUrl?.endsWith(".webp", true) == true
+                }?.let { f ->
+                    com.abhishek.ame.music.data.profile.ProfileCloudApi.uploadMedia(appCtx, f, isAvatar = false)
+                }
+            }
+        }
     }
 }
 
@@ -642,7 +702,12 @@ private fun AmeApp(
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val progressiveBlur by AppSettings.progressiveBlur.collectAsStateWithLifecycle()
     val musicFirst by AppSettings.musicFirst.collectAsStateWithLifecycle()
-    val glassSamplesBackdrop = glassActive && !reduceDynamicBlur
+    val glassConfig = LocalGlassEffectConfig.current
+    val deviceTier = rememberDeviceGlassTier()
+    val glassSamplesBackdrop = glassActive &&
+        !reduceDynamicBlur &&
+        glassConfig.style != GlassStyle.TRANSPARENT &&
+        glassConfig.anyComponentEnabled
     // What folds [GlassNavBar] between its expanded and inline shapes. Held here
     // rather than inside the bar because the page's scroll is what drives it,
     // and the page is a sibling of the bar rather than a child.
@@ -789,6 +854,7 @@ private fun AmeApp(
     var showAppLanguage by remember { mutableStateOf(false) }
     var showTranslationLanguage by remember { mutableStateOf(false) }
     var showAccountSelector by remember { mutableStateOf(false) }
+    var showChannelPicker by remember { mutableStateOf(false) }
     var showListenBrainzLogin by remember { mutableStateOf(false) }
     var showLastfmLogin by remember { mutableStateOf(false) }
     var showWebDavEditor by remember { mutableStateOf(false) }
@@ -870,6 +936,7 @@ private fun AmeApp(
     var offlinePlaylistTarget by remember { mutableStateOf<Song?>(null) }
     var creatingOfflinePlaylist by remember { mutableStateOf(false) }
     var showSpotifyImportDialog by remember { mutableStateOf(false) }
+    var showProfileSearch by remember { mutableStateOf(false) }
     // Which album or playlist the collection menu is open on, or null when it
     // is shut. One slot for every surface that can open it — the shelves on
     // three tabs, the search rows, the artist page's carousels, the release
@@ -1022,8 +1089,19 @@ private fun AmeApp(
     )
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     val incomingJamInvite by JamInviteLink.pending.collectAsStateWithLifecycle()
+    val incomingFriendCard by FriendProfileLink.pending.collectAsStateWithLifecycle()
     var activeJamInviteCode by rememberSaveable { mutableStateOf<String?>(null) }
     var activeJamInviteServer by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(incomingFriendCard) {
+        val friend = incomingFriendCard ?: return@LaunchedEffect
+        dismissPlayer()
+        replayStory = null
+        showReplayShare = false
+        webSession = null
+        navigator.push(AppRoute.Profile(friend.id))
+        FriendProfileLink.handled()
+    }
 
     // An invite is navigation and an action: reveal the Jam settings page now,
     // then let that page join once an account is available. Keeping the code
@@ -1045,6 +1123,51 @@ private fun AmeApp(
         }
     }
     val account by viewModel.account.collectAsStateWithLifecycle()
+
+    // Cold-start background cloud profile sync so stats & friend requests stay up-to-date
+    // immediately on app launch without requiring the user to open their Profile tab first.
+    val coldStartStatsRev by com.abhishek.ame.music.data.stats.ListeningStats.scopeRevision.collectAsStateWithLifecycle()
+    LaunchedEffect(signedIn, account?.name, account?.thumbnailUrl, coldStartStatsRev) {
+        ProfileStore.init(context)
+        val self = ProfileStore.self.value
+        if (!self.isCloudLinked) return@LaunchedEffect
+        val stats = com.abhishek.ame.music.data.stats.ListeningStats.profileSnapshot()
+        val displayName = self.customName
+            .ifBlank { account?.name.orEmpty() }
+            .ifBlank { self.handle }
+        com.abhishek.ame.music.data.profile.ProfileCloudApi.syncSelfProfile(
+            context = context,
+            displayName = displayName,
+            bio = self.bio,
+            accentColorHex = self.accentColorHex,
+            avatarExternalUrl = account?.thumbnailUrl,
+            isPublic = self.isPublic,
+            stats = stats,
+            force = false,
+        )
+        com.abhishek.ame.music.data.profile.ProfileCloudApi.refreshFriendsAndRequests()
+        // If local avatar/banner is an animated GIF/MP4 that was previously downgraded to .webp
+        // before chunked 8 MB uploads, automatically re-upload the animated file to Cloudflare!
+        self.customAvatarPath?.let { File(it) }?.takeIf { f ->
+            f.isFile && (f.extension.equals("gif", true) || f.extension.lowercase() in ProfileStore.VIDEO_EXTENSIONS) &&
+                self.cloudAvatarUrl?.endsWith(".webp", true) == true
+        }?.let { f ->
+            com.abhishek.ame.music.data.profile.ProfileCloudApi.uploadMedia(context, f, isAvatar = true)
+        }
+        self.customBannerPath?.let { File(it) }?.takeIf { f ->
+            f.isFile && (f.extension.equals("gif", true) || f.extension.lowercase() in ProfileStore.VIDEO_EXTENSIONS)
+        }?.let { f ->
+            if (self.cloudBannerUrl?.endsWith(".webp", true) == true) {
+                com.abhishek.ame.music.data.profile.ProfileCloudApi.uploadMedia(context, f, isAvatar = false)
+            } else if (self.cloudBannerPosterUrl.isNullOrBlank()) {
+                // Backfill instant ~20 KB Frame-0 WebP poster for already-uploaded animated banners
+                com.abhishek.ame.music.data.profile.ProfileCloudApi.uploadBannerPoster(context, f)
+            }
+        }
+    }
+    val channels by viewModel.channels.collectAsStateWithLifecycle()
+    val channelsLoading by viewModel.channelsLoading.collectAsStateWithLifecycle()
+    val selectedChannelKey by viewModel.selectedChannelKey.collectAsStateWithLifecycle()
     val selectedChannelName by viewModel.selectedChannelName.collectAsStateWithLifecycle()
     val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
     val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
@@ -1459,6 +1582,11 @@ private fun AmeApp(
             replayListState.firstVisibleItemIndex > 0 ||
                 replayListState.firstVisibleItemScrollOffset > 24
         }
+    }
+    val profileEntryId = navigator.entries.lastOrNull { it.route is AppRoute.Profile }?.id
+    val profileScrollState = remember(profileEntryId) { androidx.compose.foundation.ScrollState(0) }
+    val profileScrolled by remember(profileScrollState) {
+        derivedStateOf { profileScrollState.value > 180 }
     }
 
     // AnimatedContent keeps the outgoing page composed during its fade. A
@@ -3204,18 +3332,72 @@ Box(
                                 onOpenDialog = { discordDialog = it },
                                 contentPadding = listPadding,
                             )
+                        } else if (pageRoute == AppRoute.EditProfile) {
+                            EditProfileScreen(
+                                account = account,
+                                onDone = { navigator.pop() },
+                                contentPadding = listPadding,
+                            )
+                        } else if (pageRoute is AppRoute.Profile) {
+                            val viewedFriendId = pageRoute.friendId
+                            if (viewedFriendId != null) {
+                                FriendProfileScreen(
+                                    friendId = viewedFriendId,
+                                    scrollState = profileScrollState,
+                                    onRequireCloudProfile = { navigator.push(AppRoute.EditProfile) },
+                                    contentPadding = listPadding,
+                                )
+                            } else {
+                                ProfileScreen(
+                                    scrollState = profileScrollState,
+                                    signedIn = signedIn,
+                                    account = account,
+                                    channelName = selectedChannelName,
+                                    googleAccounts = googleAccounts,
+                                    activeAccountId = activeAccountId,
+                                    activeProfileId = activeProfileId,
+                                    onRefreshChannels = { viewModel.loadChannels() },
+                                    onSelectProfile = { acctId, profId ->
+                                        viewModel.selectProfile(acctId, profId)
+                                    },
+                                    onSignIn = {
+                                        navigator.clear()
+                                        webSession = WebSessionMode.SIGN_IN
+                                    },
+                                    onSignOut = { viewModel.signOut() },
+                                    onOpenReplay = {
+                                        replayLandingPage = ReplayStoryPage.INTRO
+                                        navigator.push(AppRoute.Replay)
+                                    },
+                                    onOpenHistory = { navigator.push(AppRoute.History) },
+                                    onOpenDownloads = { navigator.push(AppRoute.Downloads) },
+                                    onOpenListenTogether = { navigator.push(AppRoute.ListenTogether) },
+                                    onOpenAccountScrobbling = { navigator.push(AppRoute.AccountScrobbling) },
+                                    onOpenCustomize = { navigator.push(AppRoute.EditProfile) },
+                                    onOpenSearch = { showProfileSearch = true },
+                                    onOpenFriendProfile = { id -> navigator.push(AppRoute.Profile(id)) },
+                                    contentPadding = listPadding,
+                                )
+                            }
                         } else if (pageRoute == AppRoute.AccountScrobbling) {
                             AccountAndScrobblingScreen(
                                 signedIn = signedIn,
                                 account = account,
                                 channelName = selectedChannelName,
+                                onOpenProfile = {
+                                    if (navigator.entries.any { it.route is AppRoute.Profile }) {
+                                        navigator.pop()
+                                    } else {
+                                        navigator.push(AppRoute.Profile())
+                                    }
+                                },
                                 onSignIn = {
                                     navigator.clear()
                                     webSession = WebSessionMode.SIGN_IN
                                 },
                                 onSwitchChannel = {
                                     viewModel.loadChannels()
-                                    showAccountSelector = true
+                                    showChannelPicker = true
                                 },
                                 onSignOut = { viewModel.signOut() },
                                 onOpenListenBrainzLogin = { showListenBrainzLogin = true },
@@ -3796,6 +3978,7 @@ Box(
                                             stringResource(R.string.search_source_youtube),
                                             stringResource(R.string.library),
                                             stringResource(R.string.search_source_addons),
+                                            "Users",
                                         ),
                                         selectedIndex = searchSource.ordinal,
                                         onSelect = { index -> onSearchSourceChange(SearchSource.entries[index]) },
@@ -3804,6 +3987,15 @@ Box(
                                 searchingLibrary = searchSource == SearchSource.LIBRARY,
                                 libraryResults = libraryResults,
                                 searchingAddons = searchSource == SearchSource.ADDONS,
+                                searchingUsers = searchSource == SearchSource.USERS,
+                                usersSearchContent = { pad ->
+                                    UsersSearchTabContent(
+                                        query = query,
+                                        contentPadding = pad,
+                                        onOpenCustomize = { navigator.push(AppRoute.EditProfile) },
+                                        onOpenFriendProfile = { id -> navigator.push(AppRoute.Profile(id)) },
+                                    )
+                                },
                                 addonResults = addonResults,
                                 isBlocked = { song ->
                                     val configId = SourceRegistry.parseTrackKey(song.videoId)?.first
@@ -3934,6 +4126,53 @@ Box(
                         customBgPath != null &&
                         isHomeTabPage
                     val showHomeBackdrop = showLiveSky || showCustomHomeImage
+                    val selfProfile by ProfileStore.self.collectAsStateWithLifecycle()
+                    val pageApple = if (page?.type == BrowseType.ARTIST) {
+                        remember(page.browseId, appleArtVersion) { AppleArtistArtRepository.cached(page.browseId) }
+                    } else {
+                        null
+                    }
+                    val profileScrimPath = if (pageRoute is AppRoute.Profile) {
+                        val viewedFriendId = pageRoute.friendId
+                        if (viewedFriendId != null) {
+                            remember(viewedFriendId) {
+                                val fp = ProfileStore.findFriend(viewedFriendId)
+                                val poster = fp?.bannerPosterUrl?.takeIf { it.isNotBlank() }
+                                val banner = fp?.bannerUrl?.takeIf {
+                                    it.isNotBlank() && it.substringBefore('?').substringAfterLast('.', "").lowercase() !in ProfileStore.VIDEO_EXTENSIONS
+                                }
+                                poster ?: banner ?: fp?.avatarUrl?.takeIf { it.isNotBlank() }
+                            }
+                        } else {
+                            remember(
+                                selfProfile.customBannerPath,
+                                selfProfile.customAvatarPath,
+                                selfProfile.cloudBannerPosterUrl,
+                                selfProfile.cloudBannerUrl,
+                                selfProfile.cloudAvatarUrl,
+                                account?.thumbnailUrl,
+                            ) {
+                                selfProfile.effectivePaletteSource(account?.thumbnailUrl)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    val scrimImageUrl = when {
+                        page != null && !page.browseId.isDeviceFolder() -> pageApple?.heroUrl ?: page.thumbnailUrl
+                        pageRoute is AppRoute.Profile -> profileScrimPath
+                        else -> null
+                    }
+                    val scrimPalette = rememberArtworkPalette(
+                        imageUrl = scrimImageUrl,
+                        keyColors = pageApple?.keyColors(),
+                    )
+                    val destinationBottomScrimColor: Color? = when {
+                        showHomeBackdrop -> null
+                        page != null && !page.browseId.isDeviceFolder() -> scrimPalette.wash
+                        pageRoute is AppRoute.Profile -> lerp(scrimPalette.background, scrimPalette.wash, 0.30f)
+                        else -> MaterialTheme.colorScheme.background
+                    }
                     CompositionLocalProvider(LocalPlayingBarsMotion provides barsMotion) {
                         Box(
                             modifier = Modifier
@@ -3998,6 +4237,13 @@ Box(
                                 pageKeysSeen += key
                                 pageStates.SaveableStateProvider(key, pageContent)
                             }
+                            if (!isPreview && destinationBottomScrimColor != null) {
+                                BottomFadeScrim(
+                                    withMiniPlayer = player.song != null,
+                                    pageColor = destinationBottomScrimColor,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                )
+                            }
                         }
                     }
                 }
@@ -4036,38 +4282,70 @@ Box(
                 // The top-bar footprint is transparent on every page so the
                 // shared app-level gradient is continuous; its controls float
                 // as separate circles in both the glass and blur materials.
-                val isDetailVisible = detail != null &&
-                    (detail.type == BrowseType.ALBUM ||
-                        detail.type == BrowseType.PLAYLIST ||
-                        detail.type == BrowseType.ARTIST) &&
-                    !isLocalDetail
-                val chromePageColor = if (isDetailVisible) {
-                    detailPalette.background
+                val isProfileRoute = route is AppRoute.Profile
+                val selfProfileTop by ProfileStore.self.collectAsStateWithLifecycle()
+                val profileTopPalettePath = if (isProfileRoute) {
+                    remember(
+                        selfProfileTop.customBannerPath,
+                        selfProfileTop.customAvatarPath,
+                        selfProfileTop.cloudBannerPosterUrl,
+                        selfProfileTop.cloudBannerUrl,
+                        selfProfileTop.cloudAvatarUrl,
+                        account?.thumbnailUrl,
+                    ) {
+                        selfProfileTop.effectivePaletteSource(account?.thumbnailUrl)
+                    }
                 } else {
-                    MaterialTheme.colorScheme.background
+                    null
                 }
-                val artistListState = detail
-                    ?.takeIf { isDetailVisible && it.type == BrowseType.ARTIST }
-                    ?.let { detailListStates.getOrPut(it.browseId) { LazyListState() } }
+                val profileTopPalette = rememberArtworkPalette(imageUrl = profileTopPalettePath)
+                val isDetailVisible = detail != null && !isLocalDetail
+                val isPosterDetail = isDetailVisible
+                val chromePageColor = when {
+                    isDetailVisible -> if (isPosterDetail) detailPalette.wash else detailPalette.background
+                    isProfileRoute -> lerp(profileTopPalette.background, profileTopPalette.wash, 0.30f)
+                    else -> MaterialTheme.colorScheme.background
+                }
                 val homeHeadingVisible = route == null && detail == null && selectedTab == TAB_HOME
-                val headerListState = artistListState ?: homeListState.takeIf { homeHeadingVisible }
-                val fadeStart = if (artistListState != null) TOP_FADE_START else 0f
-                val fadeRamp = if (artistListState != null) TOP_FADE_RAMP else 1f
                 val maxHomeFadeRampPx = with(LocalDensity.current) { 72.dp.toPx() }
-                val topFadeAlphaState = remember(headerListState, fadeStart, fadeRamp, maxHomeFadeRampPx, artistListState == null) {
-                    derivedStateOf {
-                        val list = headerListState ?: return@derivedStateOf 1f
-                        if (list.firstVisibleItemIndex > 0) return@derivedStateOf 1f
-                        val header = list.layoutInfo.visibleItemsInfo
-                            .firstOrNull { it.index == 0 }?.size?.toFloat()
-                            ?: return@derivedStateOf 0f
-                        val rampPx = if (artistListState == null) {
-                            (header * fadeRamp).coerceAtMost(maxHomeFadeRampPx).coerceAtLeast(1f)
-                        } else {
-                            (header * fadeRamp).coerceAtLeast(1f)
+                val homeScrollFadeAlpha: () -> Float = remember(homeListState, maxHomeFadeRampPx) {
+                    {
+                        when {
+                            homeListState.firstVisibleItemIndex > 0 -> 1f
+                            else -> {
+                                val header = homeListState.layoutInfo.visibleItemsInfo
+                                    .firstOrNull { it.index == 0 }?.size?.toFloat()
+                                if (header == null) 0f
+                                else {
+                                    val rampPx = header.coerceAtMost(maxHomeFadeRampPx).coerceAtLeast(1f)
+                                    (homeListState.firstVisibleItemScrollOffset / rampPx).coerceIn(0f, 1f)
+                                }
+                            }
                         }
-                        ((list.firstVisibleItemScrollOffset - header * fadeStart) /
-                            rampPx).coerceIn(0f, 1f)
+                    }
+                }
+                fun destinationTopFadeAlpha(dest: AppDestination): Float = when {
+                    dest is AppDestination.Tab && dest.index == TAB_HOME -> homeScrollFadeAlpha()
+                    else -> 1f
+                }
+                // Artist, Playlist, Album, and Profile pages start with the top
+                // progressive blur active right from the top edge; transitioning
+                // between pages interpolates smoothly instead of snapping back on Pop.
+                val topFadeAlphaState = remember(homeListState, maxHomeFadeRampPx, pageStack) {
+                    derivedStateOf {
+                        val incoming = pageStack.incoming
+                        if (incoming != null) {
+                            val fromAlpha = destinationTopFadeAlpha(pageStack.settled)
+                            val toAlpha = destinationTopFadeAlpha(incoming)
+                            val t = if (pageStack.kind == PageTransition.Pop) {
+                                (pageStack.progress / 0.40f).coerceIn(0f, 1f)
+                            } else {
+                                pageStack.progress.coerceIn(0f, 1f)
+                            }
+                            lerp(fromAlpha, toAlpha, t)
+                        } else {
+                            destinationTopFadeAlpha(pageStack.settled)
+                        }
                     }
                 }
                 val topFadeVisible by remember(topFadeAlphaState) {
@@ -4096,14 +4374,27 @@ Box(
                     !navBarScroll.isInline ||
                     homeAtTop ||
                     isHomePullingOrRefreshing
-                val topBarRevealState = animateFloatAsState(
-                    targetValue = if (topBarVisible) 1f else 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
-                    label = "topBarReveal",
-                )
+                val topBarRevealAnim = remember { Animatable(if (topBarVisible) 1f else 0f) }
+                var lastHomeHeading by remember { mutableStateOf(homeHeadingVisible) }
+                // Returning from an album/playlist to an already-scrolled Home screen
+                // must keep the logo hidden immediately rather than flashing it at
+                // full opacity for the duration of a spring collapse.
+                val returningHiddenHome = !lastHomeHeading && homeHeadingVisible && !topBarVisible
+                LaunchedEffect(homeHeadingVisible, topBarVisible) {
+                    val enteringHiddenHome = !lastHomeHeading && homeHeadingVisible && !topBarVisible
+                    lastHomeHeading = homeHeadingVisible
+                    if (enteringHiddenHome) {
+                        topBarRevealAnim.snapTo(0f)
+                    } else {
+                        topBarRevealAnim.animateTo(
+                            targetValue = if (topBarVisible) 1f else 0f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
+                }
                 val topBarHeightPx = with(LocalDensity.current) { topBarHeight().toPx() }
                 val downloadState by DownloadSession.state.collectAsStateWithLifecycle()
                 val hasTopBarBackButton = route != null || detail != null ||
@@ -4112,6 +4403,7 @@ Box(
                     songActions != null ||
                     browseActions != null ||
                     showSpotifyImportDialog ||
+                    showProfileSearch ||
                     (showUpdateDialog && onboardingComplete && selectedTab == TAB_HOME && route == null && detail == null && updateNotice != null) ||
                     (announcement != null && onboardingComplete && !showUpdateDialog) ||
                     (showCrashReport && pendingCrashReport != null && onboardingComplete && !showUpdateDialog && announcement == null) ||
@@ -4119,6 +4411,7 @@ Box(
                     songSortMenuOpen ||
                     (folderMenuOpen && isLocalDetail) ||
                     showAccountSelector ||
+                    showChannelPicker ||
                     showAppLanguage ||
                     showTranslationLanguage ||
                     showListenBrainzLogin ||
@@ -4147,11 +4440,28 @@ Box(
                         topFadeUsesHaze ||
                         hazeModalOrMenuOpen
                     )
-                val backdropFrozen: () -> Boolean = remember(pageStack, flingFreeze, splashActive) {
-                    { splashActive || (!pageStack.isBusy && flingFreeze.isFastFling) }
+                val freezeAnyScroll = glassConfig.freezeOnScroll
+                val backdropFrozen: () -> Boolean = remember(
+                    pageStack,
+                    flingFreeze,
+                    currentListState,
+                    freezeAnyScroll,
+                ) {
+                    {
+                        !pageStack.isBusy && (
+                            flingFreeze.isFastFling ||
+                                (freezeAnyScroll && currentListState.isScrollInProgress)
+                        )
+                    }
                 }
                 val backdropCaptureIntervalMs = when {
                     pageStack.isBusy -> 0L
+                    splashActive -> 90L
+                    deviceTier != DeviceGlassTier.HIGH -> if (homeHeadingVisible) {
+                        MID_HOME_BACKDROP_CAPTURE_INTERVAL_MS
+                    } else {
+                        MID_DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS
+                    }
                     homeHeadingVisible -> HOME_BACKDROP_CAPTURE_INTERVAL_MS
                     else -> DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS
                 }
@@ -4229,400 +4539,378 @@ Box(
                     }
 
                     val openAccountMenu: () -> Unit = {
-                        if (signedIn) {
-                            viewModel.loadChannels()
-                            showAccountSelector = true
-                        } else {
-                            webSession = WebSessionMode.SIGN_IN
-                        }
+                        navigator.push(AppRoute.Profile())
                     }
 
-                    FrostedTopBar(
-                        title = when (route) {
-                            AppRoute.Spotify -> stringResource(R.string.spotify)
-                            AppRoute.Downloads -> stringResource(R.string.downloads)
-                            AppRoute.Discord -> "Discord"
-                            AppRoute.History -> stringResource(R.string.history)
-                            is AppRoute.LibraryShowAll -> route.shelf.title
-                            is AppRoute.ArtistShelf -> route.shelf.title
-                            AppRoute.Moods -> stringResource(R.string.find_your_mood)
-                            AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
-                            AppRoute.GoogleDriveBackup -> "Google Drive Backup"
-                            AppRoute.Sources -> stringResource(R.string.sources)
-                            AppRoute.ListenTogether -> stringResource(R.string.listen_together)
-                            AppRoute.Equalizer -> stringResource(R.string.equalizer)
-                            AppRoute.Settings -> stringResource(R.string.settings)
-                            is AppRoute.SettingsSection -> stringResource(route.category.title)
-                            is AppRoute.SettingsChoice -> stringResource(route.choice.title)
-                            AppRoute.EqualizerPresets -> stringResource(R.string.equalizer_preset)
-                            AppRoute.Replay -> stringResource(R.string.replay)
-                            null -> when {
-                                detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()
-                                detail != null -> detail.title
-                                selectedMoodGenre != null -> selectedMoodGenre?.title.orEmpty()
-                                else -> tabs[selectedTab].let {
-                                    if (it.label == "Play") stringResource(R.string.listen_now) else it.label
-                                }
-                            }
-                        },
-                        // Every page, in either material, uses separated floating
-                        // circles over the shared gradient — no full-width pane.
-                        transparentBackdrop = true,
-                        artworkPageChrome = true,
-                        backButtonHazeState = hazeState,
-                        trailingTitle = if (detail != null && detailActiveShelf != null) detail.title else null,
-                        // Search has no large in-list header to hand the title back to —
-                        // the field takes that space — so its bar title is always up.
-                        scrolled = {
-                            when {
-                                // The page leads with its own large "Replay", so the bar
-                                // stays out of the way until that has been scrolled off.
-                                route == AppRoute.Replay -> replayScrolled
-                                route != null -> true
-                                detail != null && detailActiveShelf != null -> true
-                                detail != null -> detailScrolled
-                                selectedMoodGenre != null -> true
-                                else -> scrolled || selectedTab == TAB_SEARCH || selectedTab == TAB_SETTINGS
-                            }
-                        },
-                        refreshing = currentFeed != null && currentFeed in refreshing,
-                        pullFraction = { currentPull?.distanceFraction ?: 0f },
-                        // The same step the back gesture takes — see [goBack] —
-                        // offered on anything pushed over a tab.
-                        onBack = when {
-                            route != null || detail != null || selectedMoodGenre != null -> goBack
-                            selectedTab == TAB_SETTINGS -> goBack
+                    PageStackLayerOverlay(
+                        state = pageStack,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { dest, isIncomingLayer ->
+                        val destKey = dest.key
+                        val destRoute = (dest as? AppDestination.Route)?.entry?.route
+                        val destTab = (dest as? AppDestination.Tab)?.index
+                        val destLive = (dest as? AppDestination.Release)?.let { release ->
+                            detailStack.lastOrNull { it.browseId == release.browseId }
+                        }
+                        val destHeld = remember(destKey) { mutableStateOf(destLive) }
+                        if (destLive != null) destHeld.value = destLive
+                        val destDetail = destHeld.value
+                        val destIsLocalDetail = destDetail?.browseId.isDeviceFolder()
+                        val destIsReleaseDetail = destDetail != null && !destIsLocalDetail && destDetail.type != BrowseType.ARTIST
+                        val destExploreMood = destTab == TAB_EXPLORE && selectedMoodGenre != null
+                        val destHomeHeadingVisible = destTab == TAB_HOME && selectedMoodGenre == null
+                        val destCurrentFeed = when (destTab) {
+                            TAB_HOME -> MainViewModel.Feed.HOME
+                            TAB_EXPLORE -> MainViewModel.Feed.EXPLORE
+                            TAB_LIBRARY -> MainViewModel.Feed.LIBRARY
                             else -> null
-                        },
-                        leading = if (homeHeadingVisible) {
-                            {
-                                TopBarAccountButton(
-                                    account = account,
-                                    onClick = { if (topBarVisible) openAccountMenu() },
-                                    onSwipeProfile = { forward ->
-                                        if (topBarVisible) viewModel.stepProfile(forward) else false
-                                    },
-                                )
-                            }
-                        } else null,
-                        center = if (homeHeadingVisible) {
-                            {
-                                HomeTopBarLogo(
-                                    refreshing = MainViewModel.Feed.HOME in refreshing,
-                                    pullFraction = { homePull.distanceFraction },
-                                    onClick = {
-                                        if (topBarVisible) {
-                                            scope.launch { homeListState.animateScrollToItem(0) }
-                                        }
-                                    },
-                                )
-                            }
-                        } else null,
-                        showPullIndicator = !homeHeadingVisible,
-                        showTrailingChrome = !homeHeadingVisible || updateNotice != null || downloadState.visible,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .graphicsLayer {
-                                val reveal = topBarRevealState.value
-                                alpha = reveal
-                                translationY = -(1f - reveal) * topBarHeightPx
+                        }
+                        val destCurrentPull = when (destTab) {
+                            TAB_HOME -> homePull
+                            TAB_EXPLORE -> explorePull
+                            TAB_LIBRARY -> libraryPull
+                            else -> null
+                        }
+                        val destDetailListState = destDetail?.let { detailListStates[it.browseId] ?: detailListStates[destKey] }
+                        val destDetailScrolled = destDetailListState?.let {
+                            it.firstVisibleItemIndex > 0 || it.firstVisibleItemScrollOffset > 0
+                        } == true
+                        val destUnderSettings = destRoute != null && (
+                            destRoute == AppRoute.Settings ||
+                                destRoute is AppRoute.SettingsSection ||
+                                destRoute is AppRoute.SettingsChoice ||
+                                destRoute == AppRoute.Equalizer ||
+                                destRoute == AppRoute.EqualizerPresets ||
+                                (destRoute == route && AppRoute.Settings in navigator)
+                            )
+
+                        FrostedTopBar(
+                            title = when (destRoute) {
+                                is AppRoute.Profile -> if (destRoute.friendId == null) {
+                                    "Profile"
+                                } else {
+                                    ProfileStore.findFriend(destRoute.friendId)?.displayName ?: "Profile"
+                                }
+                                AppRoute.EditProfile -> "Edit Profile"
+                                AppRoute.Spotify -> stringResource(R.string.spotify)
+                                AppRoute.Downloads -> stringResource(R.string.downloads)
+                                AppRoute.Discord -> "Discord"
+                                AppRoute.History -> stringResource(R.string.history)
+                                is AppRoute.LibraryShowAll -> destRoute.shelf.title
+                                is AppRoute.ArtistShelf -> destRoute.shelf.title
+                                AppRoute.Moods -> stringResource(R.string.find_your_mood)
+                                AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
+                                AppRoute.GoogleDriveBackup -> "Google Drive Backup"
+                                AppRoute.Sources -> stringResource(R.string.sources)
+                                AppRoute.ListenTogether -> stringResource(R.string.listen_together)
+                                AppRoute.Equalizer -> stringResource(R.string.equalizer)
+                                AppRoute.Settings -> stringResource(R.string.settings)
+                                is AppRoute.SettingsSection -> stringResource(destRoute.category.title)
+                                is AppRoute.SettingsChoice -> stringResource(destRoute.choice.title)
+                                AppRoute.EqualizerPresets -> stringResource(R.string.equalizer_preset)
+                                AppRoute.Replay -> stringResource(R.string.replay)
+                                null -> when {
+                                    destDetail != null -> destDetail.title
+                                    destExploreMood -> selectedMoodGenre?.title.orEmpty()
+                                    else -> tabs[destTab ?: selectedTab].let {
+                                        if (it.label == "Play") stringResource(R.string.listen_now) else it.label
+                                    }
+                                }
                             },
-                        // Only on the Search tab itself, not on anything pushed over it.
-                        accessory = if (
-                            selectedTab == TAB_SEARCH && route == null && detail == null && selectedMoodGenre == null
-                        ) {
-                            {
-                                // The search field lives up here in the bar, beside the
-                                // account photo, so it answers the nav bar's Search tap
-                                // itself: focus and keyboard, the way the page used to.
-                                val keyboard = LocalSoftwareKeyboardController.current
-                                LaunchedEffect(searchFocusRequested) {
-                                    if (searchFocusRequested) {
-                                        searchFieldFocus.requestFocus()
-                                        keyboard?.show()
-                                        searchFocusRequested = false
-                                    }
+                            transparentBackdrop = true,
+                            artworkPageChrome = true,
+                            backButtonHazeState = hazeState,
+                            trailingTitle = if (destRoute is AppRoute.ArtistShelf) {
+                                detailStack.lastOrNull { it.browseId == destRoute.browseId }?.title ?: detail?.title
+                            } else null,
+                            scrolled = {
+                                when {
+                                    destRoute == AppRoute.Replay -> replayScrolled
+                                    destRoute is AppRoute.Profile -> profileScrolled
+                                    destRoute != null -> true
+                                    destDetail != null -> destDetailScrolled
+                                    destExploreMood -> true
+                                    else -> scrolled || destTab == TAB_SEARCH || destTab == TAB_SETTINGS
                                 }
-                                SearchField(
-                                    query = query,
-                                    onQueryChange = viewModel::onQueryChange,
-                                    onSubmit = viewModel::submitSearch,
-                                    focusRequester = searchFieldFocus,
-                                    placeholder = org.jetbrains.compose.resources.stringResource(
-                                        if (searchSource == SearchSource.LIBRARY) {
-                                            SharedRes.string.search_library_hint
-                                        } else if (searchSource == SearchSource.ADDONS) {
-                                            SharedRes.string.search_addons_hint
-                                        } else {
-                                            SharedRes.string.search_hint
-                                        },
-                                    ),
-                                )
-                            }
-                        } else null,
-                        actions = {
-                            // This is intentionally scoped to Listen together: the
-                            // round-trip time is meaningful while coordinating a
-                            // party, but would be noise in the rest of the app.
-                            if (route == AppRoute.ListenTogether) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 8.dp),
-                                ) {
-                                    when (val state = partyServerStatus) {
-                                        is ServerConnectionState.CustomFallback -> {
-                                            Icon(
-                                                Icons.Rounded.CloudOff,
-                                                contentDescription = stringResource(R.string.listen_together_top_bar_fallback, stringResource(R.string.listen_together_ping, state.latencyMs)),
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(
-                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.error,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        is ServerConnectionState.CustomOnline -> {
-                                            Text(
-                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        is ServerConnectionState.DefaultOnline -> {
-                                            Text(
-                                                text = stringResource(R.string.listen_together_ping, state.latencyMs),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        ServerConnectionState.Checking -> {
-                                            Text(
-                                                text = stringResource(R.string.listen_together_server_checking),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        ServerConnectionState.Offline -> {
-                                            Text(
-                                                text = stringResource(R.string.listen_together_server_offline_dash),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.error,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            // Only worth surfacing where there's room for it and it won't
-                            // be mistaken for a per-page action — Home, at rest.
-                            if (route == null && detail == null && selectedTab == TAB_HOME) {
-                                updateNotice?.let { update ->
-                                    IconButton(onClick = { showUpdateDialog = true }) {
-                                        Icon(
-                                            // An arrow rising out of a bar, not the
-                                            // little phone-with-an-arrow: at 24dp the
-                                            // handset outline is mush, and the glyph
-                                            // has to read as "newer version" rather
-                                            // than as "something about your device".
-                                            Icons.Rounded.Upgrade,
-                                            contentDescription = stringResource(R.string.update_available, update.version),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                }
-                            }
-                            // None on Settings or the pages opened from it: those are
-                            // about the account, and the photo would only reopen them.
-                            if (!(route != null && AppRoute.Settings in navigator)) {
-                                // Left of the account photo, and only on Library itself:
-                                // a history is a record of what was played, which reads
-                                // as that tab's business rather than every tab's.
-                                if (route == null && detail == null && selectedTab == TAB_LIBRARY) {
-                                    IconButton(
+                            },
+                            refreshing = destCurrentFeed != null && destCurrentFeed in refreshing,
+                            pullFraction = { destCurrentPull?.distanceFraction ?: 0f },
+                            onBack = when {
+                                destRoute != null || destDetail != null || destExploreMood -> ({ if (!isIncomingLayer) goBack() })
+                                destTab == TAB_SETTINGS -> ({ if (!isIncomingLayer) goBack() })
+                                else -> null
+                            },
+                            leading = null,
+                            center = if (destHomeHeadingVisible && !returningHiddenHome) {
+                                {
+                                    HomeTopBarLogo(
+                                        refreshing = MainViewModel.Feed.HOME in refreshing,
+                                        pullFraction = { homePull.distanceFraction },
                                         onClick = {
-                                            navigator.push(AppRoute.History)
-                                            viewModel.loadHistory()
+                                            if (topBarVisible && !isIncomingLayer) {
+                                                scope.launch { homeListState.animateScrollToItem(0) }
+                                            }
                                         },
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.History,
-                                            contentDescription = stringResource(R.string.listening_history),
-                                            tint = MaterialTheme.colorScheme.onSurface,
-                                        )
-                                    }
+                                    )
                                 }
-                                // Left of the account photo, and only on a Library
-                                // "Show all" grid — the same control the Downloads
-                                // folder offers (see `LocalSearchField`), adapted to
-                                // the one thing a playlist or album card carries: a
-                                // title.
-                                if (route is AppRoute.LibraryShowAll) {
-                                    Box {
-                                        IconButton(onClick = { librarySortMenuOpen = true }) {
-                                            Icon(
-                                                Icons.Rounded.Sort,
-                                                contentDescription = stringResource(R.string.sort_library),
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                            )
+                            } else null,
+                            showPullIndicator = !destHomeHeadingVisible,
+                            showTrailingChrome = true,
+                            modifier = if (destHomeHeadingVisible) {
+                                Modifier
+                                    .align(Alignment.TopCenter)
+                                    .graphicsLayer {
+                                        val reveal = if (returningHiddenHome) 0f else topBarRevealAnim.value
+                                        alpha = reveal
+                                        translationY = -(1f - reveal) * topBarHeightPx
+                                    }
+                            } else {
+                                Modifier.align(Alignment.TopCenter)
+                            },
+                            accessory = if (destTab == TAB_SEARCH && selectedMoodGenre == null) {
+                                {
+                                    val keyboard = LocalSoftwareKeyboardController.current
+                                    LaunchedEffect(searchFocusRequested, isIncomingLayer) {
+                                        if (searchFocusRequested && !isIncomingLayer) {
+                                            searchFieldFocus.requestFocus()
+                                            keyboard?.show()
+                                            searchFocusRequested = false
                                         }
-                                        DropdownMenu(
-                                            expanded = librarySortMenuOpen,
-                                            onDismissRequest = { librarySortMenuOpen = false },
-                                        ) {
-                                            LibrarySort.entries.forEach { option ->
-                                                DropdownMenuItem(
-                                                    text = { Text(option.localizedLabel()) },
-                                                    trailingIcon = if (option == librarySort) {
-                                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
-                                                    } else null,
-                                                    onClick = {
-                                                        AppSettings.setLibrarySort(option)
-                                                        librarySortMenuOpen = false
-                                                    },
+                                    }
+                                    SearchField(
+                                        query = query,
+                                        onQueryChange = viewModel::onQueryChange,
+                                        onSubmit = viewModel::submitSearch,
+                                        focusRequester = searchFieldFocus,
+                                        placeholder = when (searchSource) {
+                                            SearchSource.LIBRARY -> org.jetbrains.compose.resources.stringResource(SharedRes.string.search_library_hint)
+                                            SearchSource.ADDONS -> org.jetbrains.compose.resources.stringResource(SharedRes.string.search_addons_hint)
+                                            SearchSource.USERS -> "Search @username or name"
+                                            SearchSource.YOUTUBE -> org.jetbrains.compose.resources.stringResource(SharedRes.string.search_hint)
+                                        },
+                                    )
+                                }
+                            } else null,
+                            actions = {
+                                if (destRoute == AppRoute.ListenTogether) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp),
+                                    ) {
+                                        when (val state = partyServerStatus) {
+                                            is ServerConnectionState.CustomFallback -> {
+                                                Icon(
+                                                    Icons.Rounded.CloudOff,
+                                                    contentDescription = stringResource(R.string.listen_together_top_bar_fallback, stringResource(R.string.listen_together_ping, state.latencyMs)),
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            is ServerConnectionState.CustomOnline -> {
+                                                Text(
+                                                    text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            is ServerConnectionState.DefaultOnline -> {
+                                                Text(
+                                                    text = stringResource(R.string.listen_together_ping, state.latencyMs),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            ServerConnectionState.Checking -> {
+                                                Text(
+                                                    text = stringResource(R.string.listen_together_server_checking),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            ServerConnectionState.Offline -> {
+                                                Text(
+                                                    text = stringResource(R.string.listen_together_server_offline_dash),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    maxLines = 1,
                                                 )
                                             }
                                         }
                                     }
                                 }
-                                // Sort, only on an album or playlist page or a device
-                                // folder — an artist page has no single track list to
-                                // reorder. A folder's opens its own menu: its sort
-                                // orders, and list or grid for its tabs.
-                                //
-                                // Search and the overflow flank it, as the share and
-                                // "…" pair do on Apple Music's album page: the header
-                                // below is left with just the sleeve, the title and
-                                // Shuffle / Play / Add.
-                                if ((isReleaseDetail || isLocalDetail) && detail != null) {
-                                    val releaseSongs = (detail.songs as? UiState.Success)?.data.orEmpty()
-                                    if (releaseSongs.isNotEmpty()) {
-                                        IconButton(onClick = { detailSearching = !detailSearching }) {
+                                if (destHomeHeadingVisible) {
+                                    updateNotice?.let { update ->
+                                        IconButton(onClick = { if (!isIncomingLayer) showUpdateDialog = true }) {
                                             Icon(
-                                                if (detailSearching) Icons.Rounded.Close else AmeIcons.Search,
+                                                Icons.Rounded.Upgrade,
+                                                contentDescription = stringResource(R.string.update_available, update.version),
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!destUnderSettings) {
+                                    if (destTab == TAB_LIBRARY) {
+                                        IconButton(
+                                            onClick = {
+                                                if (!isIncomingLayer) {
+                                                    navigator.push(AppRoute.History)
+                                                    viewModel.loadHistory()
+                                                }
+                                            },
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.History,
+                                                contentDescription = stringResource(R.string.listening_history),
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                    }
+                                    if (destRoute is AppRoute.LibraryShowAll) {
+                                        Box {
+                                            IconButton(onClick = { if (!isIncomingLayer) librarySortMenuOpen = true }) {
+                                                Icon(
+                                                    Icons.Rounded.Sort,
+                                                    contentDescription = stringResource(R.string.sort_library),
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                            if (!isIncomingLayer) {
+                                                DropdownMenu(
+                                                    expanded = librarySortMenuOpen,
+                                                    onDismissRequest = { librarySortMenuOpen = false },
+                                                ) {
+                                                    LibrarySort.entries.forEach { option ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(option.localizedLabel()) },
+                                                            trailingIcon = if (option == librarySort) {
+                                                                { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                                            } else null,
+                                                            onClick = {
+                                                                AppSettings.setLibrarySort(option)
+                                                                librarySortMenuOpen = false
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ((destIsReleaseDetail || destIsLocalDetail) && destDetail != null) {
+                                        val releaseSongs = (destDetail.songs as? UiState.Success)?.data.orEmpty()
+                                        if (releaseSongs.isNotEmpty()) {
+                                            IconButton(onClick = { if (!isIncomingLayer) detailSearching = !detailSearching }) {
+                                                Icon(
+                                                    if (detailSearching) Icons.Rounded.Close else AmeIcons.Search,
+                                                    contentDescription = stringResource(
+                                                        if (detailSearching) R.string.close_search else R.string.search_this_list,
+                                                    ),
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                if (!isIncomingLayer) {
+                                                    if (destIsLocalDetail) folderMenuOpen = true else songSortMenuOpen = true
+                                                }
+                                            },
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Sort,
                                                 contentDescription = stringResource(
-                                                    if (detailSearching) R.string.close_search else R.string.search_this_list,
+                                                    if (destIsLocalDetail) R.string.sort_music else R.string.sort_songs,
                                                 ),
                                                 tint = MaterialTheme.colorScheme.onSurface,
                                             )
                                         }
+                                        if (destIsReleaseDetail && releaseSongs.isNotEmpty()) {
+                                            IconButton(
+                                                modifier = Modifier.menuAnchor(),
+                                                onClick = {
+                                                    if (!isIncomingLayer) {
+                                                        openBrowseMenu(BrowseTarget(
+                                                            browseId = destDetail.browseId,
+                                                            title = destDetail.title,
+                                                            subtitle = destDetail.subtitle,
+                                                            thumbnailUrl = destDetail.thumbnailUrl,
+                                                            type = destDetail.type,
+                                                            songs = releaseSongs.sortedForDetail(songSort).map { song ->
+                                                                if (destDetail.type == BrowseType.ALBUM) {
+                                                                    song.copy(albumName = song.albumName ?: destDetail.title)
+                                                                } else {
+                                                                    song
+                                                                }
+                                                            },
+                                                            fromCard = false,
+                                                            downloadId = downloadIdFor(destDetail.browseId),
+                                                        ))
+                                                    }
+                                                },
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.MoreHoriz,
+                                                    contentDescription = stringResource(R.string.more),
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
                                     }
-                                    // The menu itself is [FrostedSortMenu], composed
-                                    // with the app's other frosted overlays further
-                                    // down — in the main hierarchy, where the haze
-                                    // can see the content it blurs.
-                                    IconButton(
-                                        onClick = { if (isLocalDetail) folderMenuOpen = true else songSortMenuOpen = true },
+                                    if (destDetail != null && !destIsLocalDetail && destDetail.type == BrowseType.ARTIST &&
+                                        destDetail.browseId.startsWith("UC")
                                     ) {
-                                        Icon(
-                                            Icons.Rounded.Sort,
-                                            contentDescription = stringResource(
-                                                if (isLocalDetail) R.string.sort_music else R.string.sort_songs,
-                                            ),
-                                            tint = MaterialTheme.colorScheme.onSurface,
-                                        )
-                                    }
-                                    if (isReleaseDetail && releaseSongs.isNotEmpty()) {
-                                        // The page's own tracks, in the order the page
-                                        // shows them, so the sheet has them already and
-                                        // Play, Shuffle and Open are the buttons beside
-                                        // the one that opened it rather than rows on it.
-                                        // Download lives in the sheet too — and the
-                                        // tracks arrive stamped with the album they came
-                                        // off, which is what the download record groups
-                                        // them under.
                                         IconButton(
-                                            modifier = Modifier.menuAnchor(),
                                             onClick = {
-                                                openBrowseMenu(BrowseTarget(
-                                                    browseId = detail.browseId,
-                                                    title = detail.title,
-                                                    subtitle = detail.subtitle,
-                                                    thumbnailUrl = detail.thumbnailUrl,
-                                                    type = detail.type,
-                                                    songs = releaseSongs.sortedForDetail(songSort).map { song ->
-                                                        if (detail.type == BrowseType.ALBUM) {
-                                                            song.copy(albumName = song.albumName ?: detail.title)
-                                                        } else {
-                                                            song
-                                                        }
-                                                    },
-                                                    fromCard = false,
-                                                    downloadId = downloadIdFor(detail.browseId),
-                                                ))
+                                                if (!isIncomingLayer) {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(
+                                                            Intent.EXTRA_TEXT,
+                                                            "https://music.youtube.com/channel/${destDetail.browseId}",
+                                                        )
+                                                    }
+                                                    context.startActivity(Intent.createChooser(sendIntent, destDetail.title))
+                                                }
                                             },
                                         ) {
                                             Icon(
-                                                Icons.Rounded.MoreHoriz,
-                                                contentDescription = stringResource(R.string.more),
+                                                Icons.Rounded.IosShare,
+                                                contentDescription = stringResource(R.string.share),
                                                 tint = MaterialTheme.colorScheme.onSurface,
                                             )
                                         }
                                     }
-                                }
-                                // Left of the account photo, on an artist page: iOS's
-                                // share glyph, sending the artist's channel link — the
-                                // one YouTube Music itself shares for an artist.
-                                if (detail != null && !isLocalDetail && detail.type == BrowseType.ARTIST &&
-                                    detailActiveShelf == null && detail.browseId.startsWith("UC")
-                                ) {
-                                    IconButton(
-                                        onClick = {
-                                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/plain"
-                                                putExtra(
-                                                    Intent.EXTRA_TEXT,
-                                                    "https://music.youtube.com/channel/${detail.browseId}",
-                                                )
-                                            }
-                                            context.startActivity(Intent.createChooser(sendIntent, detail.title))
-                                        },
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.IosShare,
-                                            contentDescription = stringResource(R.string.share),
-                                            tint = MaterialTheme.colorScheme.onSurface,
-                                        )
+                                    if (destRoute != AppRoute.Downloads) {
+                                        TopBarDownloadButton(onClick = {
+                                            if (!isIncomingLayer) navigator.push(AppRoute.Downloads)
+                                        })
                                     }
+                                    if (!destIsReleaseDetail && destRoute !is AppRoute.Profile && destRoute != AppRoute.EditProfile) TopBarAccountButton(
+                                        account = account,
+                                        onClick = {
+                                            if (!isIncomingLayer && (!destHomeHeadingVisible || topBarVisible)) openAccountMenu()
+                                        },
+                                        onSwipeProfile = { forward ->
+                                            if (!isIncomingLayer && (!destHomeHeadingVisible || topBarVisible)) viewModel.stepProfile(forward) else false
+                                        },
+                                    )
                                 }
-                                // Left of the account photo, and only there while
-                                // there is a batch to report on — see
-                                // [TopBarDownloadButton], which decides that for
-                                // itself rather than being told. Not on the page it
-                                // opens, where it would only lead back to itself.
-                                if (route != AppRoute.Downloads) {
-                                    TopBarDownloadButton(onClick = { navigator.push(AppRoute.Downloads) })
-                                }
-                                // Not on a release page, whose pill already carries
-                                // three of its own controls — Apple Music leaves the
-                                // profile off its album pages too. On Home the
-                                // profile circle sits in the leading slot instead.
-                                if (!isReleaseDetail && !homeHeadingVisible) TopBarAccountButton(
-                                    account = account,
-                                    onClick = openAccountMenu,
-                                    onSwipeProfile = { forward -> viewModel.stepProfile(forward) },
-                                )
-                            }
-                        },
-                    )
-
-                    // Drawn before the bars so their own glass reads on top of it.
-                    if (!showHomeBackdropOnHome) {
-                        BottomFadeScrim(
-                            withMiniPlayer = player.song != null,
-                            // Not the wash: by the foot of the screen the page has finished
-                            // easing out of it and into this, so this is what is actually
-                            // under the tab bar.
-                            pageColor = chromePageColor,
-                            modifier = Modifier.align(Alignment.BottomCenter),
+                            },
                         )
                     }
+
+                    // Each page renders its own BottomFadeScrim inside PageStackHost
+                    // so the bottom mask moves 1:1 with interactive back drags.
 
                     // Whichever bar is drawing reports its height here, for the
                     // guard to read at layout — never in composition, see the guard.
@@ -4728,6 +5016,7 @@ Box(
                             selectedIndex = selectedTab,
                             hazeState = hazeState,
                             onTabSelected = onTabSelected,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
@@ -5552,6 +5841,15 @@ Box(
             playlistPickersContent()
         }
 
+        if (showProfileSearch && !playerRaised) {
+            ProfileSearchDrawer(
+                hazeState = hazeState,
+                onDismiss = { showProfileSearch = false },
+                onOpenCustomize = { navigator.push(AppRoute.EditProfile) },
+                onOpenFriendProfile = { id -> navigator.push(AppRoute.Profile(id)) },
+            )
+        }
+
         if (showSpotifyImportDialog) {
             BackHandler { showSpotifyImportDialog = false }
             SpotifyImportAlert(
@@ -5867,7 +6165,13 @@ Box(
                 darkTheme = darkTheme,
                 isSigningIn = webSession != null,
                 paused = splashActive || reducePlayerMotion,
-                onNameChosen = ListenTogether::setNickname,
+                onNameChosen = { chosen ->
+                    ListenTogether.setNickname(chosen)
+                    val trimmed = chosen.trim()
+                    if (trimmed.isNotBlank()) {
+                        ProfileStore.updateIdentity(customName = trimmed)
+                    }
+                },
                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                 onFinish = AppSettings::setOnboardingComplete,
             )
@@ -5884,6 +6188,14 @@ Box(
             var captureFailed by remember(mode) { mutableStateOf(false) }
             var pageReady by remember(mode) { mutableStateOf(false) }
             var confirmingProfile by remember(mode) { mutableStateOf(false) }
+            var completingSignIn by remember(mode) { mutableStateOf(false) }
+            var loadProgress by remember(mode) { mutableIntStateOf(0) }
+            // Always clear Google cookies before starting SIGN_IN so logging
+            // back in after sign-out or adding a second Google account never
+            // auto-selects a leftover WebView session.
+            val clearExistingCookies = mode == WebSessionMode.SIGN_IN
+            val showSigningInOverlay = mode == WebSessionMode.SIGN_IN &&
+                (completingSignIn || confirmingProfile)
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.fillMaxSize()) {
                     Row(
@@ -5909,24 +6221,32 @@ Box(
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
-                            if (pageReady) {
+                            val subtitle = when {
+                                captureFailed -> stringResource(R.string.profile_unavailable)
+                                pageReady && mode == WebSessionMode.SWITCH_CHANNEL ->
+                                    stringResource(R.string.switch_profile_hint)
+                                else -> null
+                            }
+                            if (subtitle != null) {
                                 Text(
-                                    text = if (captureFailed) {
-                                        stringResource(R.string.profile_unavailable)
-                                    } else {
-                                        stringResource(R.string.switch_profile_hint)
-                                    },
+                                    text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (captureFailed) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     maxLines = 2,
                                 )
                             }
                         }
-                        // Only show button when switching profiles, not on first sign-in
-                        if (pageReady && mode == WebSessionMode.SWITCH_CHANNEL) {
+                        // Show confirmation action in channel-switcher mode, or a retry
+                        // button in sign-in mode if auto-capture failed on the Music page.
+                        if (pageReady && (mode == WebSessionMode.SWITCH_CHANNEL || captureFailed)) {
                             TextButton(onClick = {
                                 captureFailed = false
                                 confirmingProfile = true
+                                if (mode == WebSessionMode.SIGN_IN) completingSignIn = true
                                 captureRequest++
                             }, enabled = !confirmingProfile) {
                                 Text(
@@ -5936,39 +6256,99 @@ Box(
                             }
                         }
                     }
-                    YtMusicLoginScreen(
-                        mode = mode,
-                        initialCookie = if (mode == WebSessionMode.SWITCH_CHANNEL) {
-                            googleAccounts.firstOrNull { it.accountId == activeAccountId }?.cookie
-                        } else null,
-                        captureRequest = captureRequest,
-                        onPageReady = { ready ->
-                            pageReady = ready
-                            // Auto-capture session when signing in for first time
-                            if (ready && mode == WebSessionMode.SIGN_IN) {
-                                confirmingProfile = true
-                                captureRequest++
-                            }
-                        },
-                        onCaptureUnavailable = {
-                            confirmingProfile = false
-                            captureFailed = true
-                        },
-                        onCaptured = { session ->
-                            viewModel.onWebSession(session, mode) { accepted ->
+                    if (loadProgress in 1..99 && !showSigningInOverlay) {
+                        LinearProgressIndicator(
+                            progress = { loadProgress / 100f },
+                            modifier = Modifier.fillMaxWidth().height(2.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = Color.Transparent,
+                        )
+                    } else {
+                        Spacer(Modifier.height(2.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .imePadding(),
+                    ) {
+                        YtMusicLoginScreen(
+                            mode = mode,
+                            initialCookie = if (mode == WebSessionMode.SWITCH_CHANNEL) {
+                                googleAccounts.firstOrNull { it.accountId == activeAccountId }?.cookie
+                            } else null,
+                            clearExistingCookies = clearExistingCookies,
+                            captureRequest = captureRequest,
+                            onProgressChanged = { loadProgress = it },
+                            onCompletingSignIn = { completing ->
+                                if (mode == WebSessionMode.SIGN_IN) {
+                                    completingSignIn = completing
+                                }
+                            },
+                            onPageReady = { ready ->
+                                pageReady = ready
+                                // Auto-capture session when signing in
+                                if (ready && mode == WebSessionMode.SIGN_IN && !confirmingProfile) {
+                                    captureFailed = false
+                                    completingSignIn = true
+                                    confirmingProfile = true
+                                    captureRequest++
+                                }
+                            },
+                            onCaptureUnavailable = {
+                                completingSignIn = false
                                 confirmingProfile = false
-                                if (accepted) {
-                                    webSession = null
-                                    if (mode == WebSessionMode.SIGN_IN) {
-                                        navigator.clear()
-                                        selectedTab = TAB_LIBRARY
+                                captureFailed = true
+                            },
+                            onCaptured = { session ->
+                                viewModel.onWebSession(session, mode) { accepted, hasMultipleChannels ->
+                                    confirmingProfile = false
+                                    if (accepted) {
+                                        webSession = null
+                                        if (mode == WebSessionMode.SIGN_IN) {
+                                            navigator.clear()
+                                            selectedTab = TAB_LIBRARY
+                                            if (hasMultipleChannels) {
+                                                showChannelPicker = true
+                                            }
+                                        }
+                                    } else {
+                                        completingSignIn = false
+                                        captureFailed = true
                                     }
-                                } else {
-                                    captureFailed = true
+                                }
+                            },
+                        )
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showSigningInOverlay,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                        ) {
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.background,
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize().padding(32.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(32.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Spacer(Modifier.height(16.dp))
+                                    Text(
+                                        text = stringResource(R.string.signing_in),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                    )
                                 }
                             }
-                        },
-                    )
+                        }
+                    }
                 }
             }
         }
@@ -6136,6 +6516,22 @@ Box(
                     showAccountSelector = false
                 },
                 onDismiss = { showAccountSelector = false },
+            )
+        }
+
+        if (showChannelPicker) {
+            BackHandler { showChannelPicker = false }
+            AccountChannelDialog(
+                channels = channels,
+                loading = channelsLoading,
+                selectedKey = selectedChannelKey,
+                hazeState = hazeState,
+                onSelect = { channel -> viewModel.selectChannel(channel) },
+                onChooseInYouTube = {
+                    showChannelPicker = false
+                    webSession = WebSessionMode.SWITCH_CHANNEL
+                },
+                onDismiss = { showChannelPicker = false },
             )
         }
 
@@ -6912,6 +7308,10 @@ private const val HOME_BACKDROP_CAPTURE_INTERVAL_MS = 48L
 
 /** Minimum interval between full-tree LayerBackdrop captures on other tabs (~40 FPS max). */
 private const val DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS = 24L
+
+/** Relaxed intervals for mid-range hardware (~10 FPS ambient / ~18 FPS active). */
+private const val MID_HOME_BACKDROP_CAPTURE_INTERVAL_MS = 96L
+private const val MID_DEFAULT_BACKDROP_CAPTURE_INTERVAL_MS = 55L
 
 private const val TAB_HOME = 0
 private const val TAB_EXPLORE = 1

@@ -16,13 +16,19 @@ import androidx.work.WorkerParameters
 import com.abhishek.ame.music.BuildConfig
 import com.abhishek.ame.music.data.DebugLog
 import com.abhishek.ame.music.data.Http
+import com.abhishek.ame.music.data.profile.GoogleProfileAuthResult
+import com.abhishek.ame.music.data.profile.ProfileCloudApi
+import com.abhishek.ame.music.data.profile.ProfileGoogleAuth
+import com.abhishek.ame.music.data.profile.ProfileStore
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.data.settings.DriveAutoSyncFrequency
 import com.abhishek.ame.music.data.stats.Backup
+import com.abhishek.ame.music.data.stats.ListeningStats
 import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
@@ -87,6 +93,7 @@ data class DriveSignInSummary(
     val profile: DriveAccountProfile,
     val backups: List<DriveDeviceBackup>,
     val listError: String? = null,
+    val restoredHandle: String? = null,
 )
 
 sealed interface DriveActionResult<out T> {
@@ -109,6 +116,7 @@ object GoogleDriveBackupManager {
 
     private const val TAG = "AmeDrive"
     private const val DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
+    private const val SCOPE_OPENID = "openid"
     private const val SCOPE_EMAIL = "email"
     private const val SCOPE_PROFILE = "profile"
     private const val BACKUP_PREFIX = "ame-backup-"
@@ -152,6 +160,7 @@ object GoogleDriveBackupManager {
             .setRequestedScopes(
                 listOf(
                     Scope(DRIVE_APPDATA_SCOPE),
+                    Scope(SCOPE_OPENID),
                     Scope(SCOPE_EMAIL),
                     Scope(SCOPE_PROFILE),
                 ),
@@ -323,6 +332,7 @@ object GoogleDriveBackupManager {
             val accountToPersist = resolvedEmail ?: fallbackName!!
             cacheToken(activeToken, resolvedEmail)
             AppSettings.setDriveAccount(accountToPersist, profile?.name, profile?.photoUrl)
+            syncCloudProfileBestEffort(context, resolvedEmail, activeToken)
             DriveAuthOutcome.Authorized(activeToken, profile)
         }.getOrElse { error ->
             DriveAuthOutcome.Error(friendlyAuthError(error))
@@ -360,6 +370,7 @@ object GoogleDriveBackupManager {
                 cacheToken(token, profile.email)
                 AppSettings.setDriveAccount(emailToSave, profile.name, profile.photoUrl)
                 GoogleDriveSyncManager.reschedule(context)
+                val restoredHandle = syncCloudProfileBestEffort(context, profile.email, token)
 
                 // Immediately inspect Drive using the same token so restored/fresh devices
                 // see whether a backup already exists without asking for permissions again.
@@ -389,9 +400,100 @@ object GoogleDriveBackupManager {
                     profile = profile.copy(email = emailToSave),
                     backups = backups,
                     listError = listErr,
+                    restoredHandle = restoredHandle,
                 )
             }
         }
+    }
+
+    /**
+     * Adopts a Google OAuth authorization granted via Edit Profile so Settings → Google Drive
+     * Backup is immediately linked to the same Gmail without asking the user to sign in twice.
+     */
+    suspend fun adoptUnifiedAuthorization(
+        context: Context,
+        accessToken: String,
+        googleAccount: GoogleSignInAccount? = null,
+    ): String? = authMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val fetched = when (val status = fetchUserProfileStatus(accessToken)) {
+                    is UserInfoFetchResult.Success -> status.profile
+                    else -> null
+                }
+                val profile = DriveAccountProfile(
+                    email = fetched?.email ?: googleAccount?.email,
+                    name = fetched?.name ?: googleAccount?.displayName,
+                    photoUrl = fetched?.photoUrl ?: googleAccount?.photoUrl?.toString(),
+                )
+                val resolvedEmail = profile.email?.takeIf { it.isNotBlank() }
+                    ?: AppSettings.driveAccountEmail.value?.takeIf { it.isNotBlank() }
+                val accountToPersist = resolvedEmail ?: profile.name?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                cacheToken(accessToken, resolvedEmail)
+                AppSettings.setDriveAccount(accountToPersist, profile.name, profile.photoUrl)
+                GoogleDriveSyncManager.reschedule(context)
+                // Quietly discover any existing Drive backups so Settings → Google Drive Backup is up to date.
+                runCatching { queryDeviceBackups(accessToken) }.onSuccess { backups ->
+                    _availableBackups.value = backups
+                    _backupsError.value = null
+                    if (AppSettings.driveLastSyncAtMs.value == 0L) {
+                        val statusMsg = if (backups.isNotEmpty()) {
+                            "${backups.size} backup(s) found in Drive"
+                        } else {
+                            "Connected · No backup created yet"
+                        }
+                        AppSettings.setDriveLastSyncStatus(0L, statusMsg)
+                    }
+                }
+                resolvedEmail
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Best-effort two-way link: whenever Google Drive signs in or restores on this device,
+     * automatically reclaim any Cloudflare `@username` linked to that same Google account
+     * (or link the user's already-claimed handle to Google for future recovery).
+     *
+     * Prefers a silent identity-only token (`openid email profile`) so Drive scope stays local.
+     */
+    suspend fun syncCloudProfileBestEffort(
+        context: Context,
+        accountEmail: String? = AppSettings.driveAccountEmail.value,
+        fallbackAccessToken: String? = null,
+        pushStatsAfterRestore: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            ProfileStore.init(context)
+            val self = ProfileStore.self.value
+            if (self.isCloudLinked && self.googleLinked) return@runCatching null
+            val token = ProfileGoogleAuth.authorizeIdentitySilent(context, accountEmail)
+                ?: fallbackAccessToken?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            if (!self.isCloudLinked) {
+                val res = ProfileCloudApi.signInWithGoogle(context, token).getOrNull()
+                if (res is GoogleProfileAuthResult.Restored) {
+                    if (pushStatsAfterRestore) {
+                        val updatedSelf = ProfileStore.self.value
+                        val stats = ListeningStats.profileSnapshot()
+                        ProfileCloudApi.syncSelfProfile(
+                            context = context,
+                            displayName = updatedSelf.customName.ifBlank { updatedSelf.handle },
+                            bio = updatedSelf.bio,
+                            accentColorHex = updatedSelf.accentColorHex,
+                            avatarExternalUrl = updatedSelf.cloudAvatarUrl,
+                            isPublic = updatedSelf.isPublic,
+                            stats = stats,
+                            force = true,
+                        )
+                    }
+                    return@runCatching res.profile.handle
+                }
+            } else if (!self.googleLinked) {
+                ProfileCloudApi.linkGoogleAccount(context, token)
+            }
+            null
+        }.getOrNull()
     }
 
     suspend fun signOut(context: Context) = authMutex.withLock {
@@ -516,6 +618,13 @@ object GoogleDriveBackupManager {
                         "Restored from $sourceDevice",
                     )
                     GoogleDriveSyncManager.reschedule(context)
+                    // Also auto-restore the user's Cloudflare @username + avatar + banner + bio if linked to this Gmail!
+                    syncCloudProfileBestEffort(
+                        context = context,
+                        accountEmail = AppSettings.driveAccountEmail.value,
+                        fallbackAccessToken = validCachedToken(),
+                        pushStatsAfterRestore = true,
+                    )
                 }
                 action
             } catch (e: Exception) {

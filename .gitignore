@@ -24,6 +24,9 @@ GoogleService-Info.plist
 **/.env.*
 !.env.example
 !**/.env.example
+.dev.vars
+**/.dev.vars
+**/.wrangler/
 
 # Machine-specific paths (Android SDK location, local overrides).
 local.properties

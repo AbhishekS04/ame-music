@@ -175,9 +175,11 @@ EnvelopeResult AnalyzeEnvelope(
   }
 
   result.content_end = duration;
+  // Keep quiet acoustic/piano/whispered codas intact: only treat truly quiet
+  // floors (~ -45 to -54 dBFS) as trailing silence, never a soft musical tail.
   const double silence_threshold = std::max(
-    0.0015,
-    std::min(result.threshold * 0.25, result.reference * 0.04)
+    0.0010,
+    std::min(result.threshold * 0.14, result.reference * 0.018)
   );
   size_t quiet_start = result.levels.size();
   while (quiet_start > 0 && result.levels[quiet_start - 1] < silence_threshold) {
@@ -187,13 +189,15 @@ EnvelopeResult AnalyzeEnvelope(
   if (trailing_silence >= 0.35) {
     result.content_end = std::max(0.0, quiet_start * result.window_seconds);
   } else {
+    const double soft_floor = std::max(silence_threshold * 1.8, result.threshold * 0.25);
     for (size_t end = result.levels.size(); end > sustain; --end) {
       const size_t start = end - sustain;
       size_t active = 0;
       for (size_t cursor = start; cursor < end; ++cursor) {
-        if (result.levels[cursor] >= result.threshold) ++active;
+        if (result.levels[cursor] >= soft_floor) ++active;
       }
-      if (active >= sustain / 2 && Average(result.levels, start, end) >= result.threshold * 0.85) {
+      if (active >= std::max<size_t>(1, sustain / 3) &&
+          Average(result.levels, start, end) >= soft_floor) {
         result.content_end = std::min(duration, end * result.window_seconds);
         break;
       }
@@ -222,8 +226,8 @@ double FindMixOutTime(
   if (levels.empty()) return envelope.content_end;
 
   const double silence_threshold = std::max(
-    0.0015,
-    std::min(envelope.threshold * 0.25, envelope.reference * 0.04)
+    0.0010,
+    std::min(envelope.threshold * 0.14, envelope.reference * 0.018)
   );
   const size_t search_start = std::min(
     levels.size(),
@@ -231,6 +235,9 @@ double FindMixOutTime(
   );
   const size_t context_windows = static_cast<size_t>(2.0 / window_seconds);
   const size_t recovery_windows = std::max<size_t>(1, std::round(3.0 / window_seconds));
+  const size_t meaningful_post_windows = std::max<size_t>(1, std::round(0.75 / window_seconds));
+  const double meaningful_post_floor = std::max(silence_threshold * 3.0, envelope.reference * 0.14);
+  const double meaningful_post_peak = std::max(silence_threshold * 4.0, envelope.reference * 0.30);
   size_t best_index = 0;
   double best_duration = 0;
 
@@ -243,7 +250,7 @@ double FindMixOutTime(
     while (end < levels.size() && levels[end] < silence_threshold) ++end;
     const double silence_duration = (end - index) * window_seconds;
     const double silence_end = end * window_seconds;
-    if (silence_duration >= 0.3 && silence_end <= duration - 4.0) {
+    if (silence_duration >= 0.4 && silence_end <= duration - 4.0) {
       const size_t before_start = index > context_windows ? index - context_windows : 0;
       const size_t after_end = std::min(levels.size(), end + context_windows);
       if (before_start >= index || end >= after_end) {
@@ -253,18 +260,27 @@ double FindMixOutTime(
       const double before_peak = *std::max_element(levels.begin() + before_start, levels.begin() + index);
       const double after_peak = *std::max_element(levels.begin() + end, levels.begin() + after_end);
       const double quiet_level = Average(levels, index, end);
-      // Late gaps often separate an outro/hidden track and remain useful mix
-      // points. Earlier gaps are protected when the main arrangement returns.
-      const bool early_gap = index * window_seconds < envelope.content_end * 0.8;
+      // Protect dramatic pauses, late beat-drop returns, final vocal tags, and
+      // acoustic codas across the ENTIRE track (including the last 20%): only
+      // long hidden-track separations (>= 2.5s) override post-gap music.
+      const bool full_recovery = HasMaterialRecovery(
+        levels,
+        end,
+        recovery_windows,
+        envelope.reference,
+        quiet_level
+      );
+      size_t post_active = 0;
+      double post_max = 0.0;
+      for (size_t cursor = end; cursor < levels.size(); ++cursor) {
+        if (levels[cursor] >= meaningful_post_floor) ++post_active;
+        post_max = std::max(post_max, levels[cursor]);
+      }
+      const bool meaningful_coda = post_active >= meaningful_post_windows || post_max >= meaningful_post_peak;
+      const bool hidden_track_gap = silence_duration >= 2.5;
       if (before_peak >= silence_threshold * 2 &&
           after_peak >= silence_threshold * 2 &&
-          (!early_gap || !HasMaterialRecovery(
-            levels,
-            end,
-            recovery_windows,
-            envelope.reference,
-            quiet_level
-          )) &&
+          (hidden_track_gap || (!full_recovery && !meaningful_coda)) &&
           silence_duration > best_duration) {
         best_index = index;
         best_duration = silence_duration;
@@ -274,8 +290,10 @@ double FindMixOutTime(
   }
   if (!best_index) return envelope.content_end;
 
-  const double cliff_threshold = std::max(silence_threshold * 2, envelope.reference * 0.65);
-  const size_t maximum_backtrack = static_cast<size_t>(4.0 / window_seconds);
+  // Backtrack at most 1.0s (not 4.0s) into the decay before a true gap so we
+  // never slice off the final chord or vocal syllable preceding it.
+  const double cliff_threshold = std::max(silence_threshold * 2, envelope.reference * 0.35);
+  const size_t maximum_backtrack = static_cast<size_t>(1.0 / window_seconds);
   size_t cliff_start = best_index;
   while (cliff_start > search_start && best_index - cliff_start < maximum_backtrack &&
          levels[cliff_start - 1] < cliff_threshold) {
@@ -473,6 +491,7 @@ void BuildStructure(const EnvelopeResult& envelope, AnalysisResult& result) {
   const size_t search_start = static_cast<size_t>(
     std::max(result.intro_end_time, envelope.content_end * 0.6) / envelope.window_seconds
   );
+  const size_t surge_windows = std::max<size_t>(2, std::round(1.5 / envelope.window_seconds));
   for (size_t index = search_start; index + four_seconds < envelope.levels.size(); ++index) {
     const double section_average = Average(envelope.levels, index, index + four_seconds);
     const double tail_average = Average(envelope.levels, index, envelope.levels.size());
@@ -480,6 +499,17 @@ void BuildStructure(const EnvelopeResult& envelope, AnalysisResult& result) {
         tail_average >= envelope.reference * 0.72) {
       continue;
     }
+    // Reject any candidate that precedes a late musical surge / final chorus
+    // swell / last-moment hook so quiet bridges or drops never trigger outro early.
+    bool has_late_surge = false;
+    const double surge_floor = std::max(section_average * 1.45, envelope.reference * 0.52);
+    for (size_t cursor = index + four_seconds; cursor + surge_windows <= envelope.levels.size(); ++cursor) {
+      if (Average(envelope.levels, cursor, cursor + surge_windows) >= surge_floor) {
+        has_late_surge = true;
+        break;
+      }
+    }
+    if (has_late_surge) continue;
     // A candidate may begin just before a breakdown because its four-second
     // average straddles the energy drop. Look for the complete quiet/recovery
     // sequence instead of judging only the candidate's first window.

@@ -1,0 +1,21 @@
+{
+  "version": "2.0",
+  "releaseTag": "automix-engine-v2",
+  "totalBytes": 32193022,
+  "models": [
+    {
+      "id": "beat_tracker",
+      "fileName": "beat_this_final0_q8.onnx",
+      "sizeBytes": 23138816,
+      "sha256": "7801f9c1adfd5ff193f37ececa3320bf1fda1ddee2bf7de341cea4c25ffd0acd",
+      "url": "https://github.com/AbhishekS04/ame-music/releases/download/automix-engine-v2/beat_this_final0_q8.onnx"
+    },
+    {
+      "id": "vocal_tracker",
+      "fileName": "vocals_umxhq_int8.onnx",
+      "sizeBytes": 9054206,
+      "sha256": "a2be987b55a29bc149d3a6ae99b08175d81f85ee292a8ea21f96c3a473bc94cb",
+      "url": "https://github.com/AbhishekS04/ame-music/releases/download/automix-engine-v2/vocals_umxhq_int8.onnx"
+    }
+  ]
+}

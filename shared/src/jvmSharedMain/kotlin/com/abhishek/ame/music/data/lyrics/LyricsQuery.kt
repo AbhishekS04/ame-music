@@ -25,8 +25,15 @@ package com.abhishek.ame.music.data.lyrics
  */
 fun String.forLyricsSearch(): String {
     var name = this
+    // Trim YouTube pipe tails common on Indian/Bollywood uploads:
+    // "Kesariya - Brahmāstra | Ranbir Kapoor | Pritam | Arijit Singh" -> "Kesariya - Brahmāstra".
+    val pipeIdx = name.indexOf('|')
+    if (pipeIdx > 0) {
+        val before = name.substring(0, pipeIdx).trim()
+        if (before.length >= 2) name = before
+    }
     CREDITS.forEach { pattern -> name = pattern.replace(name, " ") }
-    return name.replace(WHITESPACE, " ").trim().trimEnd(',', '-', '–', '—').trim()
+    return name.replace(WHITESPACE, " ").trim().trimEnd(',', '-', '–', '—', '|').trim()
         // A title that was *only* packaging is no title at all; better to ask
         // with what we were given than with nothing.
         .ifBlank { trim() }
@@ -44,16 +51,18 @@ fun String.artistForLyricsSearch(): String =
 private val WHITESPACE = Regex("""\s+""")
 
 private val CREDITS = listOf(
-    // Bracketed credits: (feat. X), [ft. X], (with X).
-    Regex("""\s*[(\[]\s*(feat|ft|featuring|with)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE),
+    // Bracketed credits: (feat. X), [ft. X], (with X), (From "Movie").
+    Regex("""\s*[(\[]\s*(feat|ft|featuring|with|from)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE),
     // The same, unbracketed and running to the end of the title.
     Regex("""\s+(feat|ft|featuring)\.?\s+.*$""", RegexOption.IGNORE_CASE),
     // How the upload was labelled, not what was recorded.
     Regex(
         """\s*[(\[]\s*(official\s*)?(music\s*)?""" +
-            """(video|audio|visuali[sz]er|lyrics?\s*video|lyrics?|m/?v|hd|hq|4k|full\s*song)""" +
+            """(video|audio|visuali[sz]er|lyrics?\s*video|lyrical(\s*video)?|lyrics?|m/?v|hd|hq|4k|full\s*(song|video|audio))""" +
             """\s*[)\]]""",
         RegexOption.IGNORE_CASE,
     ),
     Regex("""\s*[(\[]\s*official\s*[)\]]""", RegexOption.IGNORE_CASE),
+    // Unbracketed Indian upload tails: "- Lyrical Video", "- Full Video Song".
+    Regex("""\s*[-–—]\s*(official\s*)?(lyrical(\s*video)?|lyrics?\s*video|full\s*(video\s*)?song|video\s*song|audio)\s*$""", RegexOption.IGNORE_CASE),
 )

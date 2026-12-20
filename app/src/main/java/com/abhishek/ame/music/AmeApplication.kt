@@ -118,6 +118,9 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
         val backgroundInit = thread(name = "startup-init") {
             SourceRegistry.init(this)
             AndroidStreamHooks.initInnerTubeX(this)
+            com.abhishek.ame.music.data.innertube.PlatformInnertubeParser.warm()
+            com.abhishek.ame.music.data.GlassStore.get(this)
+            com.abhishek.ame.music.data.profile.ProfileStore.init(this)
             // Its own directory: canvas clips are looping video, not audio, and
             // belong in a cache AudioCache's own limit and eviction policy were
             // never sized for. See CanvasCache's doc for why this one exists at
@@ -147,6 +150,7 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
             CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
         }
         AppSettings.init(this, authStore)
+        com.abhishek.ame.music.playback.smart.AutomixEngineManager.init(this)
         initSentry()
         // Before anything resolves a track: an addon with `checkValidLossless`
         // is gated on this, and the gate reads "no" until it has looked.
@@ -170,10 +174,16 @@ class AmeApplication : Application(), SingletonImageLoader.Factory, Configuratio
         // After both of the things a check reads: the setting and the record.
         PlaylistSync.init(this)
         com.abhishek.ame.music.data.drive.GoogleDriveSyncManager.init(this)
-        // The device's own listening record. Opened here rather than in
-        // PlaybackService because the Replay page reads it from the UI side and
-        // both live in this process — one owner, one directory.
-        ListeningStats.init(this)
+        // The device's own listening record, scoped to the active account/profile.
+        // Opened here rather than in PlaybackService because the Replay and
+        // Profile pages read it from the UI side and both live in this process.
+        ListeningStats.init(
+            this,
+            com.abhishek.ame.music.auth.statsScopeKey(
+                restoredSession,
+                authStore.activeProfileId ?: restoredSession?.activeProfileId,
+            ),
+        )
         com.abhishek.ame.music.data.stats.ListeningAgeStore.init(this)
         // After AppSettings, whose switch decides whether half of it runs.
         ArtistFacts.init(this)

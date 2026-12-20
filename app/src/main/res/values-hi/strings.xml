@@ -200,6 +200,8 @@
     <string name="crossfade">क्रॉसफ़ेड</string>
     <string name="crossfade_subtitle">एक ट्रैक को अगले में मिलाता है</string>
     <string name="automix">ऑटोमिक्स</string>
+    <string name="pause_on_other_audio">Pause for other media</string>
+    <string name="pause_on_other_audio_subtitle">Pause automatically when another music source or video starts playing</string>
     <string name="skip_silence">खामोशी छोड़ें</string>
     <string name="skip_silence_subtitle">एक सेकंड से लंबे गैप को काटता है</string>
     <string name="skip_silence_float_subtitle">32-बिट फ़्लोट आउटपुट पर उपलब्ध नहीं</string>
@@ -1405,6 +1407,10 @@
     <string name="bit_perfect_status_unavailable">इस ट्रैक के लिए उपलब्ध नहीं (%1$s)</string>
     <string name="glass_performance">Fastest</string>
     <string name="glass_performance_note">A tinted film, with nothing sampled from behind it. Costs about as much as drawing a rectangle.</string>
+    <string name="glass_frost">Frost Blur</string>
+    <string name="glass_frost_note">Smooth frosted blur without edge lens distortion. Looks clean while saving GPU work on mid-range phones.</string>
+    <string name="glass_full">Full Liquid</string>
+    <string name="glass_full_note">Signature Liquid Glass with blurred refraction, vibrant colour bleed and specular rim.</string>
     <string name="glass_balanced">Balanced</string>
     <string name="glass_balanced_note">Frost and refraction, at the strengths the app was designed against.</string>
     <string name="glass_quality">Quality</string>

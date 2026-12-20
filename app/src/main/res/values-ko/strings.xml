@@ -262,6 +262,8 @@
     <string name="automix_mode_balanced_subtitle">스레드 2개 · 속도, 발열, 배터리의 균형을 맞춘 권장 설정</string>
     <string name="automix_mode_performance">성능</string>
     <string name="automix_mode_performance_subtitle">스레드 4개 · 가장 빠른 분석 · 높은 발열 및 배터리 사용</string>
+    <string name="pause_on_other_audio">Pause for other media</string>
+    <string name="pause_on_other_audio_subtitle">Pause automatically when another music source or video starts playing</string>
     <string name="skip_silence">무음 건너뛰기</string>
     <string name="skip_silence_subtitle">1초보다 긴 공백 자르기</string>
     <string name="skip_silence_float_subtitle">32비트 부동소수점 출력에서는 이용 불가</string>
@@ -1255,6 +1257,10 @@
     <string name="bit_perfect_status_unavailable">이 트랙에서 사용할 수 없음(%1$s)</string>
     <string name="glass_performance">Fastest</string>
     <string name="glass_performance_note">A tinted film, with nothing sampled from behind it. Costs about as much as drawing a rectangle.</string>
+    <string name="glass_frost">Frost Blur</string>
+    <string name="glass_frost_note">Smooth frosted blur without edge lens distortion. Looks clean while saving GPU work on mid-range phones.</string>
+    <string name="glass_full">Full Liquid</string>
+    <string name="glass_full_note">Signature Liquid Glass with blurred refraction, vibrant colour bleed and specular rim.</string>
     <string name="glass_balanced">Balanced</string>
     <string name="glass_balanced_note">Frost and refraction, at the strengths the app was designed against.</string>
     <string name="glass_quality">Quality</string>

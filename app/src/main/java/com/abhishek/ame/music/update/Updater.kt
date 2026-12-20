@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.File
 
@@ -202,6 +203,16 @@ class Updater(context: Context) {
     }
 
     private fun download(update: State.Available, onProgress: (Float?) -> Unit): File {
+        val parsed = update.url.toHttpUrlOrNull()
+            ?: error("Invalid update URL")
+        val host = parsed.host.lowercase()
+        val trustedHost = parsed.isHttps && (
+            host == "github.com" ||
+                host.endsWith(".github.com") ||
+                host == "githubusercontent.com" ||
+                host.endsWith(".githubusercontent.com")
+            )
+        if (!trustedHost) error("Untrusted update download host")
         val target = File(app.cacheDir, "update.apk")
         target.delete()
         lastReported = -1
@@ -238,6 +249,11 @@ class Updater(context: Context) {
     }
 
     private fun commit(apk: File) {
+        val verifyErr = com.abhishek.ame.music.data.AppUpdateChecker.verifyDownloadedApk(app, apk)
+        if (verifyErr != null) {
+            apk.delete()
+            error(verifyErr)
+        }
         val installer = app.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(
             PackageInstaller.SessionParams.MODE_FULL_INSTALL,

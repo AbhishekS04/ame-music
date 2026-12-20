@@ -185,6 +185,20 @@ func (p *PlaybackState) Seek(memberId *string, positionMs int64) {
 	p.touch(memberId)
 }
 
+const maxHistoryLength = 25
+
+// trimHistory caps played tracks before QueueIndex so alternating queueAdd and
+// setTrack can never grow p.Queue without bound.
+func (p *PlaybackState) trimHistory() {
+	if p.QueueIndex > maxHistoryLength && p.QueueIndex < len(p.Queue) {
+		drop := p.QueueIndex - maxHistoryLength
+		trimmed := make([]*Track, len(p.Queue)-drop)
+		copy(trimmed, p.Queue[drop:])
+		p.Queue = trimmed
+		p.QueueIndex -= drop
+	}
+}
+
 func (p *PlaybackState) SetTrack(
 	memberId *string,
 	track *Track,
@@ -214,6 +228,7 @@ func (p *PlaybackState) SetTrack(
 		p.QueueIndex = *queueIndex
 	}
 
+	p.trimHistory()
 	p.StartedBy = memberId
 	p.StartedByName = memberName
 	p.touch(memberId)
@@ -254,6 +269,7 @@ func (p *PlaybackState) SetQueue(memberId *string, queue []*Track, queueIndex in
 			p.QueueIndex = -1
 		}
 	}
+	p.trimHistory()
 	p.touchQueue(memberId)
 }
 
@@ -358,6 +374,7 @@ func (p *PlaybackState) AddUpcoming(memberId *string, tracks []*Track, playNext 
 		p.Queue = append(p.Queue, toAdd...)
 	}
 
+	p.trimHistory()
 	p.touchQueue(memberId)
 	return true, ""
 }
@@ -669,8 +686,11 @@ func (p *Party) Remove(memberId string) *Member {
 	if !ok {
 		return nil
 	}
+	wasHost := m.IsHost
+	m.IsHost = false
+	m.Connected = false
 	delete(p.Members, memberId)
-	if m.IsHost && len(p.Members) > 0 {
+	if wasHost && len(p.Members) > 0 {
 		for _, next := range p.Members {
 			next.IsHost = true
 			break
@@ -888,26 +908,44 @@ func (s *PartyStore) All() []*Party {
 }
 
 func (s *PartyStore) Sweep(now int64) []*Party {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Copy parties under RLock first so no Party.mu is ever acquired while holding s.mu.
+	s.mu.RLock()
+	parties := make([]*Party, 0, len(s.parties))
+	for _, p := range s.parties {
+		parties = append(parties, p)
+	}
+	s.mu.RUnlock()
 
 	var changed []*Party
-	for code, party := range s.parties {
+	var expiredCodes []string
+	for _, party := range parties {
 		party.Lock()
 		gone := party.ExpiredMembers(now)
 		for _, m := range gone {
 			party.Remove(m.MemberId)
 		}
 		expired := party.IsExpired(now)
+		code := party.Code
 		party.Unlock()
 
 		if expired {
-			delete(s.parties, code)
+			expiredCodes = append(expiredCodes, code)
 			continue
 		}
 		if len(gone) > 0 {
 			changed = append(changed, party)
 		}
+	}
+
+	if len(expiredCodes) > 0 {
+		s.mu.Lock()
+		for _, code := range expiredCodes {
+			if p, ok := s.parties[code]; ok {
+				delete(s.parties, code)
+				_ = p
+			}
+		}
+		s.mu.Unlock()
 	}
 	return changed
 }

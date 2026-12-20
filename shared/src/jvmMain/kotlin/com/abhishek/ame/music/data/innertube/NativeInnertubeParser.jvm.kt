@@ -4,6 +4,8 @@ import com.abhishek.ame.music.data.model.HomeFeed
 import com.abhishek.ame.music.data.model.Song
 
 actual object PlatformInnertubeParser {
+    actual fun warm() {}
+
     actual fun parseHome(rawJson: ByteArray): HomeFeed =
         KotlinInnertubeFallback.parseHome(rawJson)
 

@@ -21,12 +21,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abhishek.ame.music.data.settings.AppSettings
+import com.abhishek.ame.music.ui.glass.DeviceGlassTier
+import com.abhishek.ame.music.ui.glass.LocalGlassFrozen
 import com.abhishek.ame.music.ui.glass.backdrop.Backdrop
+import com.abhishek.ame.music.ui.glass.backdrop.BackdropEffectScope
 import com.abhishek.ame.music.ui.glass.backdrop.backdrops.LayerBackdrop
 import com.abhishek.ame.music.ui.glass.backdrop.drawBackdrop
 import com.abhishek.ame.music.ui.glass.backdrop.effects.blur
@@ -41,8 +47,11 @@ import com.abhishek.ame.music.ui.glass.GlassStyle
 import com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig
 import com.abhishek.ame.music.ui.glass.glassSaturation
 import com.abhishek.ame.music.ui.glass.glassResolutionScale
+import com.abhishek.ame.music.ui.glass.isGlassAllowed
+import com.abhishek.ame.music.ui.glass.rememberDeviceGlassTier
 import com.abhishek.ame.music.ui.glass.backdrop.internal.ShapeProvider
 import com.abhishek.ame.music.ui.glass.backdrop.shadow.Shadow
+import kotlin.math.abs
 import androidx.compose.ui.unit.dp
 
 /** Whether the liquid glass nav bar is turned on — see [AppSettings.liquidGlass]. */
@@ -214,53 +223,96 @@ fun Modifier.liquidGlass(
     if (!isGlassSupported()) return this
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val config = LocalGlassEffectConfig.current
-    if (reduceDynamicBlur || !config.globalEnabled || config.style == GlassStyle.TRANSPARENT) {
-        val baseTint = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-            Color(0xFFFAFAFA)
+    if (reduceDynamicBlur || !config.globalEnabled || !isGlassAllowed() || config.style == GlassStyle.TRANSPARENT) {
+        val isLightTheme = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+        val baseTint = if (isLightTheme) Color(0xFFFAFAFA) else Color(0xFF16161D)
+        val fillAlpha = config.surfaceOpacity.coerceIn(0f, 1f)
+        val topSheen = if (isLightTheme) {
+            baseTint.copy(alpha = fillAlpha)
         } else {
-            Color(0xFF18181B)
+            lerp(baseTint, Color(0xFF282834), 0.28f).copy(alpha = fillAlpha)
         }
         return clip(shape)
-            .background(baseTint.copy(alpha = config.surfaceOpacity), shape)
+            .background(Brush.verticalGradient(listOf(topSheen, baseTint.copy(alpha = fillAlpha))), shape)
             .border(GLASS_EDGE_WIDTH, GLASS_EDGE_COLOR, shape)
     }
 
+    val deviceTier = rememberDeviceGlassTier()
     val backdrop = LocalAppBackdrop.current
     val exportedBackdrop = LocalGlassExport.current
+    val frozen = LocalGlassFrozen.current
     val density = LocalDensity.current
-    val resolutionScale = glassResolutionScale(config.blurRadius)
+    val resolutionScale = glassResolutionScale(
+        blurRadiusDp = config.blurRadius,
+        tier = deviceTier,
+        overrideScale = config.backdropScaleOverride,
+    )
     val blurPx = with(density) { config.blurRadius.dp.toPx() } * resolutionScale
     val lensHeightPx = with(density) { (config.lensHeight * LENS_MAX_DP).dp.toPx() } * resolutionScale
     val lensAmountPx = with(density) { (config.lensAmount * LENS_MAX_DP).dp.toPx() } * resolutionScale
+    val saturation = glassSaturation(config.vibrancy)
+    val plainBlur = config.style == GlassStyle.BLUR
 
-    val themeTint = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-        Color(0xFFFAFAFA)
-    } else {
-        Color(0xFF121212)
+    val isLight = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val surfaceTintColor = remember(
+        surfaceTint,
+        isLight,
+        plainBlur,
+        config.richFrostColors,
+        config.tintHue,
+        config.tintStrength,
+        config.surfaceOpacity,
+    ) {
+        if (surfaceTint != null) {
+            surfaceTint
+        } else {
+            val themeTint = when {
+                isLight -> Color(0xFFFAFAFA)
+                plainBlur && config.richFrostColors -> Color(0xFF14141A)
+                plainBlur -> Color(0xFF3E3E44)
+                else -> Color(0xFF121212)
+            }
+            val effectiveTint = if (config.tintHue >= 0f && config.tintStrength > 0f) {
+                val hsv = FloatArray(3)
+                android.graphics.Color.colorToHSV(themeTint.toArgb(), hsv)
+                val saturationHsv = (hsv[1] + (0.55f - hsv[1]) * config.tintStrength.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+                Color(android.graphics.Color.HSVToColor(floatArrayOf(config.tintHue, saturationHsv, hsv[2])))
+            } else {
+                themeTint
+            }
+            effectiveTint.copy(alpha = config.surfaceOpacity)
+        }
     }
-    val effectiveTint = if (config.tintHue >= 0f && config.tintStrength > 0f) {
-        val hsv = FloatArray(3)
-        android.graphics.Color.colorToHSV(themeTint.toArgb(), hsv)
-        val saturation = (hsv[1] + (0.55f - hsv[1]) * config.tintStrength.coerceIn(0f, 1f)).coerceIn(0f, 1f)
-        Color(android.graphics.Color.HSVToColor(floatArrayOf(config.tintHue, saturation, hsv[2])))
-    } else {
-        themeTint
-    }
-    val surfaceTintColor = surfaceTint ?: effectiveTint.copy(alpha = config.surfaceOpacity)
 
-    val rimColor = if (config.tintHue >= 0f && config.tintStrength > 0f) {
-        val hue = Color(android.graphics.Color.HSVToColor(floatArrayOf(config.tintHue, 0.85f, 1f)))
-        lerp(Color.White, hue, config.tintStrength)
-    } else Color.White
+    val rimColor = remember(config.tintHue, config.tintStrength) {
+        if (config.tintHue >= 0f && config.tintStrength > 0f) {
+            val hue = Color(android.graphics.Color.HSVToColor(floatArrayOf(config.tintHue, 0.85f, 1f)))
+            lerp(Color.White, hue, config.tintStrength)
+        } else {
+            Color.White
+        }
+    }
     val rimAlpha = config.highlightOpacity.coerceIn(0f, 1f)
 
-    return drawBackdrop(
-        backdrop = backdrop,
-        shape = { shape },
-        effects = {
-            colorControls(saturation = glassSaturation(config.vibrancy))
+    val shapeBlock: () -> Shape = remember(shape) { { shape } }
+    val effectsBlock: BackdropEffectScope.() -> Unit = remember(
+        saturation,
+        blurPx,
+        plainBlur,
+        lensHeightPx,
+        lensAmountPx,
+        config.depthEffect,
+        config.chromaticAberration,
+    ) {
+        {
+            if (abs(saturation - 1f) > 0.005f) {
+                colorControls(saturation = saturation)
+            }
             if (blurPx > 0f) blur(blurPx)
-            if (config.style != GlassStyle.BLUR && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!plainBlur &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                (lensHeightPx > 0f || lensAmountPx > 0f)
+            ) {
                 lens(
                     refractionHeight = lensHeightPx,
                     refractionAmount = lensAmountPx,
@@ -268,21 +320,54 @@ fun Modifier.liquidGlass(
                     chromaticAberration = config.chromaticAberration,
                 )
             }
-        },
-        highlight = {
-            Highlight(
-                width = 0.8f.dp,
-                style = HighlightStyle.Default(
-                    color = rimColor.copy(alpha = rimAlpha),
-                    angle = 45f,
-                ),
-            )
-        },
-        shadow = { Shadow.Default },
-        onDrawSurface = {
-            drawRect(color = surfaceTintColor, size = size)
-        },
+        }
+    }
+    val highlightBlock: (() -> Highlight?)? = remember(plainBlur, rimColor, rimAlpha) {
+        if (plainBlur) {
+            null
+        } else {
+            {
+                Highlight(
+                    width = 0.8f.dp,
+                    style = HighlightStyle.Default(
+                        color = rimColor.copy(alpha = rimAlpha),
+                        angle = 45f,
+                    ),
+                )
+            }
+        }
+    }
+    val shadowBlock: (() -> Shadow?)? = if (!plainBlur && deviceTier == DeviceGlassTier.HIGH) {
+        DefaultGlassShadowBlock
+    } else {
+        null
+    }
+    val surfaceBlock: DrawScope.() -> Unit = remember(surfaceTintColor) {
+        { drawRect(color = surfaceTintColor, size = size) }
+    }
+    val frostedRimAlpha = if (plainBlur) {
+        (config.highlightOpacity * 0.50f).coerceIn(0.10f, 0.28f)
+    } else {
+        0f
+    }
+
+    return drawBackdrop(
+        backdrop = backdrop,
+        shape = shapeBlock,
+        effects = effectsBlock,
+        highlight = highlightBlock,
+        shadow = shadowBlock,
+        onDrawSurface = surfaceBlock,
         exportedBackdrop = exportedBackdrop,
         backdropScale = resolutionScale,
+        frozen = frozen,
+    ).then(
+        if (plainBlur && frostedRimAlpha > 0f) {
+            Modifier.border(0.6f.dp, rimColor.copy(alpha = frostedRimAlpha), shape)
+        } else {
+            Modifier
+        },
     )
 }
+
+private val DefaultGlassShadowBlock: () -> Shadow? = { Shadow.Default }

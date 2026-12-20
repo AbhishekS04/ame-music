@@ -4,6 +4,7 @@ import coil3.intercept.Interceptor
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageResult
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Attaches the WebDAV credential to cover loads aimed at the configured
@@ -36,9 +37,11 @@ class WebDavCoilAuth : Interceptor {
          */
         fun authHeaderFor(data: Any?, headers: NetworkHeaders = NetworkHeaders.EMPTY): String? {
             if (headers["Authorization"] != null) return null
-            val url = (data as? String)?.takeIf { it.startsWith("http") } ?: return null
-            val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return null
-            if (!WebDavAuth.shouldAuthorize(host)) return null
+            val rawUrl = (data as? String)?.takeIf { it.startsWith("http") } ?: return null
+            val parsed = rawUrl.toHttpUrlOrNull() ?: return null
+            if (!WebDavAuth.shouldAuthorize(parsed.scheme, parsed.host, parsed.port, parsed.encodedPath)) {
+                return null
+            }
             return WebDavAuth.authHeader
         }
     }

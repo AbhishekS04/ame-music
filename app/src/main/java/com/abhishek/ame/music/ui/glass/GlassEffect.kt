@@ -6,6 +6,7 @@
 package com.abhishek.ame.music.ui.glass
 
 import android.app.ActivityManager
+import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +20,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Shape
@@ -87,6 +89,12 @@ data class GlassEffectConfig(
     val highlightOpacity: Float = EdgeHighlightAlpha,
     /** Which rendering style every glass surface uses. */
     val style: GlassStyle = GlassStyle.LIQUID,
+    /** Optional override for the backdrop recording/processing scale (0.2..1.0), null = auto by tier. */
+    val backdropScaleOverride: Float? = null,
+    /** Freeze glass backdrop re-captures while the page scrolls to avoid mid-scroll jank. */
+    val freezeOnScroll: Boolean = false,
+    /** Keep Frost Blur deep obsidian charcoal with rich color glow instead of grey mist washout. */
+    val richFrostColors: Boolean = true,
     /** Wash painted over the nav bar's selection puck. [Color.Unspecified] adapts
      *  to the theme: a dark wash on dark, a light one on light. */
     val puckColor: Color = Color.Unspecified,
@@ -215,21 +223,36 @@ internal const val PLAYER_BLUR_MULTIPLIER = 4f
  * Lowest resolution fraction glass surfaces are rendered at (heavy blur hides it).
  * Keep the ramp in [glassResolutionScale] rather than a flat value.
  */
-internal const val MIN_GLASS_RESOLUTION_SCALE = 0.30f
+/** Coarse hardware capability tier used to tune glass quality vs frame pacing. */
+enum class DeviceGlassTier {
+    /** Low-RAM, pre-Android 12, or < 4 cores: falls back to translucent fill instead of live blur. */
+    LOW,
+    /** 4-6 GB mid-range devices: lighter frosted/scaled blur and aggressive scroll freeze. */
+    MID,
+    /** 8 GB+ capable/flagship devices: keeps the full smooth Liquid Glass look. */
+    HIGH,
+}
 
-/** Blur radius (dp) at or above which the minimum resolution scale is safe to use. */
-internal const val FULL_QUALITY_BLUR_DP = 8f
+internal const val MIN_GLASS_RESOLUTION_SCALE = 0.28f
+internal const val FULL_QUALITY_BLUR_DP = 6f
 
 /**
  * Resolution fraction at which a glass surface records and processes its backdrop.
- * Blur masks the upscaling, so the more blur, the lower the resolution can go: at
- * [FULL_QUALITY_BLUR_DP]+ dp of blur the surface renders at
- * [MIN_GLASS_RESOLUTION_SCALE]; with no blur it stays at full resolution so the
- * clear glass center remains crisp.
+ * Blur masks the upscaling, so the more blur, the lower the resolution can go.
  */
-fun glassResolutionScale(blurRadiusDp: Float): Float {
-    val t = (blurRadiusDp / FULL_QUALITY_BLUR_DP).coerceIn(0f, 1f)
-    return 1f - t * (1f - MIN_GLASS_RESOLUTION_SCALE)
+fun glassResolutionScale(
+    blurRadiusDp: Float,
+    tier: DeviceGlassTier = DeviceGlassTier.HIGH,
+    overrideScale: Float? = null,
+): Float {
+    overrideScale?.let { return it.coerceIn(0.20f, 1f) }
+    val (maxScale, minScale, fullBlurDp) = when (tier) {
+        DeviceGlassTier.HIGH -> Triple(0.62f, 0.33f, FULL_QUALITY_BLUR_DP)
+        DeviceGlassTier.MID -> Triple(0.42f, MIN_GLASS_RESOLUTION_SCALE, 5f)
+        DeviceGlassTier.LOW -> Triple(MIN_GLASS_RESOLUTION_SCALE, MIN_GLASS_RESOLUTION_SCALE, 1f)
+    }
+    val t = (blurRadiusDp / fullBlurDp).coerceIn(0f, 1f)
+    return maxScale - t * (maxScale - minScale)
 }
 
 /**
@@ -241,6 +264,36 @@ fun isGlassSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= B
 @Volatile
 private var cachedLowRamDevice: Boolean? = null
 
+@Volatile
+private var cachedDeviceGlassTier: DeviceGlassTier? = null
+
+fun detectDeviceGlassTier(context: Context): DeviceGlassTier {
+    cachedDeviceGlassTier?.let { return it }
+    val appContext = context.applicationContext
+    val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val memInfo = ActivityManager.MemoryInfo()
+    am?.getMemoryInfo(memInfo)
+    val totalRamMb = memInfo.totalMem / (1024L * 1024L)
+    val isLowRam = am?.isLowRamDevice ?: false
+    val cores = Runtime.getRuntime().availableProcessors()
+    val tier = when {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> DeviceGlassTier.LOW
+        isLowRam || cores < 4 || (totalRamMb in 1L until 3_200L) -> DeviceGlassTier.LOW
+        totalRamMb in 1L until 6_500L -> DeviceGlassTier.MID
+        else -> DeviceGlassTier.HIGH
+    }
+    cachedDeviceGlassTier = tier
+    cachedLowRamDevice = tier == DeviceGlassTier.LOW
+    return tier
+}
+
+@Composable
+fun rememberDeviceGlassTier(): DeviceGlassTier {
+    cachedDeviceGlassTier?.let { return it }
+    val context = LocalContext.current
+    return remember(context) { detectDeviceGlassTier(context) }
+}
+
 /**
  * Devices Android flags as low-RAM ([ActivityManager.isLowRamDevice]) can't push the
  * RenderEffect/RuntimeShader chain (blur + lens + vibrancy, several offscreen layers
@@ -249,15 +302,7 @@ private var cachedLowRamDevice: Boolean? = null
  */
 @Composable
 fun isLowRamDevice(): Boolean {
-    cachedLowRamDevice?.let { return it }
-    val context = LocalContext.current
-    return remember(context) {
-        val lowRam = context.applicationContext
-            .getSystemService(ActivityManager::class.java)
-            ?.isLowRamDevice ?: false
-        cachedLowRamDevice = lowRam
-        lowRam
-    }
+    return rememberDeviceGlassTier() == DeviceGlassTier.LOW
 }
 
 /** Combines the API-level check with the low-RAM device check; use this to gate glass. */
@@ -358,7 +403,11 @@ fun Modifier.liquidGlass(
     applyEdgeEffects: Boolean = true,
     blurRadiusDp: Float = config.blurRadius,
     highlightAlpha: Float = EdgeHighlightAlpha,
-    backdropScale: Float = glassResolutionScale(blurRadiusDp),
+    backdropScale: Float = glassResolutionScale(
+        blurRadiusDp = blurRadiusDp,
+        tier = rememberDeviceGlassTier(),
+        overrideScale = config.backdropScaleOverride,
+    ),
     frozen: () -> Boolean = LocalGlassFrozen.current,
     heldWhileMoving: () -> Boolean = NeverHeldWhileMoving,
     loopBucket: (() -> Int)? = LocalBackdropLoopBucket.current,
@@ -366,7 +415,9 @@ fun Modifier.liquidGlass(
     layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
     onDrawTint: (DrawScope.() -> Unit)? = null,
 ): Modifier {
-    if (!isGlassAllowed()) return this
+    if (!config.globalEnabled) return this
+    val renderEffectUsable = isGlassAllowed()
+    val deviceTier = rememberDeviceGlassTier()
     val backdrop = ownBackdrop ?: LocalAppBackdrop.current
     val density = LocalDensity.current
     val resolutionScale = backdropScale.coerceIn(0.05f, 1f)
@@ -387,16 +438,24 @@ fun Modifier.liquidGlass(
     val backdropLuminance = LocalBackdropLuminance.current
     val themeBackground = MaterialTheme.colorScheme.background
     val isLight = remember(themeBackground) { themeBackground.luminance() > 0.5f }
+    val plainBlur = config.style == GlassStyle.BLUR
     val surfaceTintColor = remember(
         config.surfaceTintColor,
         config.tintHue,
         config.tintStrength,
+        config.richFrostColors,
+        plainBlur,
         isLight,
         backdropLuminance,
     ) {
         val base = when {
             config.surfaceTintColor.isSpecified -> config.surfaceTintColor
             isLight -> Color(0xFFFAFAFA)
+            (plainBlur || config.style == GlassStyle.TRANSPARENT) && config.richFrostColors -> {
+                val bright = ((backdropLuminance - BRIGHT_FROM) / (BRIGHT_TO - BRIGHT_FROM))
+                    .coerceIn(0f, 1f)
+                lerp(Color(0xFF14141A), Color(0xFF1E1E26), bright)
+            }
             else -> {
                 val bright = ((backdropLuminance - BRIGHT_FROM) / (BRIGHT_TO - BRIGHT_FROM))
                     .coerceIn(0f, 1f)
@@ -412,10 +471,18 @@ fun Modifier.liquidGlass(
     }
     val rimAlpha = (highlightAlpha * (config.highlightOpacity / EdgeHighlightAlpha)).coerceIn(0f, 1f)
 
-    if (shouldUseTranslucentGlassFallback(config.style, isRenderEffectSupported())) {
+    if (shouldUseTranslucentGlassFallback(config.style, renderEffectUsable)) {
+        val fillAlpha = config.surfaceOpacity.coerceIn(0f, 1f)
+        val topSheen = if (isLight) {
+            surfaceTintColor.copy(alpha = fillAlpha)
+        } else {
+            lerp(surfaceTintColor, Color(0xFF282834), 0.30f).copy(alpha = fillAlpha)
+        }
+        val bottomFill = surfaceTintColor.copy(alpha = fillAlpha)
+        val satinBorderAlpha = (rimAlpha * 0.45f).coerceIn(0.10f, 0.30f)
         return this
             .clip(shape)
-            .background(surfaceTintColor.copy(alpha = config.surfaceOpacity.coerceIn(0f, 1f)))
+            .background(Brush.verticalGradient(listOf(topSheen, bottomFill)))
             .then(
                 if (onDrawTint != null) {
                     Modifier.drawBehind { onDrawTint.invoke(this) }
@@ -423,12 +490,11 @@ fun Modifier.liquidGlass(
                     Modifier
                 },
             )
-            .border(EdgeHighlightWidth, rimColor.copy(alpha = rimAlpha), shape)
+            .border(0.6f.dp, rimColor.copy(alpha = satinBorderAlpha), shape)
     }
 
     val animatedHighlightAngle = HighlightAngleFrozen
     val shapeBlock: () -> Shape = remember(shape) { { shape } }
-    val plainBlur = config.style == GlassStyle.BLUR
 
     val effectsBlock: BackdropEffectScope.() -> Unit = remember(
         saturation,
@@ -486,7 +552,11 @@ fun Modifier.liquidGlass(
         }
     }
 
-    val shadowBlock: (() -> Shadow?)? = if (applyEdgeEffects) DefaultShadowBlock else null
+    val shadowBlock: (() -> Shadow?)? = if (applyEdgeEffects && !plainBlur && deviceTier == DeviceGlassTier.HIGH) {
+        DefaultShadowBlock
+    } else {
+        null
+    }
 
     val surfaceOpacity = config.surfaceOpacity
     val surfaceBlock: DrawScope.() -> Unit = remember(surfaceTintColor, surfaceOpacity, onDrawTint) {
@@ -504,6 +574,12 @@ fun Modifier.liquidGlass(
         }
     }
 
+    val frostedRimAlpha = if (plainBlur) {
+        (config.highlightOpacity * 0.50f).coerceIn(0.10f, 0.28f)
+    } else {
+        0f
+    }
+
     return drawBackdrop(
         backdrop = backdrop,
         shape = shapeBlock,
@@ -516,6 +592,12 @@ fun Modifier.liquidGlass(
         frozen = heldStill,
         heldWhileMoving = heldWhileMoving,
         loopBucket = loopBucket,
+    ).then(
+        if (plainBlur && frostedRimAlpha > 0f) {
+            Modifier.border(0.6f.dp, rimColor.copy(alpha = frostedRimAlpha), shape)
+        } else {
+            Modifier
+        },
     )
 }
 

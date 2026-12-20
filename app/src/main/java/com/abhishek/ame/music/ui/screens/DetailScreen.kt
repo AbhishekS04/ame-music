@@ -6,11 +6,15 @@ import com.abhishek.ame.music.R
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
@@ -69,10 +73,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,7 +97,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
+import kotlinx.coroutines.launch
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -520,37 +532,86 @@ fun DetailScreen(
         modifier = modifier.fillMaxSize(),
     ) { targetShelf ->
         if (targetShelf == null) {
-            // An artist's photograph dissolves into [ArtworkPalette.wash]; a
-            // release's sleeve sits framed on one flat colour with nothing to
-            // dissolve, so it takes the same [ArtworkPalette.background] the
-            // bars at either end of the screen are already fading into.
-            val pageColor = if (isArtist) palette.wash else palette.background
-            BoxWithConstraints(Modifier.fillMaxSize().background(pageColor)) {
-                // Measured rather than read off the window. The player runs
-                // full-screen at every window size, so this page's own width in
-                // landscape is the *whole* window. Straight off that width, the ratio hands back
-                // a picture taller than the window itself — the artwork and track list
-                // end up scrolled out of sight beneath what reads as a blank page.
-                // Capping against the window's own height is what keeps the ratio's
-                // math honest once the width it's fed is no longer guaranteed to be
-                // the narrow one it was written for.
+            val isPosterRelease = !isArtist && folder == null
+            val usePosterBackdrop = isArtist || isPosterRelease
+            // Full-bleed poster/artist photographs dissolve into [ArtworkPalette.wash];
+            // framed sleeves sit on [ArtworkPalette.background].
+            val pageColor = if (usePosterBackdrop) palette.wash else palette.background
+            val density = LocalDensity.current
+            val stretchScope = rememberCoroutineScope()
+            val maxPullPx = remember(density) { with(density) { 150.dp.toPx() } }
+            val pullOffsetPx = remember(page.browseId) { Animatable(0f) }
+            val stretchConnection = remember(listState, maxPullPx, usePosterBackdrop) {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (!usePosterBackdrop) return Offset.Zero
+                        if (source == NestedScrollSource.UserInput && available.y < 0f && pullOffsetPx.value > 0f) {
+                            val next = (pullOffsetPx.value + available.y).coerceAtLeast(0f)
+                            val consumedY = next - pullOffsetPx.value
+                            stretchScope.launch { pullOffsetPx.snapTo(next) }
+                            return Offset(0f, consumedY)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override fun onPostScroll(
+                        consumed: Offset,
+                        available: Offset,
+                        source: NestedScrollSource,
+                    ): Offset {
+                        if (!usePosterBackdrop) return Offset.Zero
+                        val atVeryTop = listState.firstVisibleItemIndex == 0 &&
+                            listState.firstVisibleItemScrollOffset == 0
+                        if (source == NestedScrollSource.UserInput && available.y > 0f && atVeryTop) {
+                            val fraction = (pullOffsetPx.value / maxPullPx).coerceIn(0f, 1f)
+                            val delta = available.y * (0.48f * (1f - fraction * 0.7f))
+                            val next = (pullOffsetPx.value + delta).coerceIn(0f, maxPullPx)
+                            stretchScope.launch { pullOffsetPx.snapTo(next) }
+                            return Offset(0f, available.y)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override suspend fun onPreFling(available: Velocity): Velocity {
+                        if (usePosterBackdrop && pullOffsetPx.value > 0f) {
+                            pullOffsetPx.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                            )
+                        }
+                        return Velocity.Zero
+                    }
+                }
+            }
+
+            CompositionLocalProvider(
+                LocalOverscrollFactory provides if (usePosterBackdrop) null else LocalOverscrollFactory.current,
+            ) {
+                BoxWithConstraints(
+                    Modifier
+                        .fillMaxSize()
+                        .background(pageColor)
+                        .then(if (usePosterBackdrop) Modifier.nestedScroll(stretchConnection) else Modifier),
+                ) {
                 val artHeight = (maxWidth / ARTIST_PHOTO_RATIO).coerceAtMost(maxHeight * 0.6f)
                 val sleeveSize = (maxWidth * SLEEVE_FRACTION).coerceAtMost(maxHeight * SLEEVE_MAX_HEIGHT)
                 // A folder's grid view: the same column count the Library's
                 // "Show all" grids reach at this width.
                 val gridColumns = libraryGrid(maxWidth - PAGE_GUTTER * 2).columns
 
-                // The artist photo is drawn behind the list rather than in it, so
-                // both need to agree on its height without being able to ask each
-                // other — see [artHeight]. A release has no such layer: its sleeve
-                // is an ordinary item at the top of the list.
-                if (isArtist) {
+                // Full-bleed hero artwork is drawn behind the list for artists, albums, and
+                // playlists so it extends edge-to-edge and stretches elastically on pull.
+                if (usePosterBackdrop) {
                     PageBackground(
                         page = page,
                         palette = palette,
                         canvas = canvas,
                         artHeight = artHeight,
                         listState = listState,
+                        pullOffsetPx = { pullOffsetPx.value },
                         heroUrl = appleArt?.heroUrl,
                         modifier = Modifier.matchParentSize(),
                     )
@@ -560,9 +621,14 @@ fun DetailScreen(
                     reorder(palette)
                 } else LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    // The artist photo runs edge-to-edge up under the glass bar;
-                    // a release header clears the bar itself, see [ReleaseHeader].
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (usePosterBackdrop) Modifier.graphicsLayer { translationY = pullOffsetPx.value }
+                            else Modifier,
+                        ),
+                    // Full-bleed posters run edge-to-edge under the glass bar;
+                    // framed release sleeves clear the bar in [ReleaseHeader].
                     contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
                 ) {
             item(key = "header") {
@@ -573,6 +639,7 @@ fun DetailScreen(
                         page = page,
                         palette = palette,
                         sleeveSize = sleeveSize,
+                        posterArtHeight = artHeight.takeIf { isPosterRelease },
                         canvas = canvas,
                         songs = songs,
                         onPlay = { onSongClick(songs, 0) },
@@ -870,6 +937,7 @@ fun DetailScreen(
                 }
 
     }
+    }
 } else {
     ArtistShelfGridPage(
         shelf = targetShelf,
@@ -897,6 +965,7 @@ private fun ReleaseHeader(
     page: DetailPage,
     palette: ArtworkPalette,
     sleeveSize: Dp,
+    posterArtHeight: Dp? = null,
     canvas: CanvasArtwork?,
     songs: List<Song>,
     onPlay: () -> Unit,
@@ -915,51 +984,59 @@ private fun ReleaseHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            // Clear of the floating bar, which the sleeve no longer runs under.
-            .padding(top = topBarContentPadding(), bottom = 18.dp),
+            // Poster headers bleed edge-to-edge behind the top bar; framed sleeves clear it.
+            .padding(
+                top = if (posterArtHeight != null) 0.dp else topBarContentPadding(),
+                bottom = 18.dp,
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            Modifier
-                .size(sleeveSize)
-                .shadow(SLEEVE_SHADOW, SLEEVE_SHAPE)
-                .background(palette.elevated)
-                .thumbnailBorder(SLEEVE_SHAPE),
-        ) {
-            // A cover that isn't there, or wouldn't load — a device folder, a
-            // playlist with nothing on it yet, files with no picture — gets a
-            // placeholder sleeve rather than an empty square. Not shown while a
-            // real one is still on its way, so a loading cover doesn't flash
-            // a glyph first.
-            var artFailed by remember(page.thumbnailUrl) { mutableStateOf(false) }
-            if (page.thumbnailUrl == null || artFailed) {
-                CoverPlaceholder(
-                    icon = page.placeholderIcon(),
-                    base = palette.elevated,
-                    tint = palette.onBackgroundVariant,
+        if (posterArtHeight != null) {
+            val titleTop = (posterArtHeight - HEADER_DROP).coerceAtLeast(topBarContentPadding())
+            Spacer(Modifier.fillMaxWidth().height(titleTop))
+        } else {
+            Box(
+                Modifier
+                    .size(sleeveSize)
+                    .shadow(SLEEVE_SHADOW, SLEEVE_SHAPE)
+                    .background(palette.elevated)
+                    .thumbnailBorder(SLEEVE_SHAPE),
+            ) {
+                // A cover that isn't there, or wouldn't load — a device folder, a
+                // playlist with nothing on it yet, files with no picture — gets a
+                // placeholder sleeve rather than an empty square. Not shown while a
+                // real one is still on its way, so a loading cover doesn't flash
+                // a glyph first.
+                var artFailed by remember(page.thumbnailUrl) { mutableStateOf(false) }
+                if (page.thumbnailUrl == null || artFailed) {
+                    CoverPlaceholder(
+                        icon = page.placeholderIcon(),
+                        base = palette.elevated,
+                        tint = palette.onBackgroundVariant,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                }
+                AsyncImage(
+                    model = page.thumbnailUrl.artworkAt(HEADER_ART_PX),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onState = { artFailed = it is AsyncImagePainter.State.Error },
                     modifier = Modifier.matchParentSize(),
                 )
+                // Animated cover art, inside the same frame. Always running:
+                // unlike the player's sleeve there is no transport here to follow,
+                // and the page is only up while it's being read.
+                canvas?.let { clip ->
+                    CanvasArtworkPlayer(
+                        canvas = clip,
+                        isPlaying = true,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                }
             }
-            AsyncImage(
-                model = page.thumbnailUrl.artworkAt(HEADER_ART_PX),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                onState = { artFailed = it is AsyncImagePainter.State.Error },
-                modifier = Modifier.matchParentSize(),
-            )
-            // Animated cover art, inside the same frame. Always running:
-            // unlike the player's sleeve there is no transport here to follow,
-            // and the page is only up while it's being read.
-            canvas?.let { clip ->
-                CanvasArtworkPlayer(
-                    canvas = clip,
-                    isPlaying = true,
-                    modifier = Modifier.matchParentSize(),
-                )
-            }
-        }
 
-        Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(20.dp))
+        }
         Text(
             text = page.title,
             style = MaterialTheme.typography.headlineMedium,
@@ -1389,6 +1466,7 @@ private fun PageBackground(
     canvas: CanvasArtwork?,
     artHeight: Dp,
     listState: LazyListState,
+    pullOffsetPx: () -> Float = { 0f },
     heroUrl: String? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1398,21 +1476,42 @@ private fun PageBackground(
     val softenFoot = canvas == null && !reduceDynamicBlur &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val art = heroUrl ?: page.thumbnailUrl.artworkAt(HEADER_ART_PX)
+    val density = LocalDensity.current
+    val pullDp = with(density) { pullOffsetPx().coerceAtLeast(0f).toDp() }
 
     Box(modifier.clipToBounds()) {
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(artHeight)
-                .offset { IntOffset(0, listState.headerTop(artHeight.toPx()).roundToInt()) },
+                .height(artHeight + pullDp)
+                .offset { IntOffset(0, listState.headerTop(artHeight.toPx()).roundToInt()) }
+                .graphicsLayer {
+                    val pull = pullOffsetPx()
+                    val basePx = artHeight.toPx()
+                    if (pull > 0f && basePx > 0f) {
+                        val s = 1f + (pull / basePx) * 0.14f
+                        scaleX = s
+                        scaleY = s
+                        transformOrigin = TransformOrigin(0.5f, 0f)
+                    }
+                }
+                .background(palette.elevated),
         ) {
+            var artFailed by remember(art) { mutableStateOf(false) }
+            if (art == null || artFailed) {
+                CoverPlaceholder(
+                    icon = page.placeholderIcon(),
+                    base = palette.elevated,
+                    tint = palette.onBackgroundVariant,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
             AsyncImage(
                 model = art,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(palette.elevated),
+                onState = { artFailed = it is AsyncImagePainter.State.Error },
+                modifier = Modifier.matchParentSize(),
             )
 
             // Above the still art but below the scrim, so the scrim that

@@ -1,12 +1,17 @@
 package com.abhishek.ame.music.ui.screens.glass
 
 import android.os.Build
+import android.os.SystemClock
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,6 +42,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,18 +51,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.abhishek.ame.music.ui.glass.DeviceGlassTier
 import com.abhishek.ame.music.ui.glass.GlassEffectConfig
 import com.abhishek.ame.music.ui.glass.GlassStyle
+import com.abhishek.ame.music.ui.glass.glassResolutionScale
 import com.abhishek.ame.music.data.GlassProfile
 import com.abhishek.ame.music.data.GlassStore
 import com.abhishek.ame.music.data.settings.AppSettings
@@ -147,17 +158,32 @@ fun GlassPageContent(
 ) {
     val profile by store.profile.collectAsStateWithLifecycle()
     val config by store.config.collectAsStateWithLifecycle()
+    val barFolds by store.barFolds.collectAsStateWithLifecycle()
     val liquidGlassEnabled by AppSettings.liquidGlass.collectAsStateWithLifecycle()
     val progressiveBlur by AppSettings.progressiveBlur.collectAsStateWithLifecycle()
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
-    val liquid = config.style != GlassStyle.TRANSPARENT && liquidGlassEnabled && !reduceDynamicBlur
+    val hasBlurSampling = config.style != GlassStyle.TRANSPARENT && liquidGlassEnabled && !reduceDynamicBlur
+    val isFrostStyle = config.style == GlassStyle.BLUR && liquidGlassEnabled && !reduceDynamicBlur
+    val isLiquidStyle = config.style == GlassStyle.LIQUID && liquidGlassEnabled && !reduceDynamicBlur
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    val tierLabel = when (store.deviceTier) {
+        DeviceGlassTier.HIGH -> "Capable (Full Liquid Glass)"
+        DeviceGlassTier.MID -> "Mid-Range (Auto Frost & Scaled Blur)"
+        DeviceGlassTier.LOW -> "Low-RAM (Translucent Fast Mode)"
+    }
+    val effectiveScale = glassResolutionScale(
+        blurRadiusDp = config.blurRadius,
+        tier = store.deviceTier,
+        overrideScale = config.backdropScaleOverride,
+    )
 
     Column(Modifier.fillMaxWidth()) {
         GlassPreview(config = config, backdrop = backdrop)
 
-        SettingsSection("Engine Controls") {
+        SettingsSection("Liquid Glass") {
             GlassSwitch(
-                label = "Liquid Glass",
+                label = "Enable Liquid Glass",
+                subtitle = "Use translucent or frosted glass bars instead of solid Material bars",
                 checked = liquidGlassEnabled,
                 icon = SfIcons.AutoAwesome,
                 onChange = { enabled ->
@@ -165,123 +191,271 @@ fun GlassPageContent(
                     store.setGlobalEnabled(enabled)
                 },
             )
-            SettingsDivider()
-            GlassSwitch(
-                label = "Progressive Blur",
-                checked = progressiveBlur,
-                icon = SfIcons.BlurOn,
-                onChange = { AppSettings.setProgressiveBlur(it) },
-            )
-            SettingsDivider()
-            GlassSwitch(
-                label = "Reduce Dynamic Blur",
-                checked = reduceDynamicBlur,
-                icon = SfIcons.BlurOff,
-                onChange = { AppSettings.setReduceDynamicBlur(it) },
-            )
         }
 
-        SettingsSection("Material & Quality") {
+        SettingsSection("Glass Style") {
             GlassProfile.entries.forEachIndexed { index, entry ->
                 if (index > 0) SettingsDivider()
                 SettingsChoiceRow(
-                    label = entry.name,
+                    label = stringResource(entry.label),
+                    subtitle = stringResource(entry.note),
                     selected = entry == profile,
                 ) { store.setProfile(entry) }
             }
-            SettingsDivider()
-            GlassSlider(
-                label = "Vibrancy",
-                icon = SfIcons.BlurOn,
-                value = config.vibrancy,
-                range = 0f..2f,
-                readout = { "${(it * 50).roundToInt()}%" },
-                onChange = store::setVibrancy,
-            )
-            if (liquid) {
-                SettingsDivider()
+        }
+
+        if (liquidGlassEnabled) {
+            SettingsSection(
+                when {
+                    isFrostStyle -> "Frost Controls"
+                    isLiquidStyle -> "Liquid Controls"
+                    else -> "Translucent Controls"
+                },
+            ) {
+                if (isFrostStyle) {
+                    GlassSwitch(
+                        label = "Rich Frost Colors",
+                        subtitle = "Keep blurred colors deep and vivid instead of grey mist washout",
+                        checked = config.richFrostColors,
+                        icon = SfIcons.Appearance,
+                        onChange = store::setRichFrostColors,
+                    )
+                    SettingsDivider()
+                }
+                if (hasBlurSampling) {
+                    GlassSlider(
+                        label = if (isFrostStyle) "Frost Blur Radius" else "Blur Radius",
+                        value = config.blurRadius,
+                        range = 0f..24f,
+                        readout = { "${it.roundToInt()} dp" },
+                        icon = SfIcons.BlurOff,
+                        onChange = store::setBlur,
+                    )
+                    SettingsDivider()
+                }
                 GlassSlider(
-                    label = "Blur Radius",
-                    icon = SfIcons.BlurOff,
-                    value = config.blurRadius,
-                    range = 0f..24f,
-                    readout = { "${it.roundToInt()} dp" },
-                    onChange = store::setBlur,
+                    label = if (isFrostStyle) "Frosted Density" else "Surface Opacity",
+                    value = config.surfaceOpacity,
+                    range = 0f..1f,
+                    readout = { "${(it * 100).roundToInt()}%" },
+                    icon = SfIcons.Gradient,
+                    onChange = store::setSurfaceOpacity,
                 )
+                if (hasBlurSampling) {
+                    SettingsDivider()
+                    GlassSlider(
+                        label = "Color Vibrancy",
+                        value = config.vibrancy,
+                        range = 0.5f..2f,
+                        readout = { "${(it * 50).roundToInt()}%" },
+                        icon = SfIcons.BlurOn,
+                        onChange = store::setVibrancy,
+                    )
+                } else {
+                    SettingsDivider()
+                    GlassSlider(
+                        label = "Puck Indicator Opacity",
+                        value = config.puckOpacity,
+                        range = 0f..1f,
+                        readout = { "${(it * 100).roundToInt()}%" },
+                        icon = SfIcons.SmartButton,
+                        onChange = store::setPuckOpacity,
+                    )
+                }
+                if (isLiquidStyle) {
+                    SettingsDivider()
+                    GlassSlider(
+                        label = "Specular Rim",
+                        value = config.highlightOpacity,
+                        range = 0f..1f,
+                        readout = { "${(it * 100).roundToInt()}%" },
+                        icon = SfIcons.AutoAwesome,
+                        onChange = store::setHighlightOpacity,
+                    )
+                    SettingsDivider()
+                    GlassSlider(
+                        label = "Refraction Amount",
+                        value = config.lensAmount,
+                        range = 0f..1f,
+                        readout = { "${(it * LENS_MAX_DP).roundToInt()} dp" },
+                        icon = SfIcons.Tune,
+                        onChange = store::setLensAmount,
+                    )
+                }
             }
         }
 
-        SettingsSection("Colour & Film") {
-            TintRow(
-                hue = config.tintHue,
-                strength = config.tintStrength,
-                fromSystem = store.tintFromSystem,
-                onHue = store::setTintHue,
-                onSystem = store::setTintFromSystem,
-                onStrength = store::setTintStrength,
+        SettingsSection("More Options") {
+            val chevronRotation by animateFloatAsState(
+                targetValue = if (showAdvanced) 90f else 0f,
+                label = "advancedChevron",
             )
-            SettingsDivider()
-            GlassSlider(
-                label = "Surface Opacity",
-                icon = SfIcons.Gradient,
-                value = config.surfaceOpacity,
-                range = 0f..1f,
-                readout = { "${(it * 100).roundToInt()}%" },
-                onChange = store::setSurfaceOpacity,
-            )
-            SettingsDivider()
-            GlassSlider(
-                label = "Puck Indicator Opacity",
-                icon = SfIcons.SmartButton,
-                value = config.puckOpacity,
-                range = 0f..1f,
-                readout = { "${(it * 100).roundToInt()}%" },
-                onChange = store::setPuckOpacity,
-            )
-        }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { showAdvanced = !showAdvanced }
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                RowIcon(SfIcons.Tune)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Advanced, Performance & Tint",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        "Hardware tier ($tierLabel), scroll freeze, tint & surfaces",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = SfIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .graphicsLayer { rotationZ = chevronRotation },
+                )
+            }
 
-        if (liquid) {
-            SettingsSection("Refraction & Edges") {
-                GlassSlider(
-                    label = "Specular Rim",
-                    icon = SfIcons.AutoAwesome,
-                    value = config.highlightOpacity,
-                    range = 0f..1f,
-                    readout = { "${(it * 100).roundToInt()}%" },
-                    onChange = store::setHighlightOpacity,
-                )
-                SettingsDivider()
-                GlassSlider(
-                    label = "Refraction Depth",
-                    icon = SfIcons.Waves,
-                    value = config.lensHeight,
-                    range = 0f..1f,
-                    readout = { "${(it * LENS_MAX_DP).roundToInt()} dp" },
-                    onChange = store::setLensHeight,
-                )
-                SettingsDivider()
-                GlassSlider(
-                    label = "Refraction Amount",
-                    icon = SfIcons.Tune,
-                    value = config.lensAmount,
-                    range = 0f..1f,
-                    readout = { "${(it * LENS_MAX_DP).roundToInt()} dp" },
-                    onChange = store::setLensAmount,
-                )
-                SettingsDivider()
-                GlassSwitch(
-                    label = "Chromatic Dispersion",
-                    icon = SfIcons.Brightness,
-                    checked = config.chromaticAberration,
-                    onChange = store::setChromaticAberration,
-                )
-                SettingsDivider()
-                GlassSwitch(
-                    label = "Depth Pinch",
-                    icon = SfIcons.Album,
-                    checked = config.depthEffect,
-                    onChange = store::setDepthEffect,
-                )
+            AnimatedVisibility(visible = showAdvanced) {
+                Column(Modifier.fillMaxWidth()) {
+                    SettingsDivider()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        RowIcon(SfIcons.Tune)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Detected Hardware Tier",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                tierLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (hasBlurSampling) {
+                        SettingsDivider()
+                        GlassResolutionRow(
+                            effectiveScale = effectiveScale,
+                            isOverridden = config.backdropScaleOverride != null,
+                            onChange = { store.setBackdropScaleOverride(it) },
+                            onResetAuto = { store.setBackdropScaleOverride(null) },
+                        )
+                        SettingsDivider()
+                        GlassSlider(
+                            label = "Puck Indicator Opacity",
+                            value = config.puckOpacity,
+                            range = 0f..1f,
+                            readout = { "${(it * 100).roundToInt()}%" },
+                            icon = SfIcons.SmartButton,
+                            onChange = store::setPuckOpacity,
+                        )
+                    }
+                    SettingsDivider()
+                    TintRow(
+                        hue = config.tintHue,
+                        strength = config.tintStrength,
+                        fromSystem = store.tintFromSystem,
+                        onHue = store::setTintHue,
+                        onSystem = store::setTintFromSystem,
+                        onStrength = store::setTintStrength,
+                    )
+                    if (isLiquidStyle) {
+                        SettingsDivider()
+                        GlassSlider(
+                            label = "Refraction Depth",
+                            value = config.lensHeight,
+                            range = 0f..1f,
+                            readout = { "${(it * LENS_MAX_DP).roundToInt()} dp" },
+                            icon = SfIcons.Waves,
+                            onChange = store::setLensHeight,
+                        )
+                        SettingsDivider()
+                        GlassSwitch(
+                            label = "Chromatic Dispersion",
+                            subtitle = "Subtle RGB light prism split along curved glass edges",
+                            icon = SfIcons.Brightness,
+                            checked = config.chromaticAberration,
+                            onChange = store::setChromaticAberration,
+                        )
+                        SettingsDivider()
+                        GlassSwitch(
+                            label = "Depth Pinch",
+                            subtitle = "Slightly magnifies content inside glass lens edges",
+                            icon = SfIcons.Album,
+                            checked = config.depthEffect,
+                            onChange = store::setDepthEffect,
+                        )
+                    }
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Freeze Blur on Scroll",
+                        subtitle = "Pause live blur re-capture while scrolling for smoother 60/120fps",
+                        checked = config.freezeOnScroll,
+                        icon = SfIcons.Waves,
+                        onChange = store::setFreezeOnScroll,
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Fold Navigation Bar on Scroll",
+                        subtitle = "Shrink tab dock beside the Mini Player when scrolling lists",
+                        checked = barFolds,
+                        icon = SfIcons.SmartButton,
+                        onChange = store::setBarFolds,
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Progressive Blur",
+                        subtitle = "Soft top-edge gradient fade blur when scrolling content",
+                        checked = progressiveBlur,
+                        icon = SfIcons.BlurOn,
+                        onChange = { AppSettings.setProgressiveBlur(it) },
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Reduce Dynamic Blur",
+                        subtitle = "Disable live blur capture everywhere for maximum battery & speed",
+                        checked = reduceDynamicBlur,
+                        icon = SfIcons.BlurOff,
+                        onChange = { AppSettings.setReduceDynamicBlur(it) },
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Navigation Dock Glass",
+                        subtitle = "Apply selected style to the floating tab bar",
+                        icon = SfIcons.SmartButton,
+                        checked = config.navBarEnabled,
+                        onChange = store::setNavBarEnabled,
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Mini Player Pill Glass",
+                        subtitle = "Apply selected style to the docked mini player pill",
+                        icon = SfIcons.Album,
+                        checked = config.miniPlayerEnabled,
+                        onChange = store::setMiniPlayerEnabled,
+                    )
+                    SettingsDivider()
+                    GlassSwitch(
+                        label = "Player Controls & Top Surface",
+                        subtitle = "Apply selected style to floating top bar buttons",
+                        icon = SfIcons.AutoAwesome,
+                        checked = config.playerEnabled,
+                        onChange = store::setPlayerEnabled,
+                    )
+                }
             }
         }
 
@@ -484,6 +658,7 @@ private fun TintRow(
         var dragHue by remember { mutableStateOf<Float?>(null) }
         var lastWrite by remember { mutableLongStateOf(0L) }
         val shown = dragHue ?: hue
+        val currentOnHue by rememberUpdatedState(onHue)
         val hues = remember {
             List(13) { Color(android.graphics.Color.HSVToColor(floatArrayOf(it * 360f / 12, 0.8f, 1f))) }
         }
@@ -494,16 +669,16 @@ private fun TintRow(
                 .padding(top = 8.dp, bottom = 2.dp)
                 .height(30.dp),
         ) {
-            val width = constraints.maxWidth.toFloat()
-            val pick = { x: Float, settled: Boolean ->
-                val picked = (x / width).coerceIn(0f, 1f) * 360f
-                dragHue = picked
-                val now = android.os.SystemClock.uptimeMillis()
-                if (settled || now - lastWrite >= 250L) {
+            val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val dragState = rememberDraggableState { delta ->
+                val baseHue = dragHue ?: (if (hue >= 0f) hue else 0f)
+                val updated = (baseHue + (delta / width) * 360f).coerceIn(0f, 360f)
+                dragHue = updated
+                val now = SystemClock.uptimeMillis()
+                if (now - lastWrite >= 60L) {
                     lastWrite = now
-                    onHue(picked)
+                    currentOnHue(updated)
                 }
-                if (settled) dragHue = null
             }
             Box(
                 Modifier
@@ -512,13 +687,26 @@ private fun TintRow(
                     .align(Alignment.CenterStart)
                     .clip(ContinuousCapsule())
                     .background(Brush.horizontalGradient(hues))
-                    .pointerInput(width) { detectTapGestures { pick(it.x, true) } }
                     .pointerInput(width) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = { dragHue?.let { pick(width * (it / 360f), true) } },
-                            onDragCancel = { dragHue = null },
-                        ) { change, _ -> pick(change.position.x, false) }
-                    },
+                        detectTapGestures { offset ->
+                            val picked = (offset.x / width).coerceIn(0f, 1f) * 360f
+                            dragHue = null
+                            currentOnHue(picked)
+                        }
+                    }
+                    .draggable(
+                        orientation = Orientation.Horizontal,
+                        state = dragState,
+                        onDragStarted = { start ->
+                            val picked = (start.x / width).coerceIn(0f, 1f) * 360f
+                            dragHue = picked
+                            currentOnHue(picked)
+                        },
+                        onDragStopped = {
+                            dragHue?.let(currentOnHue)
+                            dragHue = null
+                        },
+                    ),
             )
             if (on || dragHue != null) {
                 val x = with(LocalDensity.current) { (width * (shown / 360f)).toDp() }
@@ -623,6 +811,7 @@ private fun GlassSwitch(
     label: String,
     checked: Boolean,
     icon: ImageVector? = null,
+    subtitle: String? = null,
     onChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -634,12 +823,20 @@ private fun GlassSwitch(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         icon?.let { RowIcon(it) }
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         PlainToggle(checked = checked, onChange = onChange)
     }
 }
@@ -689,7 +886,58 @@ fun RowIcon(icon: ImageVector) {
 }
 
 @Composable
-fun SettingsChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun GlassResolutionRow(
+    effectiveScale: Float,
+    isOverridden: Boolean,
+    onChange: (Float) -> Unit,
+    onResetAuto: () -> Unit,
+) {
+    Column(Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            RowIcon(SfIcons.Tune)
+            Text(
+                "Render Resolution",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            if (isOverridden) {
+                Text(
+                    "Auto",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(ContinuousCapsule())
+                        .clickable(onClick = onResetAuto)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+            Text(
+                if (isOverridden) "${(effectiveScale * 100).roundToInt()}%"
+                else "Auto (${(effectiveScale * 100).roundToInt()}%)",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        PlainSlider(
+            value = effectiveScale,
+            range = 0.25f..1f,
+            onChange = onChange,
+            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+        )
+    }
+}
+
+@Composable
+fun SettingsChoiceRow(
+    label: String,
+    selected: Boolean,
+    subtitle: String? = null,
+    onClick: () -> Unit,
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -698,13 +946,21 @@ fun SettingsChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         if (selected) {
             Icon(SfIcons.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
         }
@@ -720,10 +976,28 @@ fun PlainSlider(
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val span = (range.endInclusive - range.start).takeIf { it > 0f } ?: 1f
+    val externalFraction = ((value - range.start) / span).coerceIn(0f, 1f)
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    var lastWriteMs by remember { mutableLongStateOf(0L) }
+    val currentOnChange by rememberUpdatedState(onChange)
+    val currentExternalFraction by rememberUpdatedState(externalFraction)
+    val currentStart by rememberUpdatedState(range.start)
+    val currentSpan by rememberUpdatedState(span)
+    val shownFraction = dragFraction ?: externalFraction
+
     BoxWithConstraints(modifier.fillMaxWidth().height(28.dp)) {
-        val width = constraints.maxWidth.toFloat()
-        val fraction = ((value - range.start) / span).coerceIn(0f, 1f)
-        val pick = { x: Float -> onChange(range.start + (x / width).coerceIn(0f, 1f) * span) }
+        val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val currentWidth by rememberUpdatedState(width)
+        val dragState = rememberDraggableState { delta ->
+            val current = dragFraction ?: currentExternalFraction
+            val updated = (current + delta / currentWidth).coerceIn(0f, 1f)
+            dragFraction = updated
+            val now = SystemClock.uptimeMillis()
+            if (now - lastWriteMs >= 50L) {
+                lastWriteMs = now
+                currentOnChange(currentStart + updated * currentSpan)
+            }
+        }
 
         Box(
             Modifier
@@ -735,7 +1009,7 @@ fun PlainSlider(
         )
         Box(
             Modifier
-                .fillMaxWidth(fraction)
+                .fillMaxWidth(shownFraction)
                 .height(6.dp)
                 .align(Alignment.CenterStart)
                 .clip(ContinuousCapsule())
@@ -743,7 +1017,7 @@ fun PlainSlider(
         )
         Box(
             Modifier
-                .offset(x = with(LocalDensity.current) { (width * fraction).toDp() } - 11.dp)
+                .offset(x = with(LocalDensity.current) { (width * shownFraction).toDp() } - 11.dp)
                 .size(22.dp)
                 .align(Alignment.CenterStart)
                 .softShadow(ContinuousCapsule(), elevation = 4.dp)
@@ -754,10 +1028,26 @@ fun PlainSlider(
         Box(
             Modifier
                 .matchParentSize()
-                .pointerInput(width, range) { detectTapGestures { pick(it.x) } }
                 .pointerInput(width, range) {
-                    detectHorizontalDragGestures { change, _ -> pick(change.position.x) }
-                },
+                    detectTapGestures { offset ->
+                        val f = (offset.x / width).coerceIn(0f, 1f)
+                        dragFraction = null
+                        currentOnChange(range.start + f * span)
+                    }
+                }
+                .draggable(
+                    orientation = Orientation.Horizontal,
+                    state = dragState,
+                    onDragStarted = {
+                        dragFraction = externalFraction
+                    },
+                    onDragStopped = {
+                        dragFraction?.let { f ->
+                            currentOnChange(range.start + f * span)
+                        }
+                        dragFraction = null
+                    },
+                ),
         )
     }
 }

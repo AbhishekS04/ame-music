@@ -25,9 +25,11 @@ class BrowseTypeTest {
     }
 
     @Test
-    fun `resolves VLPL and PL playlist IDs as BrowseType PLAYLIST`() {
+    fun `resolves VLPL, PL, MPLA, and RD playlist IDs as BrowseType PLAYLIST`() {
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("VLPL1234567890"))
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("PL1234567890"))
+        assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("MPLAUC1234567890abcdef"))
+        assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("RDCLAK5uy_kX123456789"))
         assertEquals(BrowseType.PLAYLIST, MainViewModel.browseTypeOf("${Downloads.PLAYLIST_PREFIX}local_downloads"))
     }
 

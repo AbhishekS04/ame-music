@@ -96,11 +96,53 @@ internal fun browserUserAgent(platformUserAgent: String?): String {
  * session was established, and matching the wrong one means a sign-in that
  * appears to succeed and then does nothing.
  */
-private fun isSignedIn(url: String?): Boolean =
-    url != null &&
-        url.startsWith("https://discord.com/") &&
-        !url.contains("/login") &&
-        !url.contains("/register")
+private val ALLOWED_DISCORD_AUTH_SUFFIXES = listOf(
+    "discord.com",
+    "discordapp.com",
+    "hcaptcha.com",
+    "cloudflare.com",
+    "arkoselabs.com",
+    "recaptcha.net",
+    "gstatic.com",
+    "google.com",
+)
+
+private fun isAllowedDiscordAuthUrl(url: String?): Boolean {
+    val parsed = url?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() } ?: return false
+    if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+    val host = parsed.host?.lowercase() ?: return false
+    return ALLOWED_DISCORD_AUTH_SUFFIXES.any { suffix ->
+        host == suffix || host.endsWith(".$suffix")
+    }
+}
+
+internal fun clearDiscordWebSession() {
+    runCatching {
+        val cm = android.webkit.CookieManager.getInstance()
+        for (domain in listOf("https://discord.com", "https://discordapp.com")) {
+            val existing = cm.getCookie(domain).orEmpty()
+            existing.split(';').forEach { part ->
+                val name = part.substringBefore('=').trim()
+                if (name.isNotEmpty()) {
+                    cm.setCookie(domain, "$name=; Max-Age=0; Path=/; Secure")
+                }
+            }
+        }
+        cm.flush()
+    }
+    runCatching {
+        android.webkit.WebStorage.getInstance().deleteOrigin("https://discord.com")
+        android.webkit.WebStorage.getInstance().deleteOrigin("https://discordapp.com")
+    }
+}
+
+private fun isSignedIn(url: String?): Boolean {
+    val parsed = url?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() } ?: return false
+    if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+    if (!parsed.host.equals("discord.com", ignoreCase = true)) return false
+    val path = parsed.encodedPath.orEmpty()
+    return !path.contains("/login") && !path.contains("/register")
+}
 
 /**
  * In-app Discord sign-in for Rich Presence.
@@ -163,8 +205,19 @@ fun DiscordLoginScreen(
                 }
 
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?,
+                    ): Boolean {
+                        val target = request?.url?.toString() ?: return true
+                        if (!isAllowedDiscordAuthUrl(target)) return true
+                        if (isSignedIn(target)) harvestToken()
+                        return false
+                    }
+
                     @Deprecated("Deprecated in Java")
                     override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                        if (!isAllowedDiscordAuthUrl(url)) return true
                         if (isSignedIn(url)) harvestToken()
                         return false
                     }
@@ -199,7 +252,7 @@ fun DiscordLoginScreen(
                         result: JsResult,
                     ): Boolean {
                         result.confirm()
-                        if (captured) return true
+                        if (captured || !isSignedIn(url)) return true
 
                         val token = message.takeUnless {
                             it.isBlank() || it == "null" || it == "undefined"
@@ -224,6 +277,11 @@ fun DiscordLoginScreen(
                 webView = this
                 loadUrl("https://discord.com/login")
             }
+        },
+        onRelease = {
+            if (webView === it) webView = null
+            it.stopLoading()
+            it.destroy()
         },
     )
 

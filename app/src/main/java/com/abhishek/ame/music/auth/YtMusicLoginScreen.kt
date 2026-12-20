@@ -1,10 +1,16 @@
 package com.abhishek.ame.music.auth
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -13,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
 import com.abhishek.ame.music.data.DebugLog as Log
 import kotlinx.serialization.json.Json
@@ -26,9 +33,53 @@ private const val MUSIC_ORIGIN = "https://music.youtube.com"
 private const val LOGIN_URL =
     "https://accounts.google.com/ServiceLogin" +
         "?ltmpl=music&service=youtube&prompt=select_account" +
-    "&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        "&continue=https%3A%2F%2Fmusic.youtube.com%2F"
 
 private const val TAG = "Ame"
+private const val MAX_CAPTURE_ATTEMPTS = 6
+private const val CAPTURE_RETRY_MS = 350L
+
+private fun isMusicOrigin(url: String?): Boolean {
+    val parsed = url?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() } ?: return false
+    return parsed.scheme.equals("https", ignoreCase = true) &&
+        parsed.host.equals("music.youtube.com", ignoreCase = true)
+}
+
+private val ALLOWED_GOOGLE_AUTH_SUFFIXES = listOf(
+    "music.youtube.com",
+    "youtube.com",
+    "youtu.be",
+    "google.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googlevideo.com",
+    "googleusercontent.com",
+    "youtube-nocookie.com",
+    "g.co",
+    "withgoogle.com",
+)
+
+// Matches official regional Google domains used during 2FA / SetSID redirect hops
+// (e.g. accounts.google.co.in, accounts.google.co.uk, accounts.google.com.br, accounts.google.de)
+// without matching lookalike domains like google.com.attacker.tld.
+private val GOOGLE_REGIONAL_HOST = Regex(
+    """^([a-z0-9-]+\.)*google\.(com|cat|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$""",
+)
+
+private fun isAllowedGoogleAuthUrl(url: String?): Boolean {
+    val parsed = url?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() } ?: return false
+    if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+    val host = parsed.host?.lowercase() ?: return false
+    if (GOOGLE_REGIONAL_HOST.matches(host)) return true
+    return ALLOWED_GOOGLE_AUTH_SUFFIXES.any { suffix ->
+        host == suffix || host.endsWith(".$suffix")
+    }
+}
+
+private fun hasSignedInMusicCookie(): Boolean {
+    val cookies = runCatching { CookieManager.getInstance().getCookie(MUSIC_ORIGIN) }.getOrNull()
+    return cookies != null && AuthStore.hasApiSid(cookies)
+}
 
 /**
  * In-app Google sign-in for YouTube Music, and the way to change which channel
@@ -36,13 +87,14 @@ private const val TAG = "Ame"
  *
  * [WebSessionMode.SIGN_IN] loads the standard Google web login with
  * `continue=music.youtube.com`. The user authenticates directly against
- * accounts.google.com (2FA, passkeys etc. all work — it's the real page). When
- * Google redirects back to music.youtube.com the listener confirms the profile
- * shown by the live page. This deliberately leaves a multiple-channel account
- * enough time to choose its Personal or Brand identity before anything is
- * saved. The browser's local Google cookies are cleared on the way in without
- * visiting Google's logout endpoint, so adding an account cannot invalidate a
- * previously saved session.
+ * accounts.google.com (2FA, passkeys, Android Autofill / Password Manager all
+ * work — it's the real page with WebView UA markers stripped). When Google
+ * redirects back to music.youtube.com with a signed-in cookie,
+ * [onCompletingSignIn] fires immediately on navigation start so the host can
+ * present a native "Signing in…" transition without flashing the web player.
+ * Local Google cookies are only cleared when [clearExistingCookies] is true
+ * (e.g. adding another account while already signed in; signing out clears
+ * cookies in [AuthStore.signOut]).
  *
  * [WebSessionMode.SWITCH_CHANNEL] keeps those cookies and opens YouTube Music
  * itself, so the listener can use the avatar menu's own Accounts list — the one
@@ -59,6 +111,12 @@ fun YtMusicLoginScreen(
     mode: WebSessionMode,
     /** Cookie snapshot to install before opening an existing account's channel picker. */
     initialCookie: String? = null,
+    /**
+     * When true in [WebSessionMode.SIGN_IN], clears the WebView's Google cookies
+     * before loading so signing back in after logout or adding an additional
+     * Google account never silently reuses a previous session.
+     */
+    clearExistingCookies: Boolean = true,
     onCaptured: (CapturedSession) -> Unit,
     modifier: Modifier = Modifier,
     /**
@@ -70,13 +128,26 @@ fun YtMusicLoginScreen(
     onCaptureUnavailable: () -> Unit = {},
     /** True once a signed-in YouTube Music page is available for confirmation. */
     onPageReady: (Boolean) -> Unit = {},
+    /** Page load progress (0..100) for a native top progress indicator. */
+    onProgressChanged: (Int) -> Unit = {},
+    /**
+     * In [WebSessionMode.SIGN_IN], true the moment Google redirects back to
+     * music.youtube.com with a signed-in cookie so the host can cover the
+     * WebView with a native transition overlay before the web UI flashes.
+     */
+    onCompletingSignIn: (Boolean) -> Unit = {},
     /** For a host that needs the WebView set up differently — the TV app, for its remote. */
     configureWebView: (WebView) -> Unit = {},
 ) {
     var webView by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var released by remember { mutableStateOf(false) }
+    val backgroundArgb = MaterialTheme.colorScheme.background.toArgb()
     val currentOnCaptured by rememberUpdatedState(onCaptured)
     val currentOnUnavailable by rememberUpdatedState(onCaptureUnavailable)
     val currentOnPageReady by rememberUpdatedState(onPageReady)
+    val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
+    val currentOnCompletingSignIn by rememberUpdatedState(onCompletingSignIn)
 
     LaunchedEffect(captureRequest) {
         if (captureRequest == 0) return@LaunchedEffect
@@ -88,50 +159,142 @@ fun YtMusicLoginScreen(
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
-            if (mode == WebSessionMode.SIGN_IN) {
-                BrowserSession.clearGoogleCookies()
-            } else initialCookie?.let(BrowserSession::installGoogleCookies)
+            if (mode == WebSessionMode.SWITCH_CHANNEL) {
+                initialCookie?.let(BrowserSession::installGoogleCookies)
+            }
             WebView(context).apply {
-                if (mode == WebSessionMode.SIGN_IN) {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundColor(backgroundArgb)
+                isFocusable = true
+                isFocusableInTouchMode = true
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+
+                if (mode == WebSessionMode.SIGN_IN && clearExistingCookies) {
                     clearCache(true)
                     clearHistory()
-                    clearFormData()
                 }
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                // Strip `; wv` and `Version/4.0` so Google serves its modern
+                // mobile sign-in with full Passkey & Password Manager support.
+                settings.userAgentString = browserUserAgent(settings.userAgentString)
+
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(this, true)
                 configureWebView(this)
 
+                webChromeClient = object : WebChromeClient() {
+                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                        currentOnProgressChanged(newProgress)
+                    }
+                }
+
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?,
+                    ): Boolean {
+                        if (request?.isForMainFrame == false) return false
+                        val target = request?.url?.toString()
+                        if (isAllowedGoogleAuthUrl(target)) return false
+                        Log.w(TAG, "Blocked non-Google login navigation: ${request?.url?.host}")
+                        return true
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        canGoBack = view?.canGoBack() == true
+                        if (mode == WebSessionMode.SIGN_IN) {
+                            if (isMusicOrigin(url) && hasSignedInMusicCookie()) {
+                                currentOnCompletingSignIn(true)
+                            } else if (!isMusicOrigin(url)) {
+                                currentOnCompletingSignIn(false)
+                                currentOnPageReady(false)
+                            }
+                        } else if (!isMusicOrigin(url)) {
+                            currentOnPageReady(false)
+                        }
+                    }
+
+                    override fun doUpdateVisitedHistory(
+                        view: WebView?,
+                        url: String?,
+                        isReload: Boolean,
+                    ) {
+                        canGoBack = view?.canGoBack() == true
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        // Reaching the Music origin only enables confirmation.
-                        // A multi-channel login can still be waiting for the
-                        // listener to choose an identity on this very page.
-                        // Capturing automatically here is the race that used to
-                        // create a fake "Personal" profile and close too soon.
-                        currentOnPageReady(url?.startsWith(MUSIC_ORIGIN) == true)
+                        canGoBack = view?.canGoBack() == true
+                        val onMusic = isMusicOrigin(url)
+                        if (mode == WebSessionMode.SIGN_IN) {
+                            if (onMusic && hasSignedInMusicCookie()) {
+                                currentOnCompletingSignIn(true)
+                                currentOnPageReady(true)
+                            } else {
+                                currentOnCompletingSignIn(false)
+                                currentOnPageReady(false)
+                            }
+                        } else {
+                            // Reaching the Music origin only enables confirmation.
+                            // A multi-channel login can still be waiting for the
+                            // listener to choose an identity on this very page.
+                            currentOnPageReady(onMusic)
+                        }
                     }
                 }
 
                 webView = this
-                loadUrl(if (mode == WebSessionMode.SIGN_IN) LOGIN_URL else "$MUSIC_ORIGIN/")
+                if (mode == WebSessionMode.SIGN_IN && clearExistingCookies) {
+                    // Wait until Google cookies are fully cleared (including any
+                    // async removeAllCookies fallback) before loading Google
+                    // Sign-In, so the previous account is never auto-selected.
+                    BrowserSession.clearGoogleCookiesAndPrepare {
+                        post {
+                            if (!released && webView === this) {
+                                loadUrl(LOGIN_URL)
+                            }
+                        }
+                    }
+                } else {
+                    loadUrl(if (mode == WebSessionMode.SIGN_IN) LOGIN_URL else "$MUSIC_ORIGIN/")
+                }
             }
         },
+        onRelease = {
+            released = true
+            if (webView === it) webView = null
+            it.stopLoading()
+            it.destroy()
+        },
     )
+
+    BackHandler(enabled = canGoBack) {
+        webView?.goBack()
+    }
 }
 
 /**
  * Takes the session from [view], if it is holding one.
  *
- * @return whether there was one to take. False means the cookie jar has no
- *   signing secret in it yet — the page is mid-login, or is not a YouTube page
- *   at all — and the caller should leave the screen open rather than saving
- *   something that cannot sign a request. See [AuthStore.hasApiSid].
+ * Retries a few times when a valid signing cookie is already in the jar but
+ * `window.ytcfg` has not finished hydrating yet, so a fast redirect into
+ * music.youtube.com doesn't trigger a false failure.
  */
 private fun captureFrom(
     view: WebView,
     onCaptured: (CapturedSession) -> Unit,
     onUnavailable: () -> Unit,
+    attempt: Int = 1,
 ) {
+    if (!view.isAttachedToWindow) return
+    if (!isMusicOrigin(view.url)) {
+        onUnavailable()
+        return
+    }
     val cookies = CookieManager.getInstance().getCookie(MUSIC_ORIGIN)
     if (cookies == null || !AuthStore.hasApiSid(cookies)) {
         onUnavailable()
@@ -143,11 +306,19 @@ private fun captureFrom(
     CookieManager.getInstance().flush()
 
     view.evaluateJavascript(YTCFG_PROBE) { raw ->
+        if (!view.isAttachedToWindow) return@evaluateJavascript
         val config = raw.parseConfig()
         val loggedIn = config?.get("loggedIn").let {
             it is JsonPrimitive && it.content == "true"
         }
         if (config == null || !loggedIn) {
+            if (attempt < MAX_CAPTURE_ATTEMPTS) {
+                view.postDelayed(
+                    { captureFrom(view, onCaptured, onUnavailable, attempt + 1) },
+                    CAPTURE_RETRY_MS,
+                )
+                return@evaluateJavascript
+            }
             Log.w(TAG, "confirmation requested before the page exposed a signed-in identity")
             onUnavailable()
             return@evaluateJavascript

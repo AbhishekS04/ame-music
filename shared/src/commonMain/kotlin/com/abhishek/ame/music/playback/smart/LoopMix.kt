@@ -45,8 +45,8 @@ object LoopMix {
     /** The longest loop, in each song's own bars; shorter ones are tried when no 4 clean bars exist. */
     const val LOOP_BARS = 4
 
-    /** Loop lengths tried, longest first: a 1-bar instrumental loop beats a 4-bar one with a word in it. */
-    private val LOOP_LENGTHS = intArrayOf(4, 2, 1)
+    /** Loop lengths tried, longest first: 4-bar and 2-bar grooves sound musical; 1-bar stutters degrade to DJ blend. */
+    private val LOOP_LENGTHS = intArrayOf(4, 2)
 
     /** Bars the incoming loop takes to come in at the outgoing tempo. */
     const val ENTER_BARS = 4
@@ -60,29 +60,29 @@ object LoopMix {
     /** The fastest the master tempo moves: past this a ramp is heard as a lurch, not a mix. */
     const val MAX_BPM_PER_BAR = 2.5
     const val MIN_RAMP_BARS = 2
-    const val MAX_RAMP_BARS = 24
+    const val MAX_RAMP_BARS = 14
 
     /** Minimum track duration required on either side before attempting a LoopMix. */
     const val MIN_TRACK_DURATION_SEC = 60.0
 
     /** Minimum confidence required on both sides (model BeatSide or whole-track grid) for LoopMix. */
-    const val MIN_GRID_CONFIDENCE = 0.55
+    const val MIN_GRID_CONFIDENCE = 0.62
 
     /** Minimum runway required after the incoming player's handover point. */
     const val MIN_POST_HANDOVER_SEC = 8.0
 
-    /** Maximum tempo ratio and BPM jump across a LoopMix ramp (still allows half/double-time folds like 111 -> 84.5). */
-    const val MIN_TEMPO_RATIO = 0.70
-    const val MAX_TEMPO_RATIO = 1.40
-    const val MAX_BPM_GAP = 45.0
+    /** Maximum tempo ratio and BPM jump across a LoopMix ramp (supports half/double-time folds like 111 -> 84.5 without 40%+ metallic warping). */
+    const val MIN_TEMPO_RATIO = 0.75
+    const val MAX_TEMPO_RATIO = 1.32
+    const val MAX_BPM_GAP = 32.0
     const val MIN_LOOP_BPM = 55.0
     const val MAX_LOOP_BPM = 210.0
 
     /** Maximum local beat-interval jitter allowed inside a candidate loop (rejects rubato). */
-    const val MAX_LOOP_BEAT_JITTER = 0.12
+    const val MAX_LOOP_BEAT_JITTER = 0.09
 
     /** Ceiling on total LoopMix duration so slow-BPM ramps never linger awkwardly. */
-    const val MAX_MIX_SECONDS = 60.0
+    const val MAX_MIX_SECONDS = 55.0
 
     /** Share of sung mask frames a loop may still have (a breath), and the longest sung run it may hold. */
     const val MAX_SUNG_SHARE = 0.03
@@ -115,8 +115,11 @@ object LoopMix {
     const val SILENT_RMS = 0.01
 
     /** How far from the end the outgoing loop is looked for, and from the start the incoming one. */
-    const val OUT_SEARCH_SEC = 60.0
-    const val IN_SEARCH_SEC = 45.0
+    const val OUT_SEARCH_SEC = 40.0
+    const val IN_SEARCH_SEC = 28.0
+
+    /** Minimum key confidence required before refusing a LoopMix over a harmonic clash. */
+    private const val MIN_KEY_GATE_CONFIDENCE = 0.35
 
     /** Element <-> deck handovers: identical audio crossed this quickly is heard as one. */
     const val HANDOVER_SEC = 0.025
@@ -192,6 +195,8 @@ object LoopMix {
         sungIn: List<Span>? = null,
         outVideo: Boolean = false,
         inVideo: Boolean = false,
+        /** Earliest timestamp protected by synced lyrics or ending salience. */
+        protectedTailFloor: Double = 0.0,
         /** Filled with why there is no plan, when there isn't one. */
         why: StringBuilder? = null,
     ): Plan? {
@@ -201,6 +206,15 @@ object LoopMix {
         }
         if (outDuration < MIN_TRACK_DURATION_SEC || inDuration < MIN_TRACK_DURATION_SEC) {
             return null.also { why?.append("track too short for loop mix") }
+        }
+
+        // Looping two harmonically clashing songs over each other for 15-30s creates a
+        // textbook DJ trainwreck; degrade to the filter/crossfade planner when both keys
+        // are confidently known and clash on the Camelot wheel.
+        val outKey = trustedKeyOf(out, MIN_KEY_GATE_CONFIDENCE)
+        val inKey = trustedKeyOf(inn, MIN_KEY_GATE_CONFIDENCE)
+        if (outKey.isNotEmpty() && inKey.isNotEmpty() && !harmonicallyCompatibleKeys(outKey, inKey)) {
+            return null.also { why?.append("harmonic clash ($outKey -> $inKey)") }
         }
 
         val outGrid = constantGrid(out) ?: return null.also { why?.append("no grid on the outgoing song") }
@@ -224,12 +238,23 @@ object LoopMix {
         val outCount = Rejections()
         val inCount = Rejections()
 
-        // Respect contentEndTime so we never cut a loop inside trailing silence.
+        // Respect contentEndTime, EndingSalience, and final vocals so LoopMix ONLY loops
+        // an actual instrumental outro and NEVER cuts off a song's final chorus or late hook.
         val outContentEnd = out.contentEndTime
             .takeIf { it.isFinite() && it > 0.0 && it <= outDuration }
             ?: outDuration
         val outEnd = outContentEnd - 0.5
-        val outFirst = max(max(0.0, earliestOutSec), outContentEnd - OUT_SEARCH_SEC)
+        val protectedEnd = protectedTailEndOf(out, outContentEnd, protectedTailFloor)
+        val lastOutVocalEnd = latestSustainedVocalEnd(out, sungOut, max(0.0, outContentEnd - OUT_SEARCH_SEC), outContentEnd)
+        val outroFloor = max(protectedEnd, lastOutVocalEnd)
+        if (outroFloor >= outContentEnd - 3.5) {
+            return null.also { why?.append("outgoing ending has late vocal/hook") }
+        }
+        val outFirst = maxOf(
+            max(0.0, earliestOutSec),
+            outContentEnd - OUT_SEARCH_SEC,
+            outroFloor - 0.35,
+        )
         if (outEnd <= outFirst) return null.also { why?.append("outgoing: past loop search window") }
 
         val outPick = firstClean(
@@ -240,8 +265,11 @@ object LoopMix {
             count = outCount,
         ) ?: return null.also { why?.append("outgoing: ")?.append(outCount) }
 
-        // Incoming: earliest instrumental loop in its opening, leaving enough runway for settle + handover.
-        val inEnd = min(IN_SEARCH_SEC + LOOP_BARS * inBarSec, inDuration - 20.0)
+        // Incoming: earliest instrumental loop in its opening, leaving enough runway for
+        // settle + handover and never skipping past the song's first sung verse.
+        val firstInVocal = earliestIncomingVocal(inn, sungIn, IN_SEARCH_SEC)
+        val rawInEnd = min(IN_SEARCH_SEC + LOOP_BARS * inBarSec, inDuration - 20.0)
+        val inEnd = if (firstInVocal != null) min(rawInEnd, firstInVocal + 0.35) else rawInEnd
         if (inEnd <= 0.0) return null.also { why?.append("incoming: track too short") }
         val inPick = firstClean(
             candidates = { bars -> loopsBetween(inSide, inGrid, 0.0, inEnd, bars) },
@@ -324,6 +352,65 @@ object LoopMix {
 
     private class Grid(val beatSec: Double, val anchor: Double) {
         val barSec: Double get() = beatSec * 4.0
+    }
+
+    /**
+     * End of the latest sustained vocal inside `[from, to]` on the outgoing track,
+     * so LoopMix never picks an instrumental break BEFORE a final chorus or late vocal.
+     */
+    private fun latestSustainedVocalEnd(
+        analysis: TrackAnalysis,
+        sung: List<Span>?,
+        from: Double,
+        to: Double,
+    ): Double {
+        var latest = 0.0
+        if (sung != null) {
+            for (span in sung) {
+                if (span.certainUntil > from && span.start < to) {
+                    latest = max(latest, min(to, span.certainUntil))
+                }
+            }
+        }
+        // Check neural vocal windows for sustained singing (>= 0.8s continuous) so we
+        // catch late vocal outros/choruses even when synced lyrics are unavailable.
+        for (window in analysis.vocalWindows) {
+            val fps = window.frameRate
+            if (!fps.isFinite() || fps <= 0.0 || window.values.isEmpty()) continue
+            val minRun = max(1, (0.8 * fps).toInt())
+            val a = max(0, ceil((from - window.startTime) * fps).toInt())
+            val b = min(window.values.size, floor((to - window.startTime) * fps).toInt())
+            if (b <= a) continue
+            var run = 0
+            for (i in a until b) {
+                if (window.values[i] > VOCAL_ACTIVE_THRESHOLD) {
+                    run++
+                    if (run >= minRun) {
+                        val t = window.startTime + (i + 1) / fps
+                        if (t > latest) latest = t
+                    }
+                } else {
+                    run = 0
+                }
+            }
+        }
+        return latest
+    }
+
+    /**
+     * Earliest sustained vocal entry inside `[0, until]` on the incoming track,
+     * preventing LoopMix from skipping over verse 1 to grab a mid-song break.
+     */
+    private fun earliestIncomingVocal(
+        analysis: TrackAnalysis,
+        sung: List<Span>?,
+        until: Double,
+    ): Double? {
+        val fromLyrics = sung
+            ?.filter { it.start.isFinite() && it.start >= 0.0 && it.start <= until }
+            ?.minOfOrNull { it.start }
+        if (fromLyrics != null) return fromLyrics
+        return firstVocalStartOf(analysis, until)
     }
 
     private fun constantGrid(analysis: TrackAnalysis): Grid? {

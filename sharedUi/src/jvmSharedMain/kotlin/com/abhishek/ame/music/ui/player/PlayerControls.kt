@@ -14,6 +14,9 @@ import com.abhishek.ame.music.data.model.CreditSegment
 import com.abhishek.ame.music.data.model.creditSegments
 import com.abhishek.ame.music.sharedui.resources.*
 import com.abhishek.ame.music.ui.icons.ReiconIcons
+import com.abhishek.ame.music.ui.components.PlayPauseMorph
+import com.abhishek.ame.music.ui.components.PlayPauseSlot
+import com.abhishek.ame.music.ui.components.rememberTransportMotion
 
 import org.jetbrains.compose.resources.DrawableResource
 import androidx.compose.animation.animateContentSize
@@ -491,29 +494,45 @@ internal fun TransportRow(
             size = skipSize,
             touchSize = PLAYER_SKIP_TOUCH_SIZE,
             heightScale = PLAYER_SKIP_HEIGHT_SCALE,
+            nudgeDirection = -1f,
             onClick = onPrevious,
             enabled = previousEnabled,
             haptic = Haptic.SkipPrevious,
         )
-        if (isLoading) {
-            // Same footprint as the play/pause target — a smaller box here
-            // would shunt everything below it on every load.
-            Box(Modifier.size(playTouch), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(if (compact) 30.dp else 38.dp),
-                )
+        val playMotion = rememberTransportMotion()
+        PlayPauseSlot(
+            isPlaying = isPlaying,
+            isLoading = isLoading,
+            spinnerSlotSize = playTouch,
+            spinnerSize = if (compact) 30.dp else 38.dp,
+            spinnerStrokeWidth = 3.dp,
+            spinnerColor = Color.White,
+        ) { playing ->
+            val haptics = rememberHaptics()
+            Box(
+                modifier = Modifier
+                    .size(playTouch)
+                    .clickable(
+                        interactionSource = playMotion.interactionSource,
+                        indication = null,
+                    ) {
+                        haptics.play(if (playing) Haptic.Pause else Haptic.Resume)
+                        playMotion.trigger()
+                        onPlayPause()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                PlayPauseMorph(isPlaying = playing) { shownPlaying ->
+                    Icon(
+                        painter = painterResource(
+                            if (shownPlaying) Res.drawable.ic_player_pause else Res.drawable.ic_player_play,
+                        ),
+                        contentDescription = stringResource(if (shownPlaying) Res.string.pause else Res.string.play),
+                        tint = Color.White,
+                        modifier = playMotion.applyTo(Modifier.size(playSize)),
+                    )
+                }
             }
-        } else {
-            TransportGlyph(
-                icon = if (isPlaying) Res.drawable.ic_player_pause else Res.drawable.ic_player_play,
-                contentDescription = stringResource(if (isPlaying) Res.string.pause else Res.string.play),
-                size = playSize,
-                touchSize = playTouch,
-                onClick = onPlayPause,
-                haptic = if (isPlaying) Haptic.Pause else Haptic.Resume,
-            )
         }
         TransportGlyph(
             icon = Res.drawable.ic_player_next,
@@ -521,6 +540,7 @@ internal fun TransportRow(
             size = skipSize,
             touchSize = PLAYER_SKIP_TOUCH_SIZE,
             heightScale = PLAYER_SKIP_HEIGHT_SCALE,
+            nudgeDirection = 1f,
             onClick = onNext,
             enabled = nextEnabled,
             haptic = Haptic.SkipNext,
@@ -786,8 +806,15 @@ private fun TransportGlyph(
     haptic: Haptic = Haptic.Tap,
     /** Vertical squash of the glyph alone; its width and touch box are untouched. */
     heightScale: Float = 1f,
+    /** Horizontal tap-impulse direction (-1f previous, 1f next, 0f none). */
+    nudgeDirection: Float = 0f,
 ) {
     val haptics = rememberHaptics()
+    val motion = rememberTransportMotion(
+        nudgeDirection = nudgeDirection,
+        nudgeDistance = 4.dp,
+        heightScale = heightScale,
+    )
     // Faded rather than hidden: the row keeps its shape at the ends of a queue.
     val alpha by animateFloatAsState(
         targetValue = if (enabled) 1f else 0.3f,
@@ -797,11 +824,12 @@ private fun TransportGlyph(
         modifier = Modifier
             .size(touchSize)
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = motion.interactionSource,
                 indication = null,
                 enabled = enabled,
             ) {
                 haptics.play(haptic)
+                motion.trigger()
                 onClick()
             },
         contentAlignment = Alignment.Center,
@@ -810,9 +838,7 @@ private fun TransportGlyph(
             painter = painterResource(icon),
             contentDescription = contentDescription,
             tint = Color.White.copy(alpha = alpha),
-            modifier = Modifier
-                .size(size)
-                .then(if (heightScale != 1f) Modifier.graphicsLayer { scaleY = heightScale } else Modifier),
+            modifier = motion.applyTo(Modifier.size(size)),
         )
     }
 }

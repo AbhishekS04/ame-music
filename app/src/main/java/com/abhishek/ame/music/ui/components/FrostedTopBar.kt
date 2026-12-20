@@ -95,7 +95,9 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import com.abhishek.ame.music.R
 import com.abhishek.ame.music.data.model.Account
+import com.abhishek.ame.music.data.profile.ProfileStore
 import com.abhishek.ame.music.data.settings.AppSettings
+import java.io.File
 import com.abhishek.ame.music.sharedui.resources.Res
 import com.abhishek.ame.music.sharedui.resources.ic_logo
 import com.abhishek.ame.music.ui.theme.stableStatusBarInsets
@@ -652,12 +654,13 @@ fun TopBarAccountButton(
                 )
             },
     ) {
-        val photo = account?.thumbnailUrl
+        val selfProfile by ProfileStore.self.collectAsStateWithLifecycle()
+        val photo: Any? = selfProfile.effectiveAvatarModel(account?.thumbnailUrl)
         if (photo != null) {
-            AsyncImage(
+            ProfileMediaSurface(
                 model = photo,
                 contentDescription = stringResource(R.string.switch_account),
-                contentScale = ContentScale.Crop,
+                allowAnimated = false,
                 modifier = Modifier
                     .size(AVATAR_SIZE)
                     .clip(CircleShape)

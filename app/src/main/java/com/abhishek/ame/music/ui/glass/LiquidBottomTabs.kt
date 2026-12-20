@@ -10,11 +10,13 @@
 
 package com.abhishek.ame.music.ui.glass
 
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -41,6 +43,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
@@ -311,45 +315,138 @@ fun LiquidBottomTabs(
                 child.placeRelative((width - expandedWidth) / 2, (height - expandedHeight) / 2)
             }
         }
-        val slotLens: BackdropEffectScope.() -> Unit = {
-            val progress = dampedDragAnimation.pressProgress
-            lens(
-                10f.dp.toPx() * progress,
-                14f.dp.toPx() * progress,
-                chromaticAberration = true
-            )
+        val glassConfig = LocalGlassEffectConfig.current
+        val deviceTier = rememberDeviceGlassTier()
+        val allowSlotLens = glassConfig.style == GlassStyle.LIQUID &&
+            glassConfig.isEnabledFor(GlassComponent.NAV_BAR) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val allowSlotShadows = allowSlotLens && deviceTier == DeviceGlassTier.HIGH
+        val capsuleShape = remember { ContinuousCapsule() }
+        val capsuleShapeBlock: () -> Shape = remember(capsuleShape) { { capsuleShape } }
+        val translucentSlotOnly = !isGlassAllowed() ||
+            glassConfig.style == GlassStyle.TRANSPARENT ||
+            !glassConfig.isEnabledFor(GlassComponent.NAV_BAR)
+
+        val fallbackWash = remember(indicatorColor, isLightTheme, glassConfig.style) {
+            indicatorColor ?: if (isLightTheme) Color.Black.copy(0.12f) else Color.White.copy(0.14f)
+        }
+        val activeGlowWash = remember(isLightTheme) {
+            if (isLightTheme) Color.Black.copy(0.08f) else Color.White.copy(0.14f)
         }
 
-        val pressedBackdrop = remember(backdrop, surfaceBackdrop, dampedDragAnimation) {
-            object : Backdrop {
-                private val surfacePaint = androidx.compose.ui.graphics.Paint()
-                override val isCoordinatesDependent = true
-                override fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBackdrop(
-                    density: androidx.compose.ui.unit.Density,
-                    coordinates: androidx.compose.ui.layout.LayoutCoordinates?,
-                    layerBlock: (GraphicsLayerScope.() -> Unit)?,
-                ) {
-                    // Fade the actual shell in and out continuously. Selecting
-                    // it until progress reaches exactly zero stacked two films
-                    // on release, then removed one abruptly: a white flash.
-                    with(backdrop) { drawBackdrop(density, coordinates, layerBlock) }
-                    val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
-                    if (surfaceBackdrop != null && progress > 0f) {
-                        surfacePaint.alpha = progress
-                        val canvas = drawContext.canvas
-                        canvas.saveLayer(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height), surfacePaint)
-                        try {
-                            with(surfaceBackdrop) { drawBackdrop(density, coordinates, layerBlock) }
-                        } finally {
-                            canvas.restore()
-                        }
-                    }
+        val slotLens: BackdropEffectScope.() -> Unit = remember(dampedDragAnimation, allowSlotLens) {
+            {
+                val progress = dampedDragAnimation.pressProgress
+                if (allowSlotLens && progress > 0.001f) {
+                    lens(
+                        10f.dp.toPx() * progress,
+                        14f.dp.toPx() * progress,
+                        chromaticAberration = true,
+                    )
+                }
+            }
+        }
+        val hasSurfaceBackdrop = surfaceBackdrop != null
+        val slotEffects: BackdropEffectScope.() -> Unit = remember(
+            dampedDragAnimation,
+            allowSlotLens,
+            hasSurfaceBackdrop,
+            slotLens,
+        ) {
+            {
+                val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
+                if (!hasSurfaceBackdrop) {
+                    vibrancy()
+                    val blurPx = 8f.dp.toPx() * (1f - progress)
+                    if (blurPx > 0.1f) blur(blurPx)
+                } else if (progress > 0.001f) {
+                    vibrancy()
+                }
+                if (allowSlotLens && progress > 0.001f) {
+                    slotLens()
+                }
+            }
+        }
+        val slotHighlight: () -> Highlight? = remember(dampedDragAnimation) {
+            {
+                val progress = dampedDragAnimation.pressProgress
+                if (progress > 0.001f) Highlight.Default.copy(alpha = progress) else null
+            }
+        }
+        val slotShadow: (() -> Shadow?)? = if (allowSlotShadows) {
+            remember(dampedDragAnimation) {
+                {
+                    val progress = dampedDragAnimation.pressProgress
+                    if (progress > 0.001f) Shadow(alpha = progress) else null
+                }
+            }
+        } else {
+            null
+        }
+        val slotInnerShadow: (() -> InnerShadow?)? = if (allowSlotShadows) {
+            remember(dampedDragAnimation) {
+                {
+                    val progress = dampedDragAnimation.pressProgress
+                    if (progress > 0.001f) InnerShadow(radius = 8f.dp * progress, alpha = progress) else null
+                }
+            }
+        } else {
+            null
+        }
+        val slotSurface: DrawScope.() -> Unit = remember(
+            dampedDragAnimation,
+            containerColor,
+            fallbackWash,
+            activeGlowWash,
+            hasSurfaceBackdrop,
+        ) {
+            {
+                val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
+                if (!hasSurfaceBackdrop && progress < 0.999f) {
+                    drawRect(containerColor, alpha = 1f - progress)
+                }
+                if (progress < 0.999f) {
+                    drawRect(fallbackWash, alpha = 1f - progress)
+                }
+                if (progress > 0.001f) {
+                    drawRect(activeGlowWash, alpha = 0.35f * progress)
                 }
             }
         }
 
-        // The slot: the page through it, frosted and filmed the way the tabs'
-        // copy used to bring it, then the wash, the rim and the shadow.
+        if (translucentSlotOnly) {
+            Box(
+                slotPlacement
+                    .then(interactiveHighlight.gestureModifier)
+                    .then(dampedDragAnimation.modifier)
+                    .height(height - 8f.dp)
+                    .fillMaxWidth(1f / tabsCount)
+                    .then(slotGrowth)
+                    .clip(capsuleShape)
+                    .background(fallbackWash, capsuleShape)
+            )
+            Box(
+                slotPlacement
+                    .height(height - 8f.dp)
+                    .fillMaxWidth(1f / tabsCount)
+                    .then(slotGrowth)
+                    .drawBackdrop(
+                        backdrop = tabsBackdrop,
+                        shape = capsuleShapeBlock,
+                        effects = NoOpTabEffects,
+                        highlight = null,
+                        shadow = null,
+                    )
+            )
+            return@Box
+        }
+
+        // Sample ONLY the tab bar shell ([surfaceBackdrop]) when hosted inside
+        // FloatingTabBar so clicking or dragging the fluid bubble refracts the
+        // tab bar itself and never exposes raw page text underneath.
+        val slotBackdrop = surfaceBackdrop ?: backdrop
+
+        // The slot: the tab bar shell through it, then the wash, the rim and the shadow.
         Box(
             slotPlacement
                 .then(interactiveHighlight.gestureModifier)
@@ -358,47 +455,19 @@ fun LiquidBottomTabs(
                 .fillMaxWidth(1f / tabsCount)
                 .then(slotGrowth)
                 .drawBackdrop(
-                    backdrop = pressedBackdrop,
-                    shape = { ContinuousCapsule() },
-                    effects = {
-                        vibrancy()
-                        blur(8f.dp.toPx() * (1f - dampedDragAnimation.pressProgress.coerceIn(0f, 1f)))
-                        slotLens()
-                    },
-                    highlight = {
-                        val progress = dampedDragAnimation.pressProgress
-                        Highlight.Default.copy(alpha = progress)
-                    },
-                    shadow = {
-                        val progress = dampedDragAnimation.pressProgress
-                        Shadow(alpha = progress)
-                    },
-                    innerShadow = {
-                        val progress = dampedDragAnimation.pressProgress
-                        InnerShadow(
-                            radius = 8f.dp * progress,
-                            alpha = progress
-                        )
-                    },
-                    onDrawSurface = {
-                        val progress = dampedDragAnimation.pressProgress
-                        drawRect(containerColor, alpha = 1f - progress)
-                        drawRect(
-                            indicatorColor ?: if (isLightTheme) Color.Black.copy(0.1f)
-                            else Color.White.copy(0.1f),
-                            alpha = 1f - progress
-                        )
-                        drawRect(Color.Black.copy(alpha = 0.03f * progress))
-                    }
+                    backdrop = slotBackdrop,
+                    shape = capsuleShapeBlock,
+                    effects = slotEffects,
+                    highlight = slotHighlight,
+                    shadow = slotShadow,
+                    innerShadow = slotInnerShadow,
+                    onDrawSurface = slotSurface,
                 )
         )
 
         // LOCAL CHANGE: the lit tab, over its slot rather than under the wash.
-        //
-        // Bent by the same lens and stretched by the same drag, so while a
-        // finger is on the bar it still reads as one piece of glass; no rim or
-        // shadow of its own, those belong to the slot. Nothing takes touches
-        // here, so the slot underneath still gets them.
+        // Kept at full 1f scale and interactive (unfrozen) so icons inside the
+        // dragging bubble always stay sharp and responsive.
         Box(
             slotPlacement
                 .height(height - 8f.dp)
@@ -406,7 +475,7 @@ fun LiquidBottomTabs(
                 .then(slotGrowth)
                 .drawBackdrop(
                     backdrop = tabsBackdrop,
-                    shape = { ContinuousCapsule() },
+                    shape = capsuleShapeBlock,
                     effects = slotLens,
                     highlight = null,
                     shadow = null,
@@ -414,3 +483,5 @@ fun LiquidBottomTabs(
         )
     }
 }
+
+private val NoOpTabEffects: BackdropEffectScope.() -> Unit = {}

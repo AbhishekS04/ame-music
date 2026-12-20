@@ -323,6 +323,10 @@ object ListenTogether {
             }
         }
 
+        if (uri.rawUserInfo != null) {
+            return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
+        }
+
         val rawHost = uri.host ?: return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
         if (rawHost.isEmpty()) return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
 
@@ -1588,7 +1592,17 @@ object ListenTogether {
         }
         return runCatching {
             refuseIfRecentlyKicked(cleaned)
-            val base = resolveHttpBase(server ?: effectiveIdleServerBase())
+            val rawServer = server?.trim()
+            val validatedServer = if (!rawServer.isNullOrBlank()) {
+                when (val res = parseAndNormalizeServerUrl(rawServer)) {
+                    is ServerUrlValidationResult.Valid -> res.normalizedUrl
+                    is ServerUrlValidationResult.Invalid ->
+                        throw PartyException("bad_server", "Invalid party server address.")
+                }
+            } else {
+                effectiveIdleServerBase()
+            }
+            val base = resolveHttpBase(validatedServer)
             if (base.isBlank()) throw PartyException("no_server", "Set the party server address first.")
             val response = http.get("$base/api/parties/$cleaned/preview")
             if (!response.status.isSuccess()) {

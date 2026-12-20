@@ -415,52 +415,100 @@ private fun resolveContentEnd(analysis: TrackAnalysis, contentEnd: Double, durat
         ?: analysis.duration.orZero()
 
 /**
+ * Earliest timestamp on the outgoing track at which a transition may safely
+ * end without cutting off late vocals, synced lyrics, a final hook, or a
+ * sustained soft coda. Zero when no late-ending protection applies.
+ */
+fun protectedTailEndOf(
+    analysis: TrackAnalysis,
+    contentEnd: Double,
+    externalTailFloor: Double = 0.0,
+): Double {
+    val end = contentEnd.orZero()
+    if (end <= 0.0) return 0.0
+    var floor = max(analysis.protectedTailEndTime.orZero(), externalTailFloor.orZero())
+    // Fallback to coarse vocal mask in the final 15s when EndingSalience wasn't precomputed.
+    if (analysis.protectedTailEndTime <= 0.0 &&
+        analysis.vocalActivityMask.isNotEmpty() &&
+        analysis.vocalActivityMask.size == analysis.energyCurve.size
+    ) {
+        val tailStart = max(0.0, end - 15.0)
+        val lastVocal = analysis.energyCurve.indices.lastOrNull { idx ->
+            val t = analysis.energyCurve[idx].time
+            val v = analysis.vocalActivityMask[idx]
+            t.isFinite() && t in tailStart..end && v.isFinite() && v >= SOFT_TAIL_VOCAL_THRESHOLD
+        }?.let { analysis.energyCurve[it].time }
+        if (lastVocal != null) {
+            floor = max(floor, lastVocal + 1.0)
+        }
+    }
+    return clamp(floor, 0.0, end)
+}
+
+private const val SOFT_TAIL_VOCAL_THRESHOLD = 0.20
+
+/**
  * Ranks a track's analyzed mix-out candidates as places for a transition to
  * end, best first.
  *
- * Candidates that would skip more than [MAX_DISCARDED_MUSIC_SECONDS] of
- * remaining music are dropped outright: how confidently the analyzer marked a
- * boundary is no argument for cutting a song short, and both an outro marker
- * and a mid-track silence gap will happily do exactly that. Silence is free,
- * so a genuine interior gap still wins the anchor it deserves.
+ * Candidates that would cut before [protectedTailEndOf] (late vocals, synced
+ * lyrics, final hooks, or soft codas) or skip more than the salience-aware
+ * discarded-music budget are dropped outright: how confidently the analyzer
+ * marked an earlier boundary is never a reason to cut a song short.
  */
 fun rankMixOutCandidates(
     analysis: TrackAnalysis,
     contentEnd: Double = 0.0,
     duration: Double = 0.0,
+    protectedTailFloor: Double = 0.0,
 ): List<RankedMixCandidate> {
     val end = resolveContentEnd(analysis, contentEnd, duration)
     if (end <= 0) return emptyList()
+    val protectedEnd = protectedTailEndOf(analysis, end, protectedTailFloor)
+    val salience = analysis.tailSalience.orZero().coerceIn(0.0, 1.0)
+    val protectEnding = salience >= 0.50 || (protectedEnd > 0.0 && protectedEnd >= end - 4.5)
+    val maxDiscarded = when {
+        salience >= 0.70 || (protectedEnd > 0.0 && protectedEnd >= end - 4.0) -> 2.5
+        salience >= 0.45 -> 5.0
+        else -> MAX_DISCARDED_MUSIC_SECONDS
+    }
     return mixOutCandidatesOf(analysis, end)
         .map { candidate ->
             val measured = audibleSecondsBetween(analysis, candidate.time, end)
+            val contentEndBoost = if (protectEnding && candidate.type == "content_end") 0.35 else 0.0
             // With no energy curve there is no way to tell skipped music from skipped silence, so
             // the raw gap is charged in full and the budget errs toward playing the track.
             RankedMixCandidate(
                 time = candidate.time,
                 score = candidate.score,
                 type = candidate.type,
-                rankScore = candidate.score + (MIX_OUT_TYPE_SCORE[candidate.type] ?: 0.0),
+                rankScore = candidate.score + (MIX_OUT_TYPE_SCORE[candidate.type] ?: 0.0) + contentEndBoost,
                 discardedMusicSeconds = measured ?: max(0.0, end - candidate.time),
                 measured = measured != null,
             )
         }
-        .filter { it.discardedMusicSeconds <= MAX_DISCARDED_MUSIC_SECONDS }
+        .filter { candidate ->
+            candidate.type == "content_end" || (
+                candidate.discardedMusicSeconds <= maxDiscarded &&
+                    (protectedEnd <= 0.0 || candidate.time >= protectedEnd - 0.5)
+                )
+        }
         .sortedWith(compareByDescending<RankedMixCandidate> { it.rankScore }.thenByDescending { it.time })
 }
 
 /**
  * Where the outgoing track's transition ends: the best-ranked mix-out
- * candidate that stays inside the discarded-music budget, or the end of
- * content when none does.
+ * candidate that stays inside the discarded-music & protected-tail budget, or
+ * the end of content when none does.
  */
 fun resolveMixOutAnchor(
     analysis: TrackAnalysis,
     contentEnd: Double = 0.0,
     duration: Double = 0.0,
+    protectedTailFloor: Double = 0.0,
 ): MixOutAnchor {
     val end = resolveContentEnd(analysis, contentEnd, duration)
-    val best = rankMixOutCandidates(analysis, end, duration).firstOrNull()
+    val best = rankMixOutCandidates(analysis, end, duration, protectedTailFloor).firstOrNull()
     return MixOutAnchor(
         time = best?.time ?: end,
         type = best?.type ?: "content_end",
@@ -482,14 +530,153 @@ fun outgoingGridConfidence(analysis: TrackAnalysis): Double =
 fun incomingGridConfidence(analysis: TrackAnalysis): Double =
     (analysis.headBeats?.confidence ?: analysis.beatConfidence).orZero()
 
+/** Outgoing tempo (prefers the tail model grid when available, since tracks can change tempo). */
+fun outgoingBpmOf(analysis: TrackAnalysis): Double =
+    analysis.tailBeats?.bpm?.takeIf { it.isFinite() && it in MIN_BPM..MAX_BPM }
+        ?: analysis.bpm.orZero()
+
+/** Incoming tempo (prefers the head model grid when available, avoiding outro BPM mismatches). */
+fun incomingBpmOf(analysis: TrackAnalysis): Double =
+    analysis.headBeats?.bpm?.takeIf { it.isFinite() && it in MIN_BPM..MAX_BPM }
+        ?: analysis.bpm.orZero()
+
+/**
+ * Camelot Wheel position: number 1..12 around the circle of fifths and letter
+ * 'A' (minor) or 'B' (major).
+ */
+data class CamelotKey(val number: Int, val letter: Char)
+
+private val CAMELOT_MAJOR = mapOf(
+    "B" to 1, "C♭" to 1,
+    "F♯" to 2, "G♭" to 2,
+    "D♭" to 3, "C♯" to 3,
+    "A♭" to 4, "G♯" to 4,
+    "E♭" to 5, "D♯" to 5,
+    "B♭" to 6, "A♯" to 6,
+    "F" to 7,
+    "C" to 8,
+    "G" to 9,
+    "D" to 10,
+    "A" to 11,
+    "E" to 12,
+)
+
+private val CAMELOT_MINOR = mapOf(
+    "A♭" to 1, "G♯" to 1,
+    "E♭" to 2, "D♯" to 2,
+    "B♭" to 3, "A♯" to 3,
+    "F" to 4,
+    "C" to 5,
+    "G" to 6,
+    "D" to 7,
+    "A" to 8,
+    "E" to 9,
+    "B" to 10, "C♭" to 10,
+    "F♯" to 11, "G♭" to 11,
+    "C♯" to 12, "D♭" to 12,
+)
+
+/** Parses an analyzer key string like `"C major"` or `"A minor"` into its Camelot coordinate. */
+fun camelotOf(key: String): CamelotKey? {
+    val parts = key.trim().split(' ')
+    if (parts.size < 2) return null
+    val tonic = parts[0].replace('#', '♯').replace('b', '♭')
+    val mode = parts[1].lowercase()
+    return when {
+        mode.startsWith("maj") -> CAMELOT_MAJOR[tonic]?.let { CamelotKey(it, 'B') }
+        mode.startsWith("min") -> CAMELOT_MINOR[tonic]?.let { CamelotKey(it, 'A') }
+        else -> null
+    }
+}
+
+/**
+ * True Camelot Wheel harmonic compatibility:
+ * - Same key (0 steps, e.g. 8A -> 8A)
+ * - Adjacent fifth / fourth in the same mode (±1 on the wheel, e.g. 8A -> 7A or 9A)
+ * - Relative major / minor (same number, opposite letter, e.g. 8A A minor <-> 8B C major)
+ *
+ * Rejects dissonant minor-second / tritone clashes (like C major -> C♯ major) that
+ * naive pitch-class distance previously misclassified as compatible.
+ */
+fun harmonicallyCompatibleKeys(left: String, right: String): Boolean {
+    val a = camelotOf(left) ?: return false
+    val b = camelotOf(right) ?: return false
+    val wheelDist = min((a.number - b.number + 12) % 12, (b.number - a.number + 12) % 12)
+    return if (a.letter == b.letter) {
+        wheelDist <= 1
+    } else {
+        wheelDist == 0
+    }
+}
+
+/** Camelot distance (0 = identical, 1 = fifth/relative, up to 6 = tritone clash); null if unparsed. */
+fun camelotDistance(left: String, right: String): Int? {
+    val a = camelotOf(left) ?: return null
+    val b = camelotOf(right) ?: return null
+    val wheelDist = min((a.number - b.number + 12) % 12, (b.number - a.number + 12) % 12)
+    return wheelDist + if (a.letter != b.letter) 1 else 0
+}
+
+/** A key the analyzer was confident enough in to gate harmonic mixing on. */
+fun trustedKeyOf(analysis: TrackAnalysis, minConfidence: Double = 0.25): String =
+    if (analysis.key.isBlank() || analysis.keyConfidence < minConfidence) "" else analysis.key
+
+/**
+ * Earliest timestamp where sustained vocals begin in the opening of [analysis],
+ * or null when no opening vocal is detected. Used to avoid cueing an incoming
+ * track past its first sung line.
+ */
+fun firstVocalStartOf(analysis: TrackAnalysis, searchUntilSeconds: Double = 45.0): Double? {
+    // High-resolution Open-Unmix vocal windows first: require >= 0.45s sustained vocal
+    // so an isolated transient or breath does not prematurely lock the intro cue.
+    var best = Double.POSITIVE_INFINITY
+    for (window in analysis.vocalWindows) {
+        val fps = window.frameRate
+        if (!fps.isFinite() || fps <= 0.0 || window.values.isEmpty()) continue
+        if (window.startTime > searchUntilSeconds) continue
+        val minRun = max(1, (0.45 * fps).toInt())
+        var run = 0
+        for (i in window.values.indices) {
+            val t = window.startTime + i / fps
+            if (t > searchUntilSeconds) break
+            val v = window.values[i]
+            if (v.isFinite() && v >= VOCAL_ACTIVE_THRESHOLD) {
+                run++
+                if (run >= minRun) {
+                    val startT = window.startTime + (i - run + 1) / fps
+                    if (startT < best) best = startT
+                    break
+                }
+            } else {
+                run = 0
+            }
+        }
+    }
+    if (best.isFinite()) return best
+
+    // Fallback to energy-aligned vocalActivityMask when vocalWindows are absent.
+    val mask = analysis.vocalActivityMask
+    val curve = analysis.energyCurve
+    if (mask.isNotEmpty() && mask.size == curve.size) {
+        for (i in mask.indices) {
+            val t = curve[i].time
+            if (!t.isFinite() || t < 0.0) continue
+            if (t > searchUntilSeconds) break
+            val v = mask[i]
+            if (v.isFinite() && v >= VOCAL_ACTIVE_THRESHOLD) return t
+        }
+    }
+    return null
+}
+
 fun assessTransitionTier(
     analysis: TrackAnalysis,
     nextAnalysis: TrackAnalysis,
     /** Advanced Automix: the same stretch window as classic ([stretchReachable]); kept for callers. */
     advanced: Boolean = false,
 ): TransitionPolicyVerdict {
-    val outgoingBpm = analysis.bpm.orZero()
-    val incomingBpm = nextAnalysis.bpm.orZero()
+    val outgoingBpm = outgoingBpmOf(analysis)
+    val incomingBpm = incomingBpmOf(nextAnalysis)
     val outgoingConfidence = outgoingGridConfidence(analysis)
     val incomingConfidence = incomingGridConfidence(nextAnalysis)
     val floorConfidence = min(outgoingConfidence, incomingConfidence)

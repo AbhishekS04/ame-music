@@ -298,6 +298,7 @@ object AppSettings {
     /** The CPU budget used by Beat This! and vocal analysis for Automix. */
     val automixPerformanceMode = MutableStateFlow(AutomixPerformanceMode.BALANCED)
     val skipSilence = MutableStateFlow(false)
+    val pauseOnOtherAudio = MutableStateFlow(true)
 
     /** Requested PCM representation at the Android AudioTrack boundary. */
     val outputPcmMode = MutableStateFlow(OutputPcmMode.PCM_16)
@@ -996,6 +997,7 @@ object AppSettings {
             )
         }.getOrDefault(AutomixPerformanceMode.BALANCED)
         skipSilence.value = prefs.getBoolean(KEY_SKIP_SILENCE, false)
+        pauseOnOtherAudio.value = prefs.getBoolean(KEY_PAUSE_ON_OTHER_AUDIO, true)
         outputPcmMode.value = runCatching {
             OutputPcmMode.valueOf(
                 prefs.getString(KEY_OUTPUT_PCM_MODE, OutputPcmMode.PCM_16.name)
@@ -1098,15 +1100,28 @@ object AppSettings {
         lyricsSources.value = readLyricsSources()
         lyricsSourceOrder.value = readLyricsSourceOrder()
         prioritizeSyllableSync.value = prefs.getBoolean(KEY_PRIORITIZE_SYLLABLE_SYNC, false)
-        paxSenixApiKey.value = prefs.getString(KEY_PAXSENIX_API_KEY, "").orEmpty()
+        // Migrate any legacy plaintext secrets from ame_settings.xml into EncryptedPrefs (AuthStore).
+        fun migrateSecret(key: String, getEncrypted: () -> String?, setEncrypted: (String?) -> Unit): String {
+            val enc = getEncrypted().orEmpty()
+            val plain = prefs.getString(key, null)
+            if (!plain.isNullOrBlank()) {
+                val resolved = enc.ifBlank { plain }
+                if (enc.isBlank()) setEncrypted(plain)
+                prefs.edit().remove(key).apply()
+                return resolved
+            }
+            if (plain != null) prefs.edit().remove(key).apply()
+            return enc
+        }
+        paxSenixApiKey.value = migrateSecret(KEY_PAXSENIX_API_KEY, { authStore.paxSenixApiKey }, { authStore.paxSenixApiKey = it })
         com.abhishek.ame.music.data.lyrics.PaxSenix.setApiKey(paxSenixApiKey.value)
         audioCacheLimitBytes.value = clampCacheLimit(prefs.getLong(KEY_CACHE_LIMIT, DEFAULT_CACHE_LIMIT_BYTES))
         showCacheFolder.value = prefs.getBoolean(KEY_SHOW_CACHE_FOLDER, false)
         lastfmEnabled.value = prefs.getBoolean(KEY_LASTFM_ENABLED, false)
         lastfmUsername.value = prefs.getString(KEY_LASTFM_USERNAME, "").orEmpty()
-        lastfmSessionKey.value = prefs.getString(KEY_LASTFM_SESSION_KEY, "").orEmpty()
-        lastfmApiKey.value = prefs.getString(KEY_LASTFM_API_KEY, "").orEmpty().ifBlank { BuildConfig.LASTFM_API_KEY }
-        lastfmSecret.value = prefs.getString(KEY_LASTFM_SECRET, "").orEmpty().ifBlank { BuildConfig.LASTFM_SECRET }
+        lastfmSessionKey.value = migrateSecret(KEY_LASTFM_SESSION_KEY, { authStore.lastfmSessionKey }, { authStore.lastfmSessionKey = it })
+        lastfmApiKey.value = migrateSecret(KEY_LASTFM_API_KEY, { authStore.lastfmApiKey }, { authStore.lastfmApiKey = it }).ifBlank { BuildConfig.LASTFM_API_KEY }
+        lastfmSecret.value = migrateSecret(KEY_LASTFM_SECRET, { authStore.lastfmSecret }, { authStore.lastfmSecret = it }).ifBlank { BuildConfig.LASTFM_SECRET }
         lastfmEndpoint.value = prefs.getString(KEY_LASTFM_ENDPOINT, "").orEmpty()
         lastfmScrobbleEnabled.value = prefs.getBoolean(KEY_LASTFM_SCROBBLE_ENABLED, false)
         lastfmNowPlaying.value = prefs.getBoolean(KEY_LASTFM_NOW_PLAYING, false) && lastfmScrobbleEnabled.value
@@ -1115,9 +1130,9 @@ object AppSettings {
         scrobbleDelayPercent.value = prefs.getFloat(KEY_SCROBBLE_DELAY_PERCENT, 0.5f)
         scrobbleDelaySeconds.value = prefs.getInt(KEY_SCROBBLE_DELAY_SECONDS, 180)
         listenBrainzEnabled.value = prefs.getBoolean(KEY_LISTENBRAINZ_ENABLED, false)
-        listenBrainzToken.value = prefs.getString(KEY_LISTENBRAINZ_TOKEN, "").orEmpty()
+        listenBrainzToken.value = migrateSecret(KEY_LISTENBRAINZ_TOKEN, { authStore.listenBrainzToken }, { authStore.listenBrainzToken = it })
         listenBrainzPrimaryArtistOnly.value = prefs.getBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, false)
-        spotifySpdcToken.value = prefs.getString(KEY_SPOTIFY_SPDC_TOKEN, "").orEmpty()
+        spotifySpdcToken.value = migrateSecret(KEY_SPOTIFY_SPDC_TOKEN, { authStore.spotifySpdcToken }, { authStore.spotifySpdcToken = it })
         replayGenres.value = prefs.getBoolean(KEY_REPLAY_GENRES, true)
         filterNonMusicAudio.value = prefs.getBoolean(KEY_FILTER_NON_MUSIC_AUDIO, true)
         localMusicSort.value = readLocalMusicSort(KEY_LOCAL_MUSIC_SORT)
@@ -1338,6 +1353,11 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_SKIP_SILENCE, value).apply()
     }
 
+    fun setPauseOnOtherAudio(value: Boolean) {
+        pauseOnOtherAudio.value = value
+        prefs.edit().putBoolean(KEY_PAUSE_ON_OTHER_AUDIO, value).apply()
+    }
+
     fun setDolbyAtmos(value: Boolean) {
         dolbyAtmos.value = value
         prefs.edit().putBoolean(KEY_DOLBY_ATMOS, value).apply()
@@ -1517,7 +1537,15 @@ object AppSettings {
     }
 
     fun clearCustomHomeBackground(context: Context) {
-        customHomeBackgroundPath.value?.let { path -> runCatching { File(path).delete() } }
+        customHomeBackgroundPath.value?.let { path ->
+            runCatching {
+                val baseDir = context.filesDir.canonicalFile
+                val target = File(path).canonicalFile
+                if (target.parentFile == baseDir && target.name.startsWith(CUSTOM_HOME_BG_PREFIX)) {
+                    target.delete()
+                }
+            }
+        }
         runCatching {
             context.filesDir.listFiles { file -> file.name.startsWith(CUSTOM_HOME_BG_PREFIX) }
                 ?.forEach { it.delete() }
@@ -1767,7 +1795,8 @@ object AppSettings {
     fun setPaxSenixApiKey(value: String) {
         val normalized = com.abhishek.ame.music.data.lyrics.normalizePaxSenixApiKey(value)
         paxSenixApiKey.value = normalized
-        prefs.edit().putString(KEY_PAXSENIX_API_KEY, normalized).apply()
+        authStore.paxSenixApiKey = normalized.ifBlank { null }
+        prefs.edit().remove(KEY_PAXSENIX_API_KEY).apply()
         com.abhishek.ame.music.data.lyrics.PaxSenix.setApiKey(normalized)
     }
 
@@ -1861,17 +1890,20 @@ object AppSettings {
 
     fun setLastfmSessionKey(value: String) {
         lastfmSessionKey.value = value
-        prefs.edit().putString(KEY_LASTFM_SESSION_KEY, value).apply()
+        authStore.lastfmSessionKey = value.ifBlank { null }
+        prefs.edit().remove(KEY_LASTFM_SESSION_KEY).apply()
     }
 
     fun setLastfmApiKey(value: String) {
         lastfmApiKey.value = value
-        prefs.edit().putString(KEY_LASTFM_API_KEY, value).apply()
+        authStore.lastfmApiKey = value.ifBlank { null }
+        prefs.edit().remove(KEY_LASTFM_API_KEY).apply()
     }
 
     fun setLastfmSecret(value: String) {
         lastfmSecret.value = value
-        prefs.edit().putString(KEY_LASTFM_SECRET, value).apply()
+        authStore.lastfmSecret = value.ifBlank { null }
+        prefs.edit().remove(KEY_LASTFM_SECRET).apply()
     }
 
     fun setLastfmEndpoint(value: String) {
@@ -1881,7 +1913,8 @@ object AppSettings {
 
     fun setSpotifySpdcToken(value: String) {
         spotifySpdcToken.value = value
-        prefs.edit().putString(KEY_SPOTIFY_SPDC_TOKEN, value).apply()
+        authStore.spotifySpdcToken = value.ifBlank { null }
+        prefs.edit().remove(KEY_SPOTIFY_SPDC_TOKEN).apply()
         SpotifyToken.invalidate()
     }
 
@@ -1982,7 +2015,8 @@ object AppSettings {
 
     fun setListenBrainzToken(value: String) {
         listenBrainzToken.value = value
-        prefs.edit().putString(KEY_LISTENBRAINZ_TOKEN, value).apply()
+        authStore.listenBrainzToken = value.ifBlank { null }
+        prefs.edit().remove(KEY_LISTENBRAINZ_TOKEN).apply()
     }
 
     fun setListenBrainzPrimaryArtistOnly(value: Boolean) {
@@ -2251,10 +2285,11 @@ object AppSettings {
         return stored.split(",").filter { it.isNotBlank() }
     }
 
-    /** Forgets the account: token and cached profile. */
+    /** Forgets the account: token, cached profile, and residual WebView session. */
     fun clearDiscordAccount() {
         setDiscordToken("")
         setDiscordAccount("", "", null)
+        com.abhishek.ame.music.auth.clearDiscordWebSession()
     }
 
     fun getOrCreateDriveDeviceId(): String {
@@ -2414,6 +2449,17 @@ object AppSettings {
         KEY_DRIVE_LAST_SYNC_AT_MS,
         KEY_DRIVE_LAST_SYNC_STATUS,
         KEY_DRIVE_RESTORED_FROM_DEVICE,
+        // Credential-paired endpoints & device-local file paths must never be overwritten by
+        // an imported backup (prevents redirecting saved WebDAV/SMB/Last.fm secrets or arbitrary file deletion).
+        KEY_WEBDAV_URL,
+        KEY_WEBDAV_USERNAME,
+        KEY_SMB_HOST,
+        KEY_SMB_SHARE,
+        KEY_SMB_BASE_PATH,
+        KEY_SMB_USERNAME,
+        KEY_LASTFM_ENDPOINT,
+        KEY_SIGNATURE_API_URL,
+        KEY_CUSTOM_HOME_BACKGROUND_PATH,
     )
 
     const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024
@@ -2450,6 +2496,7 @@ object AppSettings {
     private const val KEY_SMART_FADE = "smart_fade_enabled"
     private const val KEY_AUTOMIX_PERFORMANCE_MODE = "automix_performance_mode"
     private const val KEY_SKIP_SILENCE = "skip_silence"
+    private const val KEY_PAUSE_ON_OTHER_AUDIO = "pause_on_other_audio"
     private const val KEY_OUTPUT_PCM_MODE = "output_pcm_mode"
     private const val KEY_PREFER_USB_DAC = "prefer_usb_dac"
     private const val KEY_IGNORE_LOSSLESS_OUTPUT_REQUIREMENT = "ignore_lossless_output_requirement"

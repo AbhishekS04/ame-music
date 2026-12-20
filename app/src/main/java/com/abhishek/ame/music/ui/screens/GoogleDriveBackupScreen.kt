@@ -136,16 +136,17 @@ fun GoogleDriveBackupScreen(
                             is PendingDriveAction.Restore -> runRestore(actionToResume.backup)
                             PendingDriveAction.SignInAndDiscover -> {
                                 val label = summary.profile.email ?: summary.profile.name ?: "Google Account"
+                                val handleSuffix = summary.restoredHandle?.let { " · Restored @$it" }.orEmpty()
                                 val latest = summary.backups.firstOrNull()
                                 if (latest != null && AppSettings.driveLastSyncAtMs.value == 0L && AppSettings.driveRestoredFromDevice.value == null) {
-                                    actionMessage = "Connected as $label · Backup found from ${latest.deviceName}"
+                                    actionMessage = "Connected as $label$handleSuffix · Backup found from ${latest.deviceName}"
                                     foundBackupPrompt = latest
                                 } else if (summary.listError != null) {
-                                    actionMessage = "Connected as $label · Could not check backups: ${summary.listError}"
+                                    actionMessage = "Connected as $label$handleSuffix · Could not check backups: ${summary.listError}"
                                 } else if (summary.backups.isEmpty()) {
-                                    actionMessage = "Connected as $label · No backup in Drive yet"
+                                    actionMessage = "Connected as $label$handleSuffix · No backup in Drive yet"
                                 } else {
-                                    actionMessage = "Connected as $label · ${summary.backups.size} backup(s) available"
+                                    actionMessage = "Connected as $label$handleSuffix · ${summary.backups.size} backup(s) available"
                                 }
                             }
                         }

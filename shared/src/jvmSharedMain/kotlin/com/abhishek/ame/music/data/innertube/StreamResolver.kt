@@ -473,7 +473,9 @@ object StreamResolver {
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId) }
+            timed("$videoId InnerTubeX") {
+                innerTubeXStreamAllowingUploads(videoId, skipProbeForDirectAudio = true)
+            }
                 ?.let { found ->
                     // A live broadcast's adaptive URL is one window of a stream
                     // that keeps growing: it plays the few seconds that exist
@@ -547,6 +549,7 @@ object StreamResolver {
         uploaded: Boolean = false,
         escalateToUpload: Boolean = true,
         playRefusedUpload: Boolean = false,
+        skipProbeForDirectAudio: Boolean = false,
     ): Stream? {
         val skip = mutableSetOf<String>()
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
@@ -558,6 +561,21 @@ object StreamResolver {
                 TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
                 return null
             } ?: return null
+            // On the live playback hot path, a direct unbounded audio stream (e.g.
+            // VISIONOS_0_1__nopo) does not have a 1 MiB auth wall and avoids a
+            // 1.5-2.3s blocking byte-range probe before first audio. If googlevideo
+            // ever refuses the real open, ChunkedDataSource reports it back via
+            // onPlaybackRefused() and ExoPlayer immediately retries on another client.
+            val canSkipProbe = skipProbeForDirectAudio &&
+                attempt == 0 &&
+                !uploaded &&
+                !found.requireBoundedRange &&
+                found.mimeType.startsWith("audio/", ignoreCase = true) &&
+                !isLiveUrl(found.url)
+            if (canSkipProbe) {
+                TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps (direct)")
+                return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+            }
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
             if (verdict == Probe.OK) {
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
@@ -572,7 +590,9 @@ object StreamResolver {
             skip += found.profileId
 
             if (escalateToUpload && attempt == 0 && !uploaded &&
-                verdict == Probe.REFUSED && !Innertube.cookie.isNullOrBlank()
+                verdict == Probe.REFUSED &&
+                found.mimeType.startsWith("audio/", ignoreCase = true) &&
+                !Innertube.cookie.isNullOrBlank()
             ) {
                 askAsUpload(videoId, maxKbps, requireM4a)?.let { return it }
             }
@@ -616,22 +636,35 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
+        skipProbeForDirectAudio: Boolean = false,
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
             innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true, playRefusedUpload = true)
                 ?.let { return it }
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
-            return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
+            return innerTubeXStream(
+                videoId,
+                maxKbps,
+                requireM4a,
+                uploaded = false,
+                escalateToUpload = false,
+                skipProbeForDirectAudio = skipProbeForDirectAudio,
+            )
         }
-        return innerTubeXStream(videoId, maxKbps, requireM4a)
+        return innerTubeXStream(
+            videoId,
+            maxKbps,
+            requireM4a,
+            skipProbeForDirectAudio = skipProbeForDirectAudio,
+        )
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
-    private const val INNERTUBEX_ATTEMPTS = 3
+    private const val INNERTUBEX_ATTEMPTS = 2
 
     /** Logs how long [block] took, whatever it returns — a timing probe, not a control flow change. */
     private suspend inline fun <T> timed(label: String, block: suspend () -> T): T {

@@ -300,15 +300,27 @@ AVCodecContext* createContext(JNIEnv* env, const AVCodec* codec,
       outputFloat ? OUTPUT_FORMAT_PCM_FLOAT : OUTPUT_FORMAT_PCM_16BIT;
   if (extraData) {
     jsize size = env->GetArrayLength(extraData);
+    if (size < 0 || size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+      LOGE("Invalid extradata size: %d.", size);
+      releaseContext(context);
+      return NULL;
+    }
     context->extradata_size = size;
+    // Zero-initialize including trailing AV_INPUT_BUFFER_PADDING_SIZE per libavcodec contract.
     context->extradata =
-        (uint8_t*)av_malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+        (uint8_t*)av_mallocz(static_cast<size_t>(size) + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!context->extradata) {
       LOGE("Failed to allocate extradata.");
       releaseContext(context);
       return NULL;
     }
-    env->GetByteArrayRegion(extraData, 0, size, (jbyte*)context->extradata);
+    if (size > 0) {
+      env->GetByteArrayRegion(extraData, 0, size, (jbyte*)context->extradata);
+      if (env->ExceptionCheck()) {
+        releaseContext(context);
+        return NULL;
+      }
+    }
   }
   if (context->codec_id == AV_CODEC_ID_PCM_MULAW ||
       context->codec_id == AV_CODEC_ID_PCM_ALAW) {
@@ -354,20 +366,48 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
       return transformError(result);
     }
 
-    // Convert to the requested output format.
-    AVSampleFormat sampleFormat = context->sample_fmt;
-    int channelCount = context->ch_layout.nb_channels;
+    // Convert to the requested output format using the decoded frame's actual metadata
+    // (never trusting context->sample_fmt / context->ch_layout across mid-stream layout shifts).
+    AVSampleFormat sampleFormat = static_cast<AVSampleFormat>(frame->format);
+    int channelCount = frame->ch_layout.nb_channels;
     int sampleCount = frame->nb_samples;
     int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
-    int bufferOutSize = outSampleSize * channelCount * sampleCount;
-    if (outSize + bufferOutSize > outputSize) {
+    if (sampleFormat == AV_SAMPLE_FMT_NONE || channelCount <= 0 ||
+        sampleCount < 0 || outSampleSize <= 0) {
+      LOGE("Invalid decoded audio frame metadata (fmt=%d, ch=%d, samples=%d).",
+           sampleFormat, channelCount, sampleCount);
+      av_frame_free(&frame);
+      return AUDIO_DECODER_ERROR_INVALID_DATA;
+    }
+    if (context->ch_layout.nb_channels > 0 &&
+        channelCount != context->ch_layout.nb_channels) {
+      LOGE("Frame channel count (%d) differs from codec context (%d).",
+           channelCount, context->ch_layout.nb_channels);
+      av_frame_free(&frame);
+      return AUDIO_DECODER_ERROR_INVALID_DATA;
+    }
+
+    static constexpr int64_t kMaxPacketOutputBytes = 64LL * 1024LL * 1024LL;
+    int64_t bufferOutSize64 = static_cast<int64_t>(outSampleSize) *
+                              static_cast<int64_t>(channelCount) *
+                              static_cast<int64_t>(sampleCount);
+    int64_t requiredSize64 = static_cast<int64_t>(outSize) + bufferOutSize64;
+    if (bufferOutSize64 < 0 || requiredSize64 > kMaxPacketOutputBytes ||
+        requiredSize64 > INT32_MAX) {
+      LOGE("Decoded output size overflow (%lld bytes).",
+           static_cast<long long>(requiredSize64));
+      av_frame_free(&frame);
+      return AUDIO_DECODER_ERROR_OTHER;
+    }
+    int bufferOutSize = static_cast<int>(bufferOutSize64);
+    if (requiredSize64 > outputSize) {
       LOGD(
           "Output buffer size (%d) too small for output data (%d), "
           "reallocating buffer.",
-          outputSize, outSize + bufferOutSize);
+          outputSize, static_cast<int>(requiredSize64));
       // growBuffer keeps what was already written but hands back the start
       // of the buffer, so the write position has to be re-applied.
-      outputSize = outSize + bufferOutSize;
+      outputSize = static_cast<int>(requiredSize64);
       uint8_t* grown = growBuffer(outputSize);
       if (!grown) {
         LOGE("Failed to reallocate output buffer.");
@@ -395,14 +435,13 @@ int transformError(int errorNumber) {
 }
 
 void logError(const char* functionName, int errorNumber) {
-  char* buffer = (char*)malloc(ERROR_STRING_BUFFER_LENGTH * sizeof(char));
+  char buffer[ERROR_STRING_BUFFER_LENGTH];
   av_strerror(errorNumber, buffer, ERROR_STRING_BUFFER_LENGTH);
   LOGE("Error in %s: %s", functionName, buffer);
-  free(buffer);
 }
 
 static inline float sampleAt(const uint8_t* data, AVSampleFormat format,
-                             int index) {
+                             size_t index) {
   switch (format) {
     case AV_SAMPLE_FMT_U8:
       return (static_cast<int>(data[index]) - 128) / 128.0f;
@@ -438,11 +477,43 @@ bool convertFrame(const AVFrame* frame, AVSampleFormat inputFormat,
     return false;
   }
   const int samples = frame->nb_samples;
+  if (samples <= 0) {
+    return samples == 0;
+  }
+  const int inBytesPerSample = av_get_bytes_per_sample(packed);
+  if (inBytesPerSample <= 0 || channelCount <= 0) {
+    return false;
+  }
+  if (planar) {
+    if (!frame->extended_data) {
+      return false;
+    }
+    for (int c = 0; c < channelCount; c++) {
+      if (!frame->extended_data[c]) {
+        return false;
+      }
+    }
+    if (frame->linesize[0] > 0 &&
+        static_cast<int64_t>(frame->linesize[0]) <
+            static_cast<int64_t>(samples) * inBytesPerSample) {
+      return false;
+    }
+  } else {
+    if (!frame->data[0]) {
+      return false;
+    }
+    if (frame->linesize[0] > 0 &&
+        static_cast<int64_t>(frame->linesize[0]) <
+            static_cast<int64_t>(samples) * channelCount * inBytesPerSample) {
+      return false;
+    }
+  }
   // Already exactly what was asked for: a straight copy, which is also what
   // keeps a 16-bit source bit-exact on the 16-bit path.
   if (!planar && packed == outputFormat) {
     memcpy(output, frame->data[0],
-           (size_t)samples * channelCount * av_get_bytes_per_sample(packed));
+           static_cast<size_t>(samples) * static_cast<size_t>(channelCount) *
+               static_cast<size_t>(inBytesPerSample));
     return true;
   }
   float* outFloat = reinterpret_cast<float*>(output);
@@ -450,8 +521,12 @@ bool convertFrame(const AVFrame* frame, AVSampleFormat inputFormat,
   for (int i = 0; i < samples; i++) {
     for (int c = 0; c < channelCount; c++) {
       const uint8_t* plane = planar ? frame->extended_data[c] : frame->data[0];
-      const int index = planar ? i : i * channelCount + c;
-      const int out = i * channelCount + c;
+      const size_t index = planar
+                               ? static_cast<size_t>(i)
+                               : static_cast<size_t>(i) * static_cast<size_t>(channelCount) +
+                                     static_cast<size_t>(c);
+      const size_t out = static_cast<size_t>(i) * static_cast<size_t>(channelCount) +
+                         static_cast<size_t>(c);
       if (outputFormat == AV_SAMPLE_FMT_S16 && packed == AV_SAMPLE_FMT_S16) {
         outS16[out] = reinterpret_cast<const int16_t*>(plane)[index];
       } else if (outputFormat == AV_SAMPLE_FMT_S16) {

@@ -40,6 +40,10 @@ internal object AndroidNativeParser {
 
 actual object PlatformInnertubeParser {
 
+    actual fun warm() {
+        AndroidNativeParser.isLoaded
+    }
+
     actual fun parseHome(rawJson: ByteArray): HomeFeed {
         if (AndroidNativeParser.isLoaded) {
             val encoded = AndroidNativeParser.parseHomeBytes(rawJson)

@@ -20,6 +20,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.File
 
@@ -113,6 +114,8 @@ object AppUpdateChecker {
                             ?.trim()
                             ?.removePrefix("v")
                             ?.removePrefix("V") ?: continue
+                        // Skip non-app asset releases (e.g. automix-engine-v2) that don't start with a semver digit.
+                        if (tag.firstOrNull()?.isDigit() != true) continue
                         val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         val isBetaRelease = isPrerelease ||
                             tag.contains("beta", ignoreCase = true) ||
@@ -219,19 +222,85 @@ object AppUpdateChecker {
         } ?: apks.firstOrNull { (name, _) -> '_' !in name }?.second
     }.getOrNull()
 
+    private fun isTrustedGithubAssetUrl(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (!parsed.isHttps) return false
+        val host = parsed.host.lowercase()
+        return host == "github.com" ||
+            host.endsWith(".github.com") ||
+            host == "githubusercontent.com" ||
+            host.endsWith(".githubusercontent.com")
+    }
+
+    private fun signingDigestsOf(info: android.content.pm.PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.let { si ->
+                if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptySet()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    /**
+     * Verifies that a downloaded APK matches this app's exact package name and
+     * signing certificate before handing it to the system installer.
+     */
+    internal fun verifyDownloadedApk(context: Context, file: File): String? {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(file.absolutePath, flags)
+        } ?: return "Downloaded file is not a valid APK"
+        if (archiveInfo.packageName != context.packageName) {
+            return "APK package mismatch (${archiveInfo.packageName})"
+        }
+        val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, flags)
+        }
+        val expectedDigests = signingDigestsOf(installedInfo)
+        val apkDigests = signingDigestsOf(archiveInfo)
+        if (expectedDigests.isEmpty() || apkDigests.isEmpty() || expectedDigests.intersect(apkDigests).isEmpty()) {
+            return "APK signature does not match this app"
+        }
+        return null
+    }
+
     /**
      * Streams the APK into the app cache, reporting progress through [download].
      */
     suspend fun downloadApk(context: Context, specificInfo: UpdateInfo? = null): Unit = withContext(Dispatchers.IO) {
         val info = specificInfo ?: _available.value ?: return@withContext
         val url = info.apkUrl ?: return@withContext
+        if (!isTrustedGithubAssetUrl(url)) {
+            _download.value = DownloadState.Failed("Untrusted update download URL")
+            return@withContext
+        }
         downloadCancelled = false
         _download.value = DownloadState.Downloading(0f)
 
         runCatching {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
-            val target = File(dir, "ame-${info.version}.apk")
+            val safeVersion = info.version.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
+            val target = File(dir, "ame-$safeVersion.apk")
 
             val request = Request.Builder().url(url).build()
             Http.client.newCall(request).execute().use { response ->
@@ -286,6 +355,12 @@ object AppUpdateChecker {
     fun installApk(context: Context, file: File) {
         if (!file.exists() || file.length() == 0L) {
             _download.value = DownloadState.Failed("Downloaded APK file is missing or corrupted")
+            return
+        }
+        val verifyErr = verifyDownloadedApk(context, file)
+        if (verifyErr != null) {
+            file.delete()
+            _download.value = DownloadState.Failed(verifyErr)
             return
         }
 

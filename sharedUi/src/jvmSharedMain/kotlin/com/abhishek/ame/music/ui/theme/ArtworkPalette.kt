@@ -364,13 +364,23 @@ internal fun topBandScrimAlpha(artworkLuminance: Float?): Float {
 private const val PLAYER_STATUS_SCRIM_MIN_ALPHA = 0.16f
 private const val PLAYER_STATUS_SCRIM_MAX_ALPHA = 0.65f
 
+private fun Color.safeAdaptedSaturation(
+    minimum: Float,
+    maximum: Float,
+    hslSaturation: Float,
+): Float = if (chroma() < TINT_MIN_CHROMA) {
+    hslSaturation.coerceAtMost(0.08f)
+} else {
+    adaptedArtworkSaturation(hslSaturation, minimum, maximum)
+}
+
 private fun Seed.toPalette(dark: Boolean): ArtworkPalette = if (dark) {
     ArtworkPalette(
         // Deep enough that white body text clears contrast on any sleeve, but
         // not so deep the hue is gone — the whole point is that the page is
         // recognisably *this* record's colour.
         background = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.20f, maximum = 0.62f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.20f, maximum = 0.62f, it) },
             lightness = { 0.13f },
         ),
         // Follows the edge's own brightness within a band that stays clear of
@@ -378,15 +388,15 @@ private fun Seed.toPalette(dark: Boolean): ArtworkPalette = if (dark) {
         // sleeve that ends dark hands over almost invisibly, one that ends
         // bright leaves a page that is visibly lit from under the artwork.
         wash = edge.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.18f, maximum = 0.58f) },
+            saturation = { edge.safeAdaptedSaturation(minimum = 0.18f, maximum = 0.58f, it) },
             lightness = { it.coerceIn(0.14f, 0.24f) },
         ),
         elevated = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.20f, maximum = 0.62f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.20f, maximum = 0.62f, it) },
             lightness = { 0.22f },
         ),
         accent = vibrant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.55f, maximum = 1f) },
+            saturation = { vibrant.safeAdaptedSaturation(minimum = 0.55f, maximum = 1f, it) },
             lightness = { it.coerceIn(0.62f, 0.78f) },
         ),
         onBackground = Color.White,
@@ -395,7 +405,7 @@ private fun Seed.toPalette(dark: Boolean): ArtworkPalette = if (dark) {
         // blue record's credits read light blue on its blue page. Bright
         // enough that it still clears contrast on [background].
         onBackgroundVariant = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.22f, maximum = 0.50f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.22f, maximum = 0.50f, it) },
             lightness = { 0.80f },
         ),
         divider = Color.White.copy(alpha = 0.12f),
@@ -403,25 +413,25 @@ private fun Seed.toPalette(dark: Boolean): ArtworkPalette = if (dark) {
 } else {
     ArtworkPalette(
         background = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.14f, maximum = 0.50f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.14f, maximum = 0.50f, it) },
             lightness = { 0.91f },
         ),
         wash = edge.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.12f, maximum = 0.46f) },
+            saturation = { edge.safeAdaptedSaturation(minimum = 0.12f, maximum = 0.46f, it) },
             lightness = { it.coerceIn(0.78f, 0.90f) },
         ),
         elevated = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.14f, maximum = 0.50f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.14f, maximum = 0.50f, it) },
             lightness = { 0.83f },
         ),
         accent = vibrant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.55f, maximum = 1f) },
+            saturation = { vibrant.safeAdaptedSaturation(minimum = 0.55f, maximum = 1f, it) },
             lightness = { it.coerceIn(0.30f, 0.44f) },
         ),
         onBackground = Color.Black,
         // The same hue taken down rather than up, for the pale page.
         onBackgroundVariant = dominant.withHsl(
-            saturation = { adaptedArtworkSaturation(it, minimum = 0.22f, maximum = 0.55f) },
+            saturation = { dominant.safeAdaptedSaturation(minimum = 0.22f, maximum = 0.55f, it) },
             lightness = { 0.34f },
         ),
         divider = Color.Black.copy(alpha = 0.10f),

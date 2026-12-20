@@ -70,6 +70,12 @@ val sentryDsn: String = (
         ?: ""
     ).trim()
 
+val automixEngineManifestUrl: String = (
+    localProps.getProperty("AUTOMIX_ENGINE_MANIFEST_URL")
+        ?: System.getenv("AUTOMIX_ENGINE_MANIFEST_URL")
+        ?: "https://github.com/AbhishekS04/ame-music/releases/download/automix-engine-v2/manifest.json"
+    ).trim()
+
 // See the root build.gradle.kts: one version for the phone app.
 val betaSuffix = rootProject.extra["ameBetaSuffix"] as String
 
@@ -111,14 +117,33 @@ android {
             "SENTRY_DSN",
             "\"${sentryDsn.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
         )
+        buildConfigField(
+            "String",
+            "AUTOMIX_ENGINE_MANIFEST_URL",
+            "\"${automixEngineManifestUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
     }
+
+    val requestedTasks = gradle.startParameter.taskNames
+    val isDebugOnlyInvocation = requestedTasks.isNotEmpty() && requestedTasks.all { task ->
+        task.contains("Debug", ignoreCase = true) || task.endsWith("clean", ignoreCase = true)
+    }
+    val debugAbi = providers.gradleProperty("ame.debugAbi").orNull?.trim().orEmpty()
+    val restrictToSingleDebugAbi = isDebugOnlyInvocation &&
+        debugAbi.isNotEmpty() &&
+        !debugAbi.equals("all", ignoreCase = true)
 
     splits {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
-            isUniversalApk = true
+            if (restrictToSingleDebugAbi) {
+                include(debugAbi)
+                isUniversalApk = false
+            } else {
+                include("armeabi-v7a", "arm64-v8a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
 
@@ -138,10 +163,12 @@ android {
             dimension = "env"
             applicationId = "com.abhishek.ame.music.dev"
             resValue("string", "app_name", "Ame Dev")
+            buildConfigField("Boolean", "AUTOMIX_ENGINE_BUNDLED", "true")
         }
         create("prod") {
             dimension = "env"
             // Matches defaultConfig — this is the package already shipped/installed.
+            buildConfigField("Boolean", "AUTOMIX_ENGINE_BUNDLED", "false")
         }
     }
 
@@ -382,17 +409,17 @@ dependencies {
     // ---- Innertube (YouTube Music) client: Ktor + kotlinx.serialization ----
     // Ktor and serialization are held at InnerTubeX's versions (below) so the
     // upgrade it forces is explicit rather than resolved behind our backs.
-    implementation("io.ktor:ktor-client-core:3.5.2")
-    implementation("io.ktor:ktor-client-okhttp:3.5.2")
-    implementation("io.ktor:ktor-client-content-negotiation:3.5.2")
-    implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.2")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("io.ktor:ktor-client-core:3.6.0")
+    implementation("io.ktor:ktor-client-okhttp:3.6.0")
+    implementation("io.ktor:ktor-client-content-negotiation:3.6.0")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
 
     // ---- Discord Rich Presence: the gateway is a WebSocket, so Ktor needs the plugin ----
-    implementation("io.ktor:ktor-client-websockets:3.5.2")
+    implementation("io.ktor:ktor-client-websockets:3.6.0")
 
     // ---- YouTube stream extraction: live-benchmarked client catalog + cipher tiers ----
-    implementation("com.github.MetrolistGroup.innertubex:innertubex-android:v0.7.0")
+    implementation("com.github.MetrolistGroup.innertubex:innertubex-android:v0.13.2")
 
     // ---- Stream resolution: NewPipe solves YouTube's signature + `n` throttling ----
     // Pinned to v0.26.3, not the newer v0.26.4: v0.26.4's player-JS parser fails with

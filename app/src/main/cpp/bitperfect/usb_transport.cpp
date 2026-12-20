@@ -156,40 +156,55 @@ public:
     std::vector<std::unique_ptr<Slot>> slots;
     std::unique_ptr<Slot> feedbackSlot;
 
-    Session(int fd, const std::vector<Candidate> &candidates) {
-        // NO_DEVICE_DISCOVERY is required on Android: the USB permission grant
-        // is the file descriptor, not a scan of /dev.
-        libusb_init_option option{};
-        option.option = LIBUSB_OPTION_NO_DEVICE_DISCOVERY;
-        check(libusb_init_context(&context, &option, 1));
-        check(libusb_wrap_sys_device(context, static_cast<intptr_t>(fd), &handle));
-        highSpeed = libusb_get_device_speed(libusb_get_device(handle)) >= LIBUSB_SPEED_HIGH;
-        check(libusb_set_auto_detach_kernel_driver(handle, 1));
-        std::string failure = "No supported USB endpoint";
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            try {
-                configure(candidates[i]);
-            } catch (const std::exception &e) {
-                failure = e.what();
-                release();
-                continue;
-            }
-            chosenIndex = static_cast<int>(i);
-            const int packets = packetsPerTransfer();
-            for (int s = 0; s < 4; ++s) slots.push_back(std::make_unique<Slot>(packets, chosen.data.maxPacket));
-            if (chosen.hasFeedback) feedbackSlot = std::make_unique<Slot>(1, chosen.feedback.maxPacket);
-            return;
-        }
-        throw std::runtime_error(failure);
-    }
-
-    ~Session() {
+    void cleanup() noexcept {
         drain();
         slots.clear();
         feedbackSlot.reset();
         release();
-        if (handle) libusb_close(handle);
-        if (context) libusb_exit(context);
+        if (handle) {
+            libusb_close(handle);
+            handle = nullptr;
+        }
+        if (context) {
+            libusb_exit(context);
+            context = nullptr;
+        }
+    }
+
+    Session(int fd, const std::vector<Candidate> &candidates) {
+        try {
+            // NO_DEVICE_DISCOVERY is required on Android: the USB permission grant
+            // is the file descriptor, not a scan of /dev.
+            libusb_init_option option{};
+            option.option = LIBUSB_OPTION_NO_DEVICE_DISCOVERY;
+            check(libusb_init_context(&context, &option, 1));
+            check(libusb_wrap_sys_device(context, static_cast<intptr_t>(fd), &handle));
+            highSpeed = libusb_get_device_speed(libusb_get_device(handle)) >= LIBUSB_SPEED_HIGH;
+            check(libusb_set_auto_detach_kernel_driver(handle, 1));
+            std::string failure = "No supported USB endpoint";
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                try {
+                    configure(candidates[i]);
+                } catch (const std::exception &e) {
+                    failure = e.what();
+                    release();
+                    continue;
+                }
+                chosenIndex = static_cast<int>(i);
+                const int packets = packetsPerTransfer();
+                for (int s = 0; s < 4; ++s) slots.push_back(std::make_unique<Slot>(packets, chosen.data.maxPacket));
+                if (chosen.hasFeedback) feedbackSlot = std::make_unique<Slot>(1, chosen.feedback.maxPacket);
+                return;
+            }
+            throw std::runtime_error(failure);
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    ~Session() {
+        cleanup();
     }
 
     int packetsPerTransfer() const {

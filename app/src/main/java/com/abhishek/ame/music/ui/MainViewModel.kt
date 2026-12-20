@@ -118,7 +118,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /** What the Search tab searches: YouTube Music, or the Local Music folder on this device. */
-enum class SearchSource { YOUTUBE, LIBRARY, ADDONS }
+enum class SearchSource { YOUTUBE, LIBRARY, ADDONS, USERS }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -1465,6 +1465,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        ListeningStats.setActiveScope(activeStatsScopeKey())
         startSearchPipeline()
         startSuggestPipeline()
         startTypeaheadMediaPipeline()
@@ -2165,7 +2166,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun submitSearch() {
         val q = _query.value.trim()
-        if (q.isEmpty() || _searchSource.value == SearchSource.LIBRARY) return
+        if (q.isEmpty() || _searchSource.value == SearchSource.LIBRARY || _searchSource.value == SearchSource.USERS) return
         searchSubmitted = true
         _suggestions.value = emptyList()
         _typeaheadResults.value = emptyList()
@@ -2229,6 +2230,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             SearchSource.LIBRARY -> loadLibrarySongs()
             SearchSource.YOUTUBE -> submitSearch()
             SearchSource.ADDONS -> if (_query.value.isNotBlank()) submitSearch()
+            SearchSource.USERS -> Unit
         }
     }
 
@@ -2671,7 +2673,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId.startsWith(OfflinePlaylists.PREFIX) -> BrowseType.PLAYLIST
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
-            browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseType.PLAYLIST
+            browseId.startsWith("MPLA") || browseId.startsWith("VL") || browseId.startsWith("PL") || browseId.startsWith("RD") -> BrowseType.PLAYLIST
             else -> fallback
         }
     }
@@ -3350,10 +3352,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onWebSession(
         session: CapturedSession,
         mode: WebSessionMode,
-        onComplete: (Boolean) -> Unit = {},
+        onComplete: (accepted: Boolean, hasMultipleChannels: Boolean) -> Unit = { _, _ -> },
     ) {
         if (!session.loggedIn) {
-            onComplete(false)
+            onComplete(false, false)
             return
         }
         val oldAccountId = _activeAccountId.value
@@ -3374,6 +3376,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             Innertube.selectChannel(session.pageId, session.dataSyncId, session.authUser)
 
+            val channelsDeferred = if (mode == WebSessionMode.SIGN_IN) {
+                async {
+                    YtMusicRepository.accountChannels().getOrNull().orEmpty()
+                }
+            } else {
+                null
+            }
+
             val account = withTimeoutOrNull(20_000L) {
                 var result = YtMusicRepository.account()
                 if (result.isFailure) {
@@ -3383,8 +3393,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 result.getOrNull()
             }
             if (account == null) {
+                channelsDeferred?.cancel()
                 restoreActiveSession(oldAccountId, oldProfileId)
-                onComplete(false)
+                onComplete(false, false)
                 return@launch
             }
 
@@ -3399,8 +3410,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }?.accountId ?: sessionId(session.cookie, null)
             }
             if (accountId == null) {
+                channelsDeferred?.cancel()
                 restoreActiveSession(oldAccountId, oldProfileId)
-                onComplete(false)
+                onComplete(false, false)
                 return@launch
             }
             val previous = authStore.sessions.firstOrNull { it.accountId == accountId }
@@ -3438,17 +3450,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _activeProfileId.value = profile.profileId
             _selectedChannelKey.value = profile.profileId
             _selectedChannelName.value = account.name
-            _account.value = account
-            _channels.value = emptyList()
+            val detectedChannels = channelsDeferred?.let { deferred ->
+                withTimeoutOrNull(2_500L) { deferred.await() }
+            }.orEmpty()
+            _channels.value = detectedChannels
             _signedIn.value = true
+            if (detectedChannels.isNotEmpty()) {
+                persistDetectedProfiles(detectedChannels)
+            }
+            ListeningStats.setActiveScope(activeStatsScopeKey())
 
             // Every resolver verdict and personalised page belongs to the
             // identity that was active before validation succeeded.
             StreamResolver.onSessionChanged()
             if (wasSignedIn) clearListenerState()
+            _account.value = account
             reloadForAccount()
-            loadChannels(force = true)
-            onComplete(true)
+            if (detectedChannels.isEmpty()) {
+                loadChannels(force = true)
+            }
+            onComplete(true, mode == WebSessionMode.SIGN_IN && detectedChannels.size > 1)
         }
     }
 
@@ -3486,9 +3507,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         Innertube.selectChannel(profile.pageId, profile.dataSyncId, profile.authUser)
         _selectedChannelKey.value = profile.profileId
         _selectedChannelName.value = profile.name
+        _channels.value = emptyList()
+        ListeningStats.setActiveScope(activeStatsScopeKey())
         StreamResolver.onSessionChanged()
         clearListenerState(restoreCached = true)
+        if (_account.value == null) {
+            _account.value = Account(
+                name = profile.name,
+                email = profile.handle.ifBlank { updated.email },
+                thumbnailUrl = profile.avatar,
+            )
+        }
         reloadForAccount()
+        loadChannels(force = true)
+    }
+
+    private fun activeStatsScopeKey(): String? {
+        val accountId = _activeAccountId.value ?: return null
+        val session = authStore.sessions.firstOrNull { it.accountId == accountId }
+            ?: _googleAccounts.value.firstOrNull { it.accountId == accountId }
+        return com.abhishek.ame.music.auth.statsScopeKey(session, _activeProfileId.value)
     }
 
     /** Returns false at an edge, allowing the avatar to play its elastic cue. */
@@ -3500,6 +3538,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeAccount(accountId: String) {
+        listenerCache.keys.removeAll { it.startsWith("$accountId:") }
         val fallback = authStore.removeAccount(accountId)
         _googleAccounts.value = authStore.sessions
         if (fallback == null) { signOut(); return }
@@ -3591,6 +3630,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Innertube.ensureSessionScope()
             loadHome()
             loadLibrary()
+            loadHistory()
             loadAccount()
             loadPlaylists()
         }
@@ -3606,6 +3646,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         authStore.signOut()
+        listenerCache.clear()
         Innertube.cookie = null
         // The mirror image: verdicts reached with a session in hand say nothing
         // about what an anonymous walk will be told, and the clients stood down
@@ -3620,7 +3661,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _googleAccounts.value = emptyList()
         _activeAccountId.value = null
         _activeProfileId.value = null
+        ListeningStats.setActiveScope(null)
         _library.value = UiState.Loading
+        _history.value = UiState.Loading
         // Ratings and playlists belong to the account that just left; keeping
         // them would show the next signed-in user someone else's hearts.
         likedSyncJob?.cancel()

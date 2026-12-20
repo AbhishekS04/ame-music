@@ -90,10 +90,12 @@ object BrowserSession {
      * Forgets the Google login the in-app browser is holding.
      *
      * Google's cookies only, by name, rather than [CookieManager.removeAllCookies]:
-     * the same jar holds the Discord and Last.fm logins from their own in-app
+     * the same jar holds the Spotify/Discord logins from their own in-app
      * browsers, and signing out of YouTube Music is not a reason to sign out of
-     * those. There is no per-domain removal in the API, so each cookie is
-     * overwritten with an expired one of the same name.
+     * those. Every cookie is expired with `; Secure` and `; SameSite=None; Secure`
+     * variants across host-only, host-domain, and apex-domain scopes — Chromium
+     * silently rejects expiring `__Secure-*` and `__Host-*` cookies unless
+     * `; Secure` is set (and rejects `__Host-*` if any `Domain=` is present).
      */
     fun clearGoogleCookies() {
         // Best effort throughout. CookieManager needs a WebView provider, and
@@ -107,19 +109,39 @@ object BrowserSession {
         var cleared = 0
         GOOGLE_ORIGINS.forEach { origin ->
             val jar = manager.getCookie(origin) ?: return@forEach
-            val host = origin.substringAfter("://")
+            val host = origin.substringAfter("://").substringBefore('/')
+            val apex = when {
+                host == "google.com" || host.endsWith(".google.com") -> ".google.com"
+                host == "youtube.com" || host.endsWith(".youtube.com") -> ".youtube.com"
+                else -> null
+            }
             jar.split(';').forEach { entry ->
                 val name = entry.substringBefore('=').trim()
                 if (name.isEmpty()) return@forEach
-                // Both the host-only and the domain-wide form: a cookie set on
-                // `.google.com` is not removed by expiring it on the host, and
-                // which of the two a given cookie used is not recorded here.
                 val expired = "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0"
+                // Host-only forms (required for `__Host-*` and host-scoped `__Secure-*`)
+                manager.setCookie(origin, "$expired; Path=/; Secure")
+                manager.setCookie(origin, "$expired; Path=/; Secure; SameSite=None")
                 manager.setCookie(origin, "$expired; Path=/")
-                manager.setCookie(origin, "$expired; Path=/; Domain=$host")
-                manager.setCookie(origin, "$expired; Path=/; Domain=.$host")
+                // Host-domain forms
+                if (!name.startsWith("__Host-")) {
+                    manager.setCookie(origin, "$expired; Path=/; Domain=$host; Secure")
+                    manager.setCookie(origin, "$expired; Path=/; Domain=.$host; Secure")
+                    manager.setCookie(origin, "$expired; Path=/; Domain=.$host; Secure; SameSite=None")
+                    manager.setCookie(origin, "$expired; Path=/; Domain=$host")
+                    manager.setCookie(origin, "$expired; Path=/; Domain=.$host")
+                    if (apex != null) {
+                        manager.setCookie(origin, "$expired; Path=/; Domain=$apex; Secure")
+                        manager.setCookie(origin, "$expired; Path=/; Domain=$apex; Secure; SameSite=None")
+                        manager.setCookie(origin, "$expired; Path=/; Domain=$apex")
+                    }
+                }
+                // Sub-path forms Google Sign-In uses
+                manager.setCookie(origin, "$expired; Path=/accounts; Secure")
                 manager.setCookie(origin, "$expired; Path=/accounts")
+                manager.setCookie(origin, "$expired; Path=/ServiceLogin; Secure")
                 manager.setCookie(origin, "$expired; Path=/ServiceLogin")
+                manager.setCookie(origin, "$expired; Path=/v3/signin; Secure")
                 cleared++
             }
         }
@@ -131,11 +153,56 @@ object BrowserSession {
         Log.d("Ame", "cleared $cleared browser cookies for Google")
     }
 
+    /**
+     * Unconditionally resets the WebView cookie jar and web storage before
+     * [onReady] loads Google Sign-In, while preserving Spotify's `sp_dc` cookie.
+     *
+     * Targeted `setCookie` expiration alone is asynchronous and cannot see
+     * Chromium's partitioned (CHIPS) or non-root subpath Google cookies (such
+     * as `/v3/signin`), which caused "Add account" and post-logout sign-ins to
+     * silently auto-reuse the previous Google account. Waiting for
+     * [CookieManager.removeAllCookies]'s completion callback guarantees a
+     * completely clean Google sign-in every time, while all already-saved
+     * accounts remain safely stored in [AuthStore.sessions].
+     */
+    fun clearGoogleCookiesAndPrepare(onReady: () -> Unit) {
+        val manager = runCatching { CookieManager.getInstance() }.getOrElse {
+            onReady()
+            return
+        }
+        val savedSpdc = runCatching {
+            manager.getCookie("https://open.spotify.com")
+                ?.split(';')
+                ?.map { it.trim() }
+                ?.firstOrNull { it.startsWith("sp_dc=") }
+                ?.substringAfter('=')
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: com.abhishek.ame.music.data.settings.AppSettings.spotifySpdcToken.value
+            .takeIf { it.isNotBlank() }
+
+        runCatching { android.webkit.WebStorage.getInstance().deleteAllData() }
+        manager.removeAllCookies {
+            if (!savedSpdc.isNullOrBlank()) {
+                runCatching {
+                    manager.setCookie(
+                        "https://open.spotify.com",
+                        "sp_dc=$savedSpdc; Domain=.spotify.com; Path=/; Secure",
+                    )
+                }
+            }
+            runCatching { manager.flush() }
+            Log.d("Ame", "WebView cookie jar cleared cleanly for Google sign-in")
+            onReady()
+        }
+    }
+
     private val GOOGLE_ORIGINS = listOf(
         "https://music.youtube.com",
         "https://www.youtube.com",
         "https://youtube.com",
+        "https://accounts.youtube.com",
         "https://accounts.google.com",
+        "https://accounts.google.com/v3/signin",
         "https://www.google.com",
         "https://google.com",
     )

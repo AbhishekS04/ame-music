@@ -164,6 +164,25 @@ object Backup {
                 file.effectPresets?.let { EffectPresetStore.importCustomPresets(appCtx, it) }
             }
             SearchHistory.reload()
+            if (appCtx != null) {
+                runCatching {
+                    com.abhishek.ame.music.data.profile.ProfileStore.init(appCtx)
+                    val self = com.abhishek.ame.music.data.profile.ProfileStore.self.value
+                    if (self.isCloudLinked) {
+                        val restoredStats = ListeningStats.profileSnapshot()
+                        com.abhishek.ame.music.data.profile.ProfileCloudApi.syncSelfProfile(
+                            context = appCtx,
+                            displayName = self.customName.ifBlank { self.handle },
+                            bio = self.bio,
+                            accentColorHex = self.accentColorHex,
+                            avatarExternalUrl = self.cloudAvatarUrl,
+                            isPublic = self.isPublic,
+                            stats = restoredStats,
+                            force = true,
+                        )
+                    }
+                }
+            }
             Summary(
                 months = file.listening.size,
                 settings = file.settings.size + (file.glassSettings?.size ?: 0) + (file.effectSettings?.size ?: 0),

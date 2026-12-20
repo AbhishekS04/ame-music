@@ -222,6 +222,8 @@
     <string name="automix_mode_balanced_subtitle">2 iş parçacığı · hız, ısı ve pil arasında önerilen denge</string>
     <string name="automix_mode_performance">Performans</string>
     <string name="automix_mode_performance_subtitle">4 iş parçacığı · en hızlı analiz · daha yüksek ısı ve pil kullanımı</string>
+    <string name="pause_on_other_audio">Pause for other media</string>
+    <string name="pause_on_other_audio_subtitle">Pause automatically when another music source or video starts playing</string>
     <string name="skip_silence">Sessizliği atla</string>
     <string name="skip_silence_subtitle">Bir saniyeden uzun boşlukları kırp</string>
     <string name="skip_silence_float_subtitle">32 bit float çıkışta kullanılamaz</string>
@@ -1362,6 +1364,10 @@
     <string name="bit_perfect_status_unavailable">Bu parça için kullanılamıyor (%1$s)</string>
     <string name="glass_performance">Fastest</string>
     <string name="glass_performance_note">A tinted film, with nothing sampled from behind it. Costs about as much as drawing a rectangle.</string>
+    <string name="glass_frost">Frost Blur</string>
+    <string name="glass_frost_note">Smooth frosted blur without edge lens distortion. Looks clean while saving GPU work on mid-range phones.</string>
+    <string name="glass_full">Full Liquid</string>
+    <string name="glass_full_note">Signature Liquid Glass with blurred refraction, vibrant colour bleed and specular rim.</string>
     <string name="glass_balanced">Balanced</string>
     <string name="glass_balanced_note">Frost and refraction, at the strengths the app was designed against.</string>
     <string name="glass_quality">Quality</string>

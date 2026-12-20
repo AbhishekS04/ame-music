@@ -131,6 +131,11 @@ object StreamChoice {
         chosen.remove(videoId)
     }
 
+    /** Drops any remembered choice pointing at [url] (e.g. after googlevideo refused it with 403/404/410). */
+    fun forgetUrl(url: String) {
+        chosen.entries.removeIf { it.value.stream.url == url }
+    }
+
     /**
      * Releases every choice [drop] says no longer stands — a lowered quality
      * ceiling, which an addon pinned under the old one must not outlive.

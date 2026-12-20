@@ -296,6 +296,8 @@
     <string name="skip_silence">Skip silence</string>
     <string name="skip_silence_subtitle">Trim gaps longer than a second</string>
     <string name="skip_silence_float_subtitle">Unavailable on 32-bit float output</string>
+    <string name="pause_on_other_audio">Pause for other media</string>
+    <string name="pause_on_other_audio_subtitle">Pause automatically when another music source or video starts playing</string>
     <string name="smart_version_alignment">Smart audio alignment</string>
     <string name="smart_version_alignment_subtitle">Analyze audio waveforms to match the exact corresponding playback moment</string>
     <string name="music_first" translatable="false">Play audio first</string>
@@ -1220,8 +1222,12 @@
 
     <string name="card_songs_format">%1$s songs</string>
 
-    <string name="glass_performance">Fastest</string>
-    <string name="glass_performance_note">A tinted film, with nothing sampled from behind it. Costs about as much as drawing a rectangle.</string>
+    <string name="glass_performance">Translucent</string>
+    <string name="glass_performance_note">Frosted satin finish without live backdrop blur. Rich look, lightest on battery and older phones.</string>
+    <string name="glass_frost">Frost Blur</string>
+    <string name="glass_frost_note">Solid, dense frosted blur without edge lens distortion. Smooth and crisp everywhere.</string>
+    <string name="glass_full">Full Liquid</string>
+    <string name="glass_full_note">Signature Liquid Glass with blurred refraction, vibrant colour bleed and specular rim.</string>
     <string name="glass_balanced">Balanced</string>
     <string name="glass_balanced_note">Frost and refraction, at the strengths the app was designed against.</string>
     <string name="glass_quality">Quality</string>

@@ -473,20 +473,43 @@ object AudioDecoder {
         when (encoding) {
             AudioFormat.ENCODING_PCM_16BIT -> {
                 val shorts = view.asShortBuffer()
+                val totalShorts = frames * safeChannels
+                val tmp = ShortArray(totalShorts)
+                shorts.get(tmp)
                 val scale = invChannels / 32768f
-                for (index in 0 until frames) {
-                    var sum = 0
-                    for (c in 0 until safeChannels) sum += shorts.get()
-                    mono[index] = sum * scale
+                when (safeChannels) {
+                    2 -> {
+                        var s = 0
+                        for (index in 0 until frames) {
+                            mono[index] = (tmp[s].toInt() + tmp[s + 1].toInt()) * scale
+                            s += 2
+                        }
+                    }
+                    1 -> {
+                        for (index in 0 until frames) {
+                            mono[index] = tmp[index].toInt() * scale
+                        }
+                    }
+                    else -> {
+                        var s = 0
+                        for (index in 0 until frames) {
+                            var sum = 0
+                            for (c in 0 until safeChannels) sum += tmp[s++].toInt()
+                            mono[index] = sum * scale
+                        }
+                    }
                 }
             }
             AudioFormat.ENCODING_PCM_FLOAT -> {
                 val floats = view.asFloatBuffer()
+                val tmp = FloatArray(frames * safeChannels)
+                floats.get(tmp)
+                var s = 0
                 for (index in 0 until frames) {
                     var sum = 0f
                     for (c in 0 until safeChannels) {
-                        val s = floats.get()
-                        if (s.isFinite()) sum += s
+                        val v = tmp[s++]
+                        if (v.isFinite()) sum += v
                     }
                     mono[index] = (sum * invChannels).coerceIn(-1f, 1f)
                 }
@@ -559,26 +582,50 @@ object AudioDecoder {
         when (encoding) {
             AudioFormat.ENCODING_PCM_16BIT -> {
                 val shorts = view.asShortBuffer()
-                for (index in 0 until frames) {
-                    val l = shorts.get() / 32768f
-                    val r = if (safeChannels > 1) shorts.get() / 32768f else l
-                    for (c in 0 until extraChannels) shorts.get()
-                    leftChunk[index] = l
-                    rightChunk[index] = r
+                val tmp = ShortArray(frames * safeChannels)
+                shorts.get(tmp)
+                val inv = 1f / 32768f
+                when (safeChannels) {
+                    2 -> {
+                        var s = 0
+                        for (index in 0 until frames) {
+                            leftChunk[index] = tmp[s].toInt() * inv
+                            rightChunk[index] = tmp[s + 1].toInt() * inv
+                            s += 2
+                        }
+                    }
+                    1 -> {
+                        for (index in 0 until frames) {
+                            val v = tmp[index].toInt() * inv
+                            leftChunk[index] = v
+                            rightChunk[index] = v
+                        }
+                    }
+                    else -> {
+                        var s = 0
+                        for (index in 0 until frames) {
+                            leftChunk[index] = tmp[s].toInt() * inv
+                            rightChunk[index] = tmp[s + 1].toInt() * inv
+                            s += safeChannels
+                        }
+                    }
                 }
             }
             AudioFormat.ENCODING_PCM_FLOAT -> {
                 val floats = view.asFloatBuffer()
+                val tmp = FloatArray(frames * safeChannels)
+                floats.get(tmp)
+                var s = 0
                 for (index in 0 until frames) {
-                    val rawL = floats.get()
+                    val rawL = tmp[s]
                     val l = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
                     val r = if (safeChannels > 1) {
-                        val rawR = floats.get()
+                        val rawR = tmp[s + 1]
                         if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
                     } else {
                         l
                     }
-                    for (c in 0 until extraChannels) floats.get()
+                    s += safeChannels
                     leftChunk[index] = l
                     rightChunk[index] = r
                 }

@@ -203,10 +203,14 @@ class PoTokenWebView private constructor(
      */
     @JavascriptInterface
     fun onRunBotguardResult(botguardResponse: String) {
-        TrackLog.d(TAG, "botguardResponse: $botguardResponse")
+        TrackLog.d(TAG, "botguardResponse received (${botguardResponse.length} chars)")
+        val payload = org.json.JSONArray()
+            .put(REQUEST_KEY)
+            .put(botguardResponse)
+            .toString()
         makeBotguardServiceRequest(
             "https://www.youtube.com/api/jnn/v1/GenerateIT",
-            "[ \"$REQUEST_KEY\", \"$botguardResponse\" ]",
+            payload,
         ) { responseBody ->
             TrackLog.d(TAG, "GenerateIT response received")
             try {
@@ -262,10 +266,9 @@ class PoTokenWebView private constructor(
             // WebView from scratch.
             throw PoTokenException("PoToken WebView is dead/closed — instance must be recreated")
         }
-        // Continuations are keyed by a per-call unique key, not the raw identifier: concurrent
-        // calls for the same videoId (player + prefetch/download) would otherwise silently
-        // overwrite each other's continuation and orphan one caller into the timeout.
-        val requestKey = "$identifier#${requestCounter.incrementAndGet()}"
+        // Continuations are keyed strictly by an opaque numeric counter — never interpolate
+        // caller-controlled `identifier` into JS source.
+        val requestKey = requestCounter.incrementAndGet().toString()
         return try {
             withTimeout(GENERATE_TIMEOUT_MS) {
                 generatePoTokenInternal(identifier, requestKey)

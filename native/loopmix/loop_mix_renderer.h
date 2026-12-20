@@ -108,6 +108,8 @@ struct Deck {
   double releasedPositionOf(double seconds, double sampleRate) const;
   /** The region sample an unwrapped position reads, or -1 outside the region. */
   int64_t sampleAt(int64_t unwrapped) const;
+  /** Reads a stereo sample with a smooth equal-power micro-crossfade across loop wraps. */
+  void readSample(int64_t unwrapped, int64_t seamFrames, float& outL, float& outR) const;
   /** Heard position (unwrapped samples) at mix frame [t], before the run-on. */
   double knotHeard(double t) const;
   /** Input samples per output sample around mix frame [t]. */

@@ -43,8 +43,10 @@ import com.abhishek.ame.music.data.sources.TrackMatcher
 import com.abhishek.ame.music.playback.AudioCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -73,16 +75,23 @@ import java.util.Locale
 @UnstableApi
 class TrackAnalyzer(private val context: Context, private val cache: AudioCache) {
 
+    private fun effectiveInferenceThreads(): Int {
+        val mode = AppSettings.automixPerformanceMode.value
+        val cores = Runtime.getRuntime().availableProcessors()
+        return when (mode) {
+            AutomixPerformanceMode.EFFICIENT -> 1
+            AutomixPerformanceMode.BALANCED -> if (cores >= 6) 3 else 2
+            AutomixPerformanceMode.PERFORMANCE -> if (cores >= 8) 4 else minOf(4, maxOf(2, cores / 2))
+        }
+    }
+
     private val tracker = BeatTracker(
-        modelPath = {
-            java.io.File(context.filesDir, BeatTracker.RETIRED_MODEL_ASSET).delete()
-            unpackedAsset(BeatTracker.MODEL_ASSET)
-        },
-        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads },
+        modelPath = { AutomixEngineManager.modelPathOrNull(BeatTracker.MODEL_ASSET).orEmpty() },
+        inferenceThreads = ::effectiveInferenceThreads,
     )
     private val vocals = VocalTracker(
-        modelPath = { unpackedAsset(VocalTracker.MODEL_ASSET) },
-        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads },
+        modelPath = { AutomixEngineManager.modelPathOrNull(VocalTracker.MODEL_ASSET).orEmpty() },
+        inferenceThreads = ::effectiveInferenceThreads,
     )
 
     init {
@@ -92,50 +101,46 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         AnalysisLog.install { message, error -> Log.w(TAG, message, error) }
     }
 
-    /**
-     * A model's weights on disk, unpacked from assets the first time they are
-     * asked for.
-     *
-     * ONNX Runtime wants a file it can memory-map, and an asset inside the APK
-     * is not one. This used to live inside each tracker; it moved out when they
-     * became shared with the desktop build, which unpacks from the jar instead.
-     */
-    private val assetLock = Any()
+    /** Releases native ONNX sessions without shutting down the analyzer executor. */
+    fun releaseModels() {
+        synchronized(modelIdleLock) {
+            modelIdleReleaseJob?.cancel()
+            modelIdleReleaseJob = null
+        }
+        tracker.release()
+        vocals.release()
+    }
 
-    private fun unpackedAsset(name: String): String {
-        synchronized(assetLock) {
-            val dir = context.filesDir
-            val file = File(dir, name)
-            val expectedLength = runCatching {
-                context.assets.openFd(name).use { it.length }
-            }.getOrDefault(-1L)
-            val validOnDisk = file.exists() && file.length() > 0L &&
-                (expectedLength <= 0L || file.length() == expectedLength)
-            if (!validOnDisk) {
-                dir.mkdirs()
-                val tmp = File(dir, "$name.tmp")
-                try {
-                    context.assets.open(name).use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    check(tmp.length() > 0L && (expectedLength <= 0L || tmp.length() == expectedLength)) {
-                        "Unpacked asset $name size mismatch (${tmp.length()} vs $expectedLength)"
-                    }
-                    try {
-                        Files.move(
-                            tmp.toPath(),
-                            file.toPath(),
-                            StandardCopyOption.ATOMIC_MOVE,
-                            StandardCopyOption.REPLACE_EXISTING,
-                        )
-                    } catch (_: AtomicMoveNotSupportedException) {
-                        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                    }
-                } finally {
-                    tmp.delete()
+    private val modelIdleLock = Any()
+    private var modelIdleReleaseJob: Job? = null
+
+    private fun cancelScheduledModelRelease() {
+        synchronized(modelIdleLock) {
+            modelIdleReleaseJob?.cancel()
+            modelIdleReleaseJob = null
+        }
+    }
+
+    /**
+     * Keeps ONNX sessions warm across consecutive tracks (saving ~1.5–2.5s of
+     * graph re-compilation per song) while still freeing native RAM once
+     * analysis sits idle for [MODEL_IDLE_RELEASE_MS]. Turning AutoMix off or
+     * calling [release] still tears sessions down immediately.
+     */
+    private fun scheduleIdleModelRelease() {
+        if (released || !AppSettings.smartFadeEnabled.value) {
+            releaseModels()
+            return
+        }
+        synchronized(modelIdleLock) {
+            modelIdleReleaseJob?.cancel()
+            modelIdleReleaseJob = sourceResolutionScope.launch {
+                delay(MODEL_IDLE_RELEASE_MS)
+                if (running.isEmpty() || released || !AppSettings.smartFadeEnabled.value) {
+                    tracker.release()
+                    vocals.release()
                 }
             }
-            return file.absolutePath
         }
     }
 
@@ -157,7 +162,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     @Volatile private var released = false
 
     private val stopped: Boolean
-        get() = released || ListenTogether.state.value.inParty || Thread.currentThread().isInterrupted
+        get() = released || !AppSettings.smartFadeEnabled.value || ListenTogether.state.value.inParty || Thread.currentThread().isInterrupted
 
     /** The last thermal status the system reported; see [overheated]. */
     @Volatile private var thermalStatus = 0
@@ -252,6 +257,45 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     /** Tracks already looked for on disk this session; see [restoreOnce]. */
     private val restoreAttempted = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * Reuses a full head BeatThis grid computed during [analyzeHead] when
+     * whole-track [analyze] runs on the exact same rendition moments later,
+     * saving a duplicate BeatThis inference without affecting accuracy.
+     */
+    private class CachedHeadGrid(
+        val renditionKey: String,
+        val grid: BeatTracker.Grid,
+        val start: Double,
+        val seconds: Double,
+    )
+
+    private val cachedHeadGrids = ConcurrentHashMap<String, CachedHeadGrid>()
+
+    init {
+        // Strictly toggle-gated: releasing ONNX sessions immediately when
+        // AutoMix is turned off or the engine is removed guarantees zero
+        // resident model memory while idle, and re-installing invalidates
+        // Basic-DSP cached entries so the next track uses the neural engine.
+        sourceResolutionScope.launch {
+            AppSettings.smartFadeEnabled.collect { enabled ->
+                if (!enabled) releaseModels()
+            }
+        }
+        sourceResolutionScope.launch {
+            var lastRev = AutomixEngineManager.revision.value
+            AutomixEngineManager.revision.collect { rev ->
+                if (rev != lastRev) {
+                    lastRev = rev
+                    releaseModels()
+                    results.clear()
+                    provisional.clear()
+                    restoreAttempted.clear()
+                    cachedHeadGrids.clear()
+                }
+            }
+        }
+    }
 
     /** Results that survive the process, so a track is measured once and stays measured. */
     private val store = AnalysisStore { context.filesDir }
@@ -541,6 +585,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (!running.add(trackId)) return
 
         val submitted = submitTask {
+            cancelScheduledModelRelease()
             try {
                 // Always stay below UI (nice 0) and audio (nice -16/-19) so
                 // ONNX/FFTs never cause frame drops or audio buffer underruns.
@@ -643,13 +688,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 }
             } finally {
                 running.remove(trackId)
-                // The session holds the model's arena and a parsed ONNX graph in native heap for
-                // as long as it is open, which a backgrounded music player cannot justify between
-                // transitions. Released the moment nothing is in flight; reloading costs under a
-                // second against an analysis that already takes several.
-                if (running.isEmpty() || released) {
-                    tracker.release()
-                    vocals.release()
+                if (released || !AppSettings.smartFadeEnabled.value) {
+                    releaseModels()
+                } else if (running.isEmpty()) {
+                    scheduleIdleModelRelease()
                 }
             }
         }
@@ -865,6 +907,16 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (grid == null && entry == null) {
             Log.d(TAG, "Head pass for $trackId produced nothing usable")
             return null
+        }
+
+        if (grid != null && head.seconds >= REUSABLE_HEAD_SECONDS) {
+            if (cachedHeadGrids.size >= MAX_CACHED_HEAD_GRIDS) cachedHeadGrids.clear()
+            cachedHeadGrids[trackId] = CachedHeadGrid(
+                renditionKey = rendition.key,
+                grid = grid,
+                start = head.start,
+                seconds = head.seconds,
+            )
         }
 
         Log.d(
@@ -1260,29 +1312,59 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (structural.decodedShort) return WholeTrack(null, decodedShort = true)
         val features = structural.features ?: return WholeTrack(empty(trackId, effectiveDuration))
 
-        // Pass 2 (Phases 2 and 3, models): the Beat This! grid and the open-unmix vocal mask, over
-        // the opening and the ending only. A transition only ever reads the tail of the outgoing
-        // track and the head of the incoming one, and a track is both of those at different
-        // moments, so the middle is never decoded for this. Both models read the same decoded
-        // window, so its stereo buffer is paid for once. The spans match the loop mix's searches:
-        // its incoming loop is looked for in the first 45 s, its outgoing one in the last 60.
-        val span = modelWindowSeconds()
-        // Spans that the windows tile exactly, overlaps included: one window more
-        // here is a whole extra pass of both models.
-        val headEnd = minOf(effectiveDuration, HEAD_MODEL_WINDOWS * span - (HEAD_MODEL_WINDOWS - 1) * WINDOW_OVERLAP_SECONDS)
-        val tailStart = max(0.0, effectiveDuration - (TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * WINDOW_OVERLAP_SECONDS))
-        val regions = ArrayList<Region>()
-        for ((from, to) in modelWindows(headEnd, tailStart, effectiveDuration, span)) {
-            // Checked between windows: an abort leaves a window missing, which
-            // is indistinguishable from one the models found nothing in — and
-            // that would be published, and persisted, with the DSP estimate
-            // standing in. A result assembled out of a half-finished analysis
-            // is worse than none.
+        // Pass 2 (Phases 2 and 3, models): Beat This! grid and open-unmix vocal mask over
+        // the opening and the ending only — decoded in at most 2 stereo passes (head once,
+        // tail once sliced in memory into 2 overlapping windows) instead of 5 separate codec
+        // opens/seeks. Reuses the head beat grid if [analyzeHead] already computed it on this
+        // exact rendition.
+        val vocalSpan = modelWindowSeconds()
+        val headEnd = minOf(effectiveDuration, BeatTracker.WINDOW_SECONDS)
+        val tailSpan = TAIL_MODEL_WINDOWS * vocalSpan - (TAIL_MODEL_WINDOWS - 1) * WINDOW_OVERLAP_SECONDS
+        val tailStart = max(0.0, effectiveDuration - tailSpan)
+        val cachedHead = cachedHeadGrids.remove(trackId)
+            ?.takeIf { it.renditionKey == copy.key && it.seconds >= minOf(REUSABLE_HEAD_SECONDS, effectiveDuration - 1.0) }
+        val regions = ArrayList<Region>(3)
+        if (effectiveDuration <= tailSpan + 2.0) {
+            // Short track: one single stereo decode covers the entire track for both head & tail.
+            analyzeSpan(
+                openSource = openSource,
+                startSeconds = 0.0,
+                endSeconds = effectiveDuration,
+                windowSpan = vocalSpan,
+                features = features,
+                reusedGrid = null,
+                abort = abort,
+                into = regions,
+            )
+        } else {
             if (abort()) {
                 triedRenditions.remove(copy.key)
                 return WholeTrack(null)
             }
-            region(openSource, from, to, features, abort = abort)?.let(regions::add)
+            // Head: single decode of [0, headEnd] -> 1 Open-Unmix (0..22.2s) + 1 BeatThis (0..29.7s, or reused!).
+            analyzeHeadInWholeTrack(
+                openSource = openSource,
+                headEnd = headEnd,
+                features = features,
+                reusedHead = cachedHead,
+                abort = abort,
+            )?.let(regions::add)
+            if (abort()) {
+                triedRenditions.remove(copy.key)
+                return WholeTrack(null)
+            }
+            // Tail: single decode of [tailStart, effectiveDuration] sliced in memory into 2 overlapping
+            // windows so both Open-Unmix and BeatThis cover the full final ~43.5s cleanly.
+            analyzeSpan(
+                openSource = openSource,
+                startSeconds = tailStart,
+                endSeconds = effectiveDuration,
+                windowSpan = vocalSpan,
+                features = features,
+                reusedGrid = null,
+                abort = abort,
+                into = regions,
+            )
         }
         if (abort()) {
             triedRenditions.remove(copy.key)
@@ -1290,8 +1372,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
 
         val beats = seamBeats(regions)
-        val headSide = beatSide(beats, 0.0, headEnd)
-        val tailSide = beatSide(beats, tailStart, effectiveDuration)
+        val headSide = beatSide(regions, beats, 0.0, headEnd)
+        val tailSide = beatSide(regions, beats, tailStart, effectiveDuration)
         val headGrid = headSide?.toGrid()
         val tailGrid = tailSide?.toGrid()
 
@@ -1312,12 +1394,30 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 "windows=${regions.size} vocalWindows=${regions.count { it.vocalWindow != null }}",
         )
 
+        val resolvedContentEnd = features.contentEndTime.takeIf { it > 0 } ?: effectiveDuration
+        val mergedVocalMask = mergeMasks(features.energyCurve.size, regions.mapNotNull { it.vocalMask })
+            ?: features.vocalActivityMask.map(::heuristicVocalOnModelScale)
+        val collectedVocalWindows = regions.mapNotNull { it.vocalWindow }
+        val collectedLevelWindows = regions.mapNotNull { it.levelWindow }
+        val ending = assessEndingSalience(
+            duration = effectiveDuration,
+            contentEnd = resolvedContentEnd,
+            energyCurve = features.energyCurve,
+            vocalActivityMask = mergedVocalMask,
+            vocalWindows = collectedVocalWindows,
+            levelWindows = collectedLevelWindows,
+        )
+        Log.d(
+            TAG,
+            "ending $trackId: profile=${ending.profile} floor=${"%.1f".format(Locale.ROOT, ending.protectedTailEndTime)}s " +
+                "salience=${"%.2f".format(Locale.ROOT, ending.tailSalience)} contentEnd=${"%.1f".format(Locale.ROOT, resolvedContentEnd)}s",
+        )
         return WholeTrack(
                 TrackAnalysis(
                     status = TrackAnalysis.STATUS_READY,
                     trackId = trackId,
                     duration = effectiveDuration,
-                    contentEndTime = features.contentEndTime.takeIf { it > 0 } ?: effectiveDuration,
+                    contentEndTime = resolvedContentEnd,
                     bpm = leading?.bpm ?: features.bpm,
                 beatInterval = leading?.beatInterval ?: features.beatInterval,
                 beatConfidence = leading?.beatConfidence ?: features.beatConfidence,
@@ -1342,13 +1442,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // the heuristic rather than to nothing matters because the policy reads an
                 // absent mask and a neutral one identically — as "no evidence" — so a failed model
                 // pass would otherwise silently discard the estimate Phase 1 already had.
-                vocalActivityMask = mergeMasks(features.energyCurve.size, regions.mapNotNull { it.vocalMask })
-                    ?: features.vocalActivityMask.map(::heuristicVocalOnModelScale),
+                vocalActivityMask = mergedVocalMask,
                 vocalProbability = features.vocalProbability,
                 headBeats = headSide,
                 tailBeats = tailSide,
-                vocalWindows = regions.mapNotNull { it.vocalWindow },
-                levelWindows = regions.mapNotNull { it.levelWindow },
+                vocalWindows = collectedVocalWindows,
+                levelWindows = collectedLevelWindows,
+                protectedTailEndTime = ending.protectedTailEndTime,
+                tailSalience = ending.tailSalience,
+                endingProfile = ending.profile,
             ),
         )
     }
@@ -1416,14 +1518,138 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         return windows
     }
 
-    /** One beat list across the windows: at each overlap, the earlier window's beats before its midpoint, the later's after. */
+    /**
+     * Decodes `[0, headEnd]` stereo once: runs Open-Unmix over the opening vocal
+     * window and either reuses [reusedHead]'s already-computed BeatThis grid or
+     * runs BeatThis once over the full `[0, headEnd]` opening.
+     */
+    private fun analyzeHeadInWholeTrack(
+        openSource: () -> MediaDataSource?,
+        headEnd: Double,
+        features: TrackFeatures.Features,
+        reusedHead: CachedHeadGrid?,
+        abort: () -> Boolean,
+    ): Region? {
+        val decodeTo = if (reusedHead != null) {
+            minOf(headEnd, modelWindowSeconds() + 0.25)
+        } else {
+            headEnd
+        }
+        val stage = decodeAndExtractStereo(
+            openSource = openSource,
+            startSeconds = 0.0,
+            endSeconds = decodeTo,
+            needVocalsAndLevel = true,
+            deriveFeatures = false,
+            needBeatInput = reusedHead == null,
+            abort = abort,
+        ) ?: return null
+        if (abort()) return null
+        val grid = reusedHead?.grid ?: stage.forModel?.let { tracker.track(it, offsetSeconds = stage.actualStart) }
+        if (abort()) return null
+        return Region(
+            grid = grid,
+            vocalMask = stage.vocalValues?.let { vocalMask(it, features, stage.actualStart) },
+            seconds = max(stage.seconds, reusedHead?.seconds ?: 0.0),
+            features = null,
+            start = if (reusedHead != null) reusedHead.start else stage.actualStart,
+            vocalWindow = stage.vocalValues?.let { CurveWindow(stage.actualStart, VocalSpectrogram.frameRate, it) },
+            levelWindow = stage.levelWindow,
+        )
+    }
+
+    /**
+     * Decodes `[startSeconds, endSeconds]` stereo in ONE codec pass, then slices
+     * it in-memory into overlapping [windowSpan]-second windows so neither
+     * MediaExtractor nor MediaCodec is opened multiple times for the tail.
+     */
+    private fun analyzeSpan(
+        openSource: () -> MediaDataSource?,
+        startSeconds: Double,
+        endSeconds: Double,
+        windowSpan: Double,
+        features: TrackFeatures.Features,
+        reusedGrid: BeatTracker.Grid?,
+        abort: () -> Boolean,
+        into: MutableList<Region>,
+    ) {
+        val decoded = openSource()?.use { AudioDecoder.decodeRegionStereo(it, startSeconds, endSeconds, abort) }
+            ?: run {
+                if (!abort()) Log.d(TAG, "Span [$startSeconds, $endSeconds) would not open")
+                return
+            }
+        if (abort()) return
+        val (stereo, actualStart) = decoded
+        val totalFrames = minOf(stereo.left.size, stereo.right.size)
+        val rate = stereo.sampleRate
+        if (rate <= 0.0 || totalFrames < rate) {
+            Log.d(TAG, "Span [$startSeconds, $endSeconds) decoded $totalFrames frames; too few")
+            return
+        }
+        val totalSeconds = totalFrames / rate
+        val subRanges = ArrayList<Pair<Int, Int>>(2)
+        if (totalSeconds <= windowSpan + 0.25) {
+            subRanges += 0 to totalFrames
+        } else {
+            val count = ceil((totalSeconds - WINDOW_OVERLAP_SECONDS) / (windowSpan - WINDOW_OVERLAP_SECONDS) - 1e-6)
+                .toInt().coerceAtLeast(2)
+            val strideSec = (totalSeconds - windowSpan) / (count - 1)
+            for (idx in 0 until count) {
+                val sSec = idx * strideSec
+                val eSec = minOf(totalSeconds, sSec + windowSpan)
+                val sFrame = (sSec * rate).toInt().coerceIn(0, totalFrames - 1)
+                val eFrame = (eSec * rate).toInt().coerceIn(sFrame + 1, totalFrames)
+                if (eFrame - sFrame >= rate) {
+                    subRanges += sFrame to eFrame
+                }
+            }
+        }
+
+        for ((sFrame, eFrame) in subRanges) {
+            if (abort()) return
+            val sliceStart = actualStart + sFrame / rate
+            val sliceFrames = eFrame - sFrame
+            val sliceSeconds = sliceFrames / rate
+            val subStereo = if (sFrame == 0 && eFrame == totalFrames) {
+                stereo
+            } else {
+                AudioDecoder.StereoPcm(
+                    left = stereo.left.copyOfRange(sFrame, eFrame),
+                    right = stereo.right.copyOfRange(sFrame, eFrame),
+                    sampleRate = rate,
+                )
+            }
+            val levelWin = levelCurve(subStereo, sliceStart, sliceFrames)
+            val vocalVals = if (!abort()) vocalValues(subStereo, sliceFrames) else null
+            if (abort()) return
+            val forModel = if (reusedGrid == null) {
+                regionInputs(subStereo, sliceFrames, sliceSeconds, deriveFeatures = false).forModel
+            } else {
+                null
+            }
+            if (abort()) return
+            val grid = reusedGrid ?: forModel?.let { tracker.track(it, offsetSeconds = sliceStart) }
+            if (abort()) return
+            into += Region(
+                grid = grid,
+                vocalMask = vocalVals?.let { vocalMask(it, features, sliceStart) },
+                seconds = sliceSeconds,
+                features = null,
+                start = sliceStart,
+                vocalWindow = vocalVals?.let { CurveWindow(sliceStart, VocalSpectrogram.frameRate, it) },
+                levelWindow = levelWin,
+            )
+        }
+    }
+
+    /** One beat list across the windows: at each overlap, the earlier window's beats before its midpoint, the later's after, deduplicated at seams. */
     private class Beats(val beats: List<Double>, val downbeats: List<Double>, val confidence: Double)
 
     private fun seamBeats(regions: List<Region>): Beats {
         val graded = regions.filter { it.grid != null }.sortedBy { it.start }
         if (graded.isEmpty()) return Beats(emptyList(), emptyList(), 0.0)
-        val beats = ArrayList<Double>()
-        val downbeats = ArrayList<Double>()
+        val rawBeats = ArrayList<Double>()
+        val rawDownbeats = ArrayList<Double>()
         var weighted = 0.0
         var count = 0
         for ((index, region) in graded.withIndex()) {
@@ -1435,24 +1661,79 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             val until = next?.let { (region.start + region.seconds + it.start) / 2 }
                 ?.takeIf { it < region.start + region.seconds } ?: Double.POSITIVE_INFINITY
             val kept = grid.beats.filter { it >= from && it < until }
-            beats += kept
-            downbeats += grid.downbeats.filter { it >= from && it < until }
+            rawBeats += kept
+            rawDownbeats += grid.downbeats.filter { it >= from && it < until }
             weighted += grid.beatConfidence * kept.size
             count += kept.size
         }
-        return Beats(beats.sorted(), downbeats.sorted(), if (count > 0) weighted / count else 0.0)
+        val sortedBeats = rawBeats.sorted()
+        val roughBpm = BeatTracker.tempoFromBeats(sortedBeats)
+        val minBeatGap = if (roughBpm > 0.0) (60.0 / roughBpm) * 0.45 else 0.16
+        val cleanBeats = deduplicateCloseTimes(sortedBeats, minBeatGap)
+        val cleanDownbeats = deduplicateCloseTimes(rawDownbeats.sorted(), minBeatGap)
+            .map { db -> cleanBeats.minByOrNull { abs(it - db) } ?: db }
+            .distinct()
+            .sorted()
+        return Beats(cleanBeats, cleanDownbeats, if (count > 0) weighted / count else 0.0)
     }
 
-    /** The model's grid over [from]..[to], or null where it found too few beats there. */
-    private fun beatSide(all: Beats, from: Double, to: Double): BeatSide? {
+    private fun deduplicateCloseTimes(sorted: List<Double>, minGap: Double): List<Double> {
+        if (sorted.size < 2) return sorted
+        val out = ArrayList<Double>(sorted.size)
+        var i = 0
+        while (i < sorted.size) {
+            var sum = sorted[i]
+            var n = 1
+            while (i + 1 < sorted.size && sorted[i + 1] - sorted[i] < minGap) {
+                i++
+                sum += sorted[i]
+                n++
+            }
+            out += sum / n
+            i++
+        }
+        return out
+    }
+
+    /**
+     * The model's grid over [from]..[to], or null where it found too few beats there.
+     *
+     * Computes confidence independently for this side from the regions covering
+     * `[from, to]` and this side's own beat spacing regularity, so a tight intro
+     * never inflates the confidence of a rubato/beatless outro (or vice versa).
+     */
+    private fun beatSide(regions: List<Region>, all: Beats, from: Double, to: Double): BeatSide? {
         val beats = all.beats.filter { it >= from && it <= to }
         val bpm = BeatTracker.tempoFromBeats(beats)
         if (bpm <= 0) return null
+        val interval = 60.0 / bpm
+        val gaps = beats.zipWithNext { a, b -> b - a }.filter { it.isFinite() && it > 0.0 }
+        val localRegularity = if (gaps.isNotEmpty()) {
+            gaps.count { abs(it - interval) <= interval * 0.12 }.toDouble() / gaps.size
+        } else {
+            0.0
+        }
+        var regionWeighted = 0.0
+        var regionCount = 0
+        for (region in regions) {
+            val grid = region.grid ?: continue
+            val regionEnd = region.start + region.seconds
+            if (regionEnd < from || region.start > to) continue
+            val inside = grid.beats.count { it >= from && it <= to }
+            if (inside > 0) {
+                regionWeighted += grid.beatConfidence * inside
+                regionCount += inside
+            }
+        }
+        val regionConf = if (regionCount > 0) regionWeighted / regionCount else all.confidence
+        // Blend the model's own logit+regularity confidence with this side's
+        // post-seam regularity so seam artifacts or drift can't stay hidden.
+        val sideConfidence = minOf(0.95, regionConf * (0.45 + 0.55 * localRegularity)).coerceIn(0.0, 0.95)
         return BeatSide(
             beats = beats,
             downbeats = all.downbeats.filter { it >= from && it <= to },
             bpm = bpm,
-            confidence = all.confidence,
+            confidence = sideConfidence,
         )
     }
 
@@ -1486,6 +1767,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         endSeconds: Double,
         needVocalsAndLevel: Boolean,
         deriveFeatures: Boolean,
+        needBeatInput: Boolean = true,
         abort: () -> Boolean,
     ): DecodedRegionStage? {
         val decoded = openSource()?.use { AudioDecoder.decodeRegionStereo(it, startSeconds, endSeconds, abort) }
@@ -1505,7 +1787,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val levelWindow = if (needVocalsAndLevel) levelCurve(stereo, actualStart, frameCount) else null
         val vocalValues = if (needVocalsAndLevel && !abort()) vocalValues(stereo, frameCount) else null
         if (abort()) return null
-        val inputs = regionInputs(stereo, frameCount, seconds, deriveFeatures)
+        val inputs = if (needBeatInput || deriveFeatures) {
+            regionInputs(stereo, frameCount, seconds, deriveFeatures)
+        } else {
+            RegionInputs(null, null)
+        }
         return DecodedRegionStage(
             actualStart = actualStart,
             seconds = seconds,
@@ -1813,8 +2099,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         discarded.clear()
         activeTrack0 = null
         activeTrack1 = null
-        tracker.release()
-        vocals.release()
+        cachedHeadGrids.clear()
+        releaseModels()
     }
 
     private companion object {
@@ -1827,9 +2113,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
          */
         const val NEUTRAL_VOCAL = 0.2
 
-        /** Model windows over the opening (~45 s) and the ending (~68 s); see [modelWindowSeconds]. */
-        const val HEAD_MODEL_WINDOWS = 2
-        const val TAIL_MODEL_WINDOWS = 3
+        /** Model windows over the ending (~43.5 s); head runs in a single 29.7s Beat + 22.2s Vocal pass. */
+        const val TAIL_MODEL_WINDOWS = 2
+
+        /** Minimum head decode duration required before reusing its BeatThis grid in whole-track analysis. */
+        const val REUSABLE_HEAD_SECONDS = 24.0
+        const val MAX_CACHED_HEAD_GRIDS = 8
+
+        /** Keep ONNX sessions warm across consecutive tracks, then release native RAM after idle. */
+        const val MODEL_IDLE_RELEASE_MS = 45_000L
 
         /** Overlap between neighbouring model windows, so a beat on a seam is seen from both sides. */
         const val WINDOW_OVERLAP_SECONDS = 1.0

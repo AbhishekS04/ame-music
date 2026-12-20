@@ -7,6 +7,9 @@ import com.abhishek.ame.music.data.model.Song
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -14,6 +17,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -56,7 +60,13 @@ import java.util.Locale
  */
 object ListeningStats {
 
+    private lateinit var baseDirectory: File
+    @Volatile
     private lateinit var directory: File
+
+    private val _scopeRevision = MutableStateFlow(0L)
+    /** Incremented whenever the active listening-stats account scope changes. */
+    val scopeRevision: StateFlow<Long> = _scopeRevision.asStateFlow()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -107,8 +117,11 @@ object ListeningStats {
         val summary: ReplaySummary,
     )
 
-    fun init(context: Context) {
-        directory = File(context.filesDir, DIRECTORY)
+    fun init(context: Context, initialScopeKey: String? = null) {
+        baseDirectory = File(context.filesDir, DIRECTORY)
+        synchronized(lock) {
+            directory = resolveScopeDirectoryLocked(initialScopeKey)
+        }
         // Opening a month means reading and parsing it, and the first thing to
         // ask for one is the playback sampler — on the main thread, a few
         // seconds into the first track. Done here instead, it has happened long
@@ -116,7 +129,79 @@ object ListeningStats {
         writer.launch { synchronized(lock) { bucketFor(YearMonth.now()) } }
     }
 
-    private val ready: Boolean get() = this::directory.isInitialized
+    /**
+     * Switches listening stats storage to [scopeKey] (one isolated folder per
+     * signed-in Google account/channel, or a separate guest folder when null).
+     * Any pending data for the previous account is flushed to its own folder
+     * before switching so accounts never mix.
+     */
+    fun setActiveScope(scopeKey: String?) {
+        if (!ready) return
+        var pendingFlush: Triple<File, String, StoredBucket>? = null
+        val changed = synchronized(lock) {
+            val nextDir = resolveScopeDirectoryLocked(scopeKey)
+            if (nextDir == directory) return@synchronized false
+            if (dirty && open != null) {
+                pendingFlush = Triple(directory, open!!.key, open!!.snapshot())
+                dirty = false
+            }
+            directory = nextDir
+            open = null
+            cached = null
+            cachedProfile = null
+            version++
+            true
+        }
+        pendingFlush?.let { (oldDir, key, snapshot) ->
+            writer.launch { write(oldDir, key, snapshot) }
+        }
+        if (changed) {
+            _scopeRevision.value += 1L
+            writer.launch { synchronized(lock) { bucketFor(YearMonth.now()) } }
+        }
+    }
+
+    private fun resolveScopeDirectoryLocked(scopeKey: String?): File {
+        if (scopeKey.isNullOrBlank()) {
+            return File(baseDirectory, "guest")
+        }
+        val accountsRoot = File(baseDirectory, "accounts")
+        val target = File(accountsRoot, scopeDirName(scopeKey))
+        // One-time migration: preserve legacy device-wide YYYY-MM.json buckets
+        // under the first signed-in account so existing listening history/time
+        // is never lost when upgrading to per-account stats.
+        val legacyFiles = baseDirectory.listFiles()?.filter { file ->
+            file.isFile && file.name.endsWith(".json") &&
+                runCatching { YearMonth.parse(file.name.removeSuffix(".json")) }.isSuccess
+        }.orEmpty()
+        val hasExistingAccountBuckets = accountsRoot.listFiles()?.any { sub ->
+            sub.isDirectory && sub.listFiles()?.any { it.name.endsWith(".json") } == true
+        } == true
+        if (legacyFiles.isNotEmpty() && !hasExistingAccountBuckets) {
+            target.mkdirs()
+            legacyFiles.forEach { file ->
+                val dest = File(target, file.name)
+                if (!dest.exists()) {
+                    if (!file.renameTo(dest)) {
+                        runCatching {
+                            file.copyTo(dest, overwrite = false)
+                            file.delete()
+                        }
+                    }
+                }
+            }
+        }
+        return target
+    }
+
+    private fun scopeDirName(scopeKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(scopeKey.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return digest.take(24)
+    }
+
+    private val ready: Boolean get() = this::directory.isInitialized && this::baseDirectory.isInitialized
 
     // ── Writing ─────────────────────────────────────────────────────────────
 
@@ -245,22 +330,22 @@ object ListeningStats {
      * than re-serialising a month every time a track ticks over.
      */
     fun flush() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) } }
+        pending()?.let { (targetDir, key, snapshot) -> writer.launch { write(targetDir, key, snapshot) } }
     }
 
     /** As [flush], for a caller that is about to read back what it wrote. */
     private suspend fun flushAndAwait() {
-        pending()?.let { (key, snapshot) -> writer.launch { write(key, snapshot) }.join() }
+        pending()?.let { (targetDir, key, snapshot) -> writer.launch { write(targetDir, key, snapshot) }.join() }
     }
 
     /** The open month as bytes-to-be, or null when nothing has changed. */
-    private fun pending(): Pair<String, StoredBucket>? {
+    private fun pending(): Triple<File, String, StoredBucket>? {
         if (!ready) return null
         return synchronized(lock) {
             if (!dirty) return null
             val bucket = open ?: return null
             dirty = false
-            bucket.key to bucket.snapshot()
+            Triple(directory, bucket.key, bucket.snapshot())
         }
     }
 
@@ -276,11 +361,11 @@ object ListeningStats {
      * Written aside and renamed, so a kill mid-write leaves the previous
      * month rather than a truncated one.
      */
-    private suspend fun write(key: String, snapshot: StoredBucket) = writeLock.withLock {
+    private suspend fun write(targetDir: File, key: String, snapshot: StoredBucket) = writeLock.withLock {
         runCatching {
-            directory.mkdirs()
-            val file = File(directory, "$key.json")
-            val temporary = File(directory, "$key.json.tmp")
+            targetDir.mkdirs()
+            val file = File(targetDir, "$key.json")
+            val temporary = File(targetDir, "$key.json.tmp")
             temporary.writeText(json.encodeToString(StoredBucket.serializer(), snapshot))
             if (!temporary.renameTo(file)) {
                 // renameTo will not replace on some filesystems; the delete is
@@ -294,17 +379,18 @@ object ListeningStats {
     /** The bucket for [month], loading or creating it and retiring the last one. */
     private fun bucketFor(month: YearMonth): OpenBucket {
         val key = month.toString()
+        val currentDir = directory
         open?.takeIf { it.key == key }?.let { return it }
         // The month rolled over mid-session. Whatever the last one still held
         // has to reach disk before it is dropped on the floor.
         open?.let { previous ->
             val stale = previous.snapshot()
-            writer.launch { write(previous.key, stale) }
+            writer.launch { write(currentDir, previous.key, stale) }
         }
-        val loaded = read(key) ?: StoredBucket(month = key)
+        val loaded = read(key, currentDir) ?: StoredBucket(month = key)
         return OpenBucket.of(key, loaded).also {
             open = it
-            prune()
+            prune(currentDir)
         }
     }
 
@@ -352,18 +438,133 @@ object ListeningStats {
         }
     }
 
+    /** The cached profile snapshot for [today]. */
+    private var cachedProfile: CachedProfile? = null
+
+    private class CachedProfile(
+        val version: Long,
+        val day: LocalDate,
+        val snapshot: ProfileListeningSnapshot,
+    )
+
+    /**
+     * Compact listening activity summary for the Profile page: lifetime totals,
+     * listener level, active days, consecutive streak, top artist, and the
+     * Monday–Sunday weekly breakdown.
+     */
+    suspend fun profileSnapshot(): ProfileListeningSnapshot = withContext(Dispatchers.IO) {
+        if (!ready) return@withContext ProfileListeningSnapshot.empty()
+        flushAndAwait()
+        val today = LocalDate.now()
+        cachedProfile?.takeIf { it.version == version && it.day == today }?.let { return@withContext it.snapshot }
+
+        var totalMs = 0L
+        var totalPlays = 0
+        val dayTotalsMs = HashMap<LocalDate, Long>()
+        val artistMs = HashMap<String, Long>()
+
+        months().forEach { month ->
+            val bucket = read(month.toString()) ?: return@forEach
+            bucket.tracks.forEach { entry ->
+                totalMs += entry.ms
+                totalPlays += entry.plays
+            }
+            bucket.artists.forEach { entry ->
+                val name = primaryArtist(entry.name) ?: entry.name
+                if (name.isNotBlank()) {
+                    artistMs[name] = (artistMs[name] ?: 0L) + entry.ms
+                }
+            }
+            bucket.days.forEach { (dayOfMonth, ms) ->
+                if (ms > 0L) {
+                    val date = runCatching { month.atDay(dayOfMonth) }.getOrNull() ?: return@forEach
+                    dayTotalsMs[date] = (dayTotalsMs[date] ?: 0L) + ms
+                }
+            }
+        }
+
+        val activeDates = dayTotalsMs.filterValues { it > 0L }.keys
+        var streak = 0
+        var cursor = if (today in activeDates) today else today.minusDays(1)
+        while (cursor in activeDates) {
+            streak++
+            cursor = cursor.minusDays(1)
+        }
+
+        // ISO Monday (1) .. Sunday (7) for the 7-day strip
+        val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        val weekDays = (0L..6L).map { offset ->
+            val date = monday.plusDays(offset)
+            val secs = ((dayTotalsMs[date] ?: 0L) / 1000L).toInt()
+            ProfileDayActivity(
+                date = date,
+                dayOfMonth = date.dayOfMonth,
+                seconds = secs,
+                isToday = date == today,
+            )
+        }
+
+        // Full-history Sunday..Saturday scrollable heatmap grid ending on the current week's Saturday
+        // (at least 20 weeks so it scrolls smoothly, expanding automatically for multi-year listeners).
+        val daysSinceSunday = today.dayOfWeek.value % 7 // Sun->0, Mon->1, ..., Sat->6
+        val currentSunday = today.minusDays(daysSinceSunday.toLong())
+        val minStartSunday = currentSunday.minusWeeks((ProfileListeningSnapshot.HEATMAP_WEEKS - 1).toLong())
+        val earliestActive = activeDates.minOrNull()
+        val earliestSunday = earliestActive?.let { d ->
+            d.minusDays((d.dayOfWeek.value % 7).toLong())
+        }
+        val heatmapStartSunday = if (earliestSunday != null && earliestSunday.isBefore(minStartSunday)) {
+            earliestSunday
+        } else {
+            minStartSunday
+        }
+        val totalWeeks = (java.time.temporal.ChronoUnit.WEEKS.between(heatmapStartSunday, currentSunday).toInt() + 1)
+            .coerceAtLeast(ProfileListeningSnapshot.HEATMAP_WEEKS)
+        val totalHeatmapCells = totalWeeks * 7
+        val heatmapDays = (0 until totalHeatmapCells).map { idx ->
+            val date = heatmapStartSunday.plusDays(idx.toLong())
+            val secs = ((dayTotalsMs[date] ?: 0L) / 1000L).toInt()
+            ProfileDayActivity(
+                date = date,
+                dayOfMonth = date.dayOfMonth,
+                seconds = secs,
+                isToday = date == today,
+            )
+        }
+
+        val totalMinutes = totalMs / 60_000L
+        val level = (1 + (totalMinutes / 120L)).toInt().coerceIn(1, MAX_LEVEL)
+        val topArtist = artistMs.maxByOrNull { it.value }?.key
+        val snapshot = ProfileListeningSnapshot(
+            totalPlays = totalPlays,
+            totalMinutes = totalMinutes,
+            activeDays = activeDates.size,
+            currentStreakDays = streak,
+            level = level,
+            weekDays = weekDays,
+            heatmapDays = heatmapDays,
+            topArtist = topArtist,
+        )
+        cachedProfile = CachedProfile(version, today, snapshot)
+        snapshot
+    }
+
     /** Every month with a file, oldest first. */
     fun months(): List<YearMonth> {
         if (!ready) return emptyList()
-        val files = directory.listFiles() ?: return emptyList()
+        return monthsIn(directory)
+    }
+
+    private fun monthsIn(targetDir: File): List<YearMonth> {
+        val files = targetDir.listFiles() ?: return emptyList()
         return files.mapNotNull { file ->
             file.name.removeSuffix(".json").takeIf { it != file.name }
                 ?.let { runCatching { YearMonth.parse(it) }.getOrNull() }
         }.sorted()
     }
 
-    private fun read(key: String): StoredBucket? {
-        val file = File(directory, "$key.json")
+    private fun read(key: String, targetDir: File = directory): StoredBucket? {
+        val file = File(targetDir, "$key.json")
         if (!file.exists()) return null
         return runCatching { json.decodeFromString(StoredBucket.serializer(), file.readText()) }
             .onFailure { Log.w(TAG, "Discarding unreadable listening bucket $key", it) }
@@ -380,11 +581,11 @@ object ListeningStats {
      * passing is the first thing out of a full bucket, and it was never going to
      * appear on any page this data exists to draw.
      */
-    private fun prune() {
-        val existing = months()
+    private fun prune(targetDir: File = directory) {
+        val existing = monthsIn(targetDir)
         if (existing.size > KEEP_MONTHS) {
             existing.take(existing.size - KEEP_MONTHS).forEach {
-                File(directory, "$it.json").delete()
+                File(targetDir, "$it.json").delete()
             }
         }
         val bucket = open ?: return
@@ -452,6 +653,7 @@ object ListeningStats {
             directory.mkdirs()
             version++
             cached = null
+            cachedProfile = null
             buckets.forEach { bucket ->
                 val key = runCatching { YearMonth.parse(bucket.month).toString() }.getOrNull()
                     ?: return@forEach
@@ -461,6 +663,212 @@ object ListeningStats {
                 }.onFailure { Log.w(TAG, "Could not import bucket $key", it) }
             }
         }
+        _scopeRevision.value += 1
+    }
+
+    /**
+     * Dev-only ADB helper to seed local listening stats on the developer's own
+     * device to Level 500 (God tier) with requested top 5 tracks while preserving
+     * existing listening history. Strictly no-op in non-dev flavors.
+     */
+    suspend fun devSeedGodStats(): ProfileListeningSnapshot = withContext(Dispatchers.IO) {
+        if (!BuildConfig.DEBUG || BuildConfig.FLAVOR != "dev" || !ready) return@withContext profileSnapshot()
+        flushAndAwait()
+
+        data class SeedTrack(
+            val fallbackId: String,
+            val title: String,
+            val artist: String,
+            val matchTokens: List<String>,
+            val targetPlays: Int,
+            val targetMinutes: Long,
+        )
+
+        val seeds = listOf(
+            SeedTrack(
+                fallbackId = "_e2zsZGYQ_g",
+                title = "The End Of The World (From \"Avengers: Doomsday\")",
+                artist = "SIENNA SPIRO",
+                matchTokens = listOf("end of the world", "sienna spiro"),
+                targetPlays = 4_420,
+                targetMinutes = 17_200L,
+            ),
+            SeedTrack(
+                fallbackId = "gSJeHDlhYls",
+                title = "ALL CAPS",
+                artist = "Madvillain",
+                matchTokens = listOf("all caps", "mf doom", "madvillain"),
+                targetPlays = 3_460,
+                targetMinutes = 12_800L,
+            ),
+            SeedTrack(
+                fallbackId = "kVtfXd_WdkA",
+                title = "Recházame",
+                artist = "Prince Royce",
+                matchTokens = listOf("rechazame", "recházame", "prince royce"),
+                targetPlays = 2_720,
+                targetMinutes = 10_600L,
+            ),
+            SeedTrack(
+                fallbackId = "e_Wacj3fiE0",
+                title = "Circe",
+                artist = "Zak Azoury",
+                matchTokens = listOf("circe", "zak azoury"),
+                targetPlays = 2_280,
+                targetMinutes = 8_900L,
+            ),
+            SeedTrack(
+                fallbackId = "QbU2uXb9uCc",
+                title = "we fell in love in october",
+                artist = "girl in red",
+                matchTokens = listOf("fell in love in october", "girl in red"),
+                targetPlays = 1_960,
+                targetMinutes = 7_560L,
+            ),
+        )
+
+        synchronized(lock) {
+            open = null
+            dirty = false
+            val today = LocalDate.now()
+            val allExisting = months().mapNotNull { read(it.toString()) }
+                .associateByTo(LinkedHashMap()) { it.month }
+
+            val existingTracks = allExisting.values.flatMap { it.tracks }
+            val resolvedSeeds = seeds.map { s ->
+                val matched = existingTracks.firstOrNull { t ->
+                    val hay = "${t.title} ${t.artist}".lowercase(Locale.ROOT)
+                    s.matchTokens.any { it in hay }
+                }
+                Triple(s, matched?.id ?: s.fallbackId, matched)
+            }
+            val seedIds = resolvedSeeds.mapTo(HashSet()) { it.second }
+            val seedArtistKeys = resolvedSeeds.mapTo(HashSet()) { (s, _, m) ->
+                (m?.artist?.takeIf { it.isNotBlank() } ?: s.artist).lowercase(Locale.ROOT)
+            }
+
+            // IDEMPOTENT: strip any previous seed contributions for those 5 tracks/artists first
+            // so running the seed again NEVER stacks 2x/3x minutes (fixes 185,188 inflation).
+            val cleanedBuckets = LinkedHashMap<String, StoredBucket>()
+            var baseNonSeedMs = 0L
+            allExisting.forEach { (monthKey, b) ->
+                val keptTracks = b.tracks.filterNot { it.id in seedIds }
+                val keptArtists = b.artists.filterNot { it.name.lowercase(Locale.ROOT) in seedArtistKeys }
+                baseNonSeedMs += keptTracks.sumOf { it.ms }
+                cleanedBuckets[monthKey] = b.copy(
+                    tracks = keptTracks,
+                    artists = keptArtists,
+                )
+            }
+
+            // Target clean total lifetime = ~60,060 min (Level 500 = God, ~1,001 hrs)
+            val targetTotalMin = 60_060L
+            val baseMin = baseNonSeedMs / 60_000L
+            val neededSeedMin = (targetTotalMin - baseMin).coerceAtLeast(52_000L)
+            val rawSeedSum = seeds.sumOf { it.targetMinutes }.toDouble()
+            val minScale = neededSeedMin.toDouble() / rawSeedSum
+
+            // Spread naturally across the past 6 months with genuinely organic, varied daily minutes
+            // (mix of chill <15m, regular 20-40m, heavy 50-85m, and peak 95-145m days — never uniform!)
+            val weights = doubleArrayOf(0.22, 0.20, 0.18, 0.16, 0.13, 0.11)
+            val nowMs = System.currentTimeMillis()
+            val rng = java.util.Random(20261220L)
+            for (mIdx in 0 until weights.size) {
+                val ym = YearMonth.from(today).minusMonths(mIdx.toLong())
+                val key = ym.toString()
+                val base = cleanedBuckets[key] ?: StoredBucket(month = key)
+                val trackMap = LinkedHashMap<String, TrackEntry>()
+                base.tracks.forEach { trackMap[it.id] = it.copy(days = it.days.toMutableMap()) }
+                val artistMap = LinkedHashMap<String, NameEntry>()
+                base.artists.forEach { artistMap[it.name.lowercase(Locale.ROOT)] = it.copy(days = it.days.toMutableMap()) }
+                val dayMap = LinkedHashMap<Int, Long>()
+                val hourArr = MutableList(24) { 0L }
+
+                val w = weights[mIdx]
+                val maxDay = if (mIdx == 0) today.dayOfMonth else ym.lengthOfMonth()
+
+                resolvedSeeds.forEach { (seed, vid, existing) ->
+                    val scaledPlays = (seed.targetPlays * minScale * w).toInt().coerceAtLeast(1)
+                    val scaledMs = (seed.targetMinutes * minScale * 60_000.0 * w).toLong().coerceAtLeast(60_000L)
+                    val artUrl = existing?.art ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+                    val title = existing?.title?.takeIf { it.isNotBlank() } ?: seed.title
+                    val artist = existing?.artist?.takeIf { it.isNotBlank() } ?: seed.artist
+
+                    trackMap[vid] = TrackEntry(
+                        id = vid,
+                        title = title,
+                        artist = artist,
+                        album = existing?.album,
+                        albumId = existing?.albumId,
+                        artistId = existing?.artistId,
+                        art = artUrl,
+                        ms = scaledMs,
+                        plays = scaledPlays,
+                        last = nowMs,
+                    )
+
+                    val aKey = artist.lowercase(Locale.ROOT)
+                    val curArtist = artistMap[aKey]
+                    if (curArtist != null) {
+                        curArtist.ms += scaledMs
+                        curArtist.plays += scaledPlays
+                    } else {
+                        artistMap[aKey] = NameEntry(
+                            key = aKey,
+                            name = artist,
+                            art = artUrl,
+                            ms = scaledMs,
+                            plays = scaledPlays,
+                        )
+                    }
+                }
+
+                // Organic varied daily listening times across the past 6 months (up to today only):
+                // - Recent ~4 months: unbroken realistic streak with varied low/med/high/peak days.
+                // - Older 2 months: includes natural rest days (0 min) plus varied active days.
+                for (dom in 1..maxDay) {
+                    val isRecentStreak = mIdx <= 3
+                    if (!isRecentStreak && rng.nextInt(100) < 34) {
+                        continue // natural rest day in older months
+                    }
+                    val roll = rng.nextInt(100)
+                    val naturalMins = when {
+                        roll < 22 -> 6L + rng.nextInt(9)       // Tier 1: chill (6-14m)
+                        roll < 55 -> 17L + rng.nextInt(26)     // Tier 2: regular (17-42m)
+                        roll < 82 -> 47L + rng.nextInt(40)     // Tier 3: heavy (47-86m)
+                        else -> 94L + rng.nextInt(58)          // Tier 4: peak binge (94-151m)
+                    }
+                    // Preserve today's real time if it's already in a natural range
+                    val existingToday = if (mIdx == 0 && dom == today.dayOfMonth) base.days[dom] else null
+                    val dayMs = if (existingToday != null && existingToday in (5 * 60_000L)..(160 * 60_000L)) {
+                        existingToday
+                    } else {
+                        naturalMins * 60_000L
+                    }
+                    dayMap[dom] = dayMs
+                    val peakHour = (14 + rng.nextInt(10)) % 24
+                    hourArr[peakHour] = hourArr[peakHour] + dayMs
+                }
+
+                cleanedBuckets[key] = base.copy(
+                    tracks = trackMap.values.toList(),
+                    artists = artistMap.values.toList(),
+                    days = dayMap,
+                    hours = hourArr,
+                )
+            }
+
+            cleanedBuckets.forEach { (key, bucket) ->
+                File(directory, "$key.json")
+                    .writeText(json.encodeToString(StoredBucket.serializer(), bucket))
+            }
+
+            version++
+            cached = null
+            cachedProfile = null
+        }
+        _scopeRevision.value += 1
+        profileSnapshot()
     }
 
     // ── Shapes ──────────────────────────────────────────────────────────────
@@ -860,6 +1268,7 @@ object ListeningStats {
      */
     private const val MAX_TRACKS = 600
     private const val MAX_NAMES = 400
+    const val MAX_LEVEL = 500
 }
 
 /** Daily-level listening for a single track or artist. */
@@ -1112,4 +1521,66 @@ data class ReplaySummary(
         .filter { it.value > 0 }
         .maxByOrNull { it.value }
         ?.index
+}
+
+data class ProfileDayActivity(
+    val date: LocalDate,
+    val dayOfMonth: Int,
+    val seconds: Int,
+    val isToday: Boolean,
+) {
+    val minutes: Int get() = if (seconds > 0) (seconds / 60).coerceAtLeast(1) else 0
+}
+
+data class ProfileListeningSnapshot(
+    val totalPlays: Int,
+    val totalMinutes: Long,
+    val activeDays: Int,
+    val currentStreakDays: Int,
+    val level: Int,
+    val weekDays: List<ProfileDayActivity>,
+    val heatmapDays: List<ProfileDayActivity> = emptyList(),
+    val topArtist: String?,
+) {
+    val weekActivityBits: Int
+        get() = weekDays.foldIndexed(0) { idx, mask, day ->
+            if (day.seconds > 0) mask or (1 shl idx) else mask
+        }
+
+    companion object {
+        const val HEATMAP_WEEKS = 14
+
+        fun empty(today: LocalDate = LocalDate.now()): ProfileListeningSnapshot {
+            val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+            val daysSinceSunday = today.dayOfWeek.value % 7
+            val currentSunday = today.minusDays(daysSinceSunday.toLong())
+            val startSunday = currentSunday.minusWeeks((HEATMAP_WEEKS - 1).toLong())
+            return ProfileListeningSnapshot(
+                totalPlays = 0,
+                totalMinutes = 0L,
+                activeDays = 0,
+                currentStreakDays = 0,
+                level = 1,
+                weekDays = (0L..6L).map { offset ->
+                    val d = monday.plusDays(offset)
+                    ProfileDayActivity(
+                        date = d,
+                        dayOfMonth = d.dayOfMonth,
+                        seconds = 0,
+                        isToday = d == today,
+                    )
+                },
+                heatmapDays = (0 until HEATMAP_WEEKS * 7).map { idx ->
+                    val d = startSunday.plusDays(idx.toLong())
+                    ProfileDayActivity(
+                        date = d,
+                        dayOfMonth = d.dayOfMonth,
+                        seconds = 0,
+                        isToday = d == today,
+                    )
+                },
+                topArtist = null,
+            )
+        }
+    }
 }

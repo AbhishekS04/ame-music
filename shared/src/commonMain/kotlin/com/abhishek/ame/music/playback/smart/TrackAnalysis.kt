@@ -114,6 +114,19 @@ data class TrackAnalysis(
      * judge one bar's loudness, which the 240-point [energyCurve] is not.
      */
     val levelWindows: List<CurveWindow> = emptyList(),
+    /**
+     * Latest timestamp in the tail where active vocals, a late musical hook/surge,
+     * or a sustained soft coda is still present (+ decay margin). The planner
+     * will not cut off the outgoing track before this point.
+     */
+    val protectedTailEndTime: Double = 0.0,
+    /**
+     * 0..1 musical salience of the final ~12s: low for clean repetitive fade-out
+     * outros (safe for long DJ blends), high for active vocals/hooks/codas.
+     */
+    val tailSalience: Double = 0.0,
+    /** Ending classification tag ("clean_outro", "vocal_tail", "late_hook", "soft_coda"). */
+    val endingProfile: String = "",
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

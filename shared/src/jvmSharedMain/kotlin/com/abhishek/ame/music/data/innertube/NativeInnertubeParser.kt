@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonPrimitive
  * fails), transparently falls back to [InnertubeParser].
  */
 expect object PlatformInnertubeParser {
+    fun warm()
     fun parseHome(rawJson: ByteArray): HomeFeed
     fun parseHomeContinuation(rawJson: ByteArray): HomeFeed
     fun collectSongsDeep(rawJson: ByteArray, show: String? = null): List<Song>

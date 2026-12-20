@@ -137,10 +137,12 @@ class VocalTracker(
                 // second thread pool that contends with real-time audio/UI threads.
                 options.setInterOpNumThreads(1)
                 options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                // Same reasoning as BeatTracker: the arena retains every block it allocates for
-                // the life of the session, which a backgrounded music player cannot justify.
+                // Enable static memory pattern planning for fixed-shape [1, 2, 2049, 960]
+                // tensors so ORT reuses internal activation buffers instead of calling
+                // malloc/free on every layer; the CPU arena stays disabled and the session
+                // itself is released on idle TTL so background RAM returns to zero.
                 options.setCPUArenaAllocator(false)
-                options.setMemoryPatternOptimization(false)
+                options.setMemoryPatternOptimization(true)
                 OrtEnvironment.getEnvironment().createSession(file.absolutePath, options).also {
                     session = it
                     sessionThreads = threads
@@ -301,30 +303,48 @@ class VocalTracker(
             return FloatArray(0)
         }
 
-        val curve = FloatArray(usableFrames)
-        for (frame in 0 until usableFrames) {
-            var sum = 0.0
-            var count = 0
-            for (channel in 0 until VocalSpectrogram.CHANNELS) {
-                for (bin in lowBin..highBin) {
-                    // Both buffers carry the model's [1, 2, bins, FIXED_FRAMES]
-                    // layout, so one index reads the same cell of each. Absolute
-                    // get, so neither view's position matters.
-                    val index = (channel * bins + bin) * FIXED_FRAMES + frame
-                    val mixValue = mix.get(index)
-                    if (!mixValue.isFinite() || mixValue <= 1e-6f) continue
-                    val targetValue = target.get(index)
-                    if (!targetValue.isFinite()) continue
-                    val ratio = targetValue / mixValue
-                    if (ratio.isFinite()) {
-                        sum += ratio.coerceIn(0f, 1f)
-                        count += 1
+        // Bulk-copy contiguous [channel, lowBin..highBin, FIXED_FRAMES] slices so we
+        // do 2 bulk DirectByteBuffer reads per channel instead of ~680,000 indexed
+        // JNI/ByteBuffer gets, and iterate in cache-friendly bin-major order.
+        val bandBins = highBin - lowBin + 1
+        val bandElements = bandBins * FIXED_FRAMES
+        val mixSlice = FloatArray(bandElements)
+        val targetSlice = FloatArray(bandElements)
+        val sums = DoubleArray(usableFrames)
+        val counts = IntArray(usableFrames)
+
+        for (channel in 0 until VocalSpectrogram.CHANNELS) {
+            val offset = (channel * bins + lowBin) * FIXED_FRAMES
+            // Use Buffer.position(Int) on java.nio.Buffer (exists since API 1) so this
+            // stays safe on Android API 26-28 without Java 9 FloatBuffer covariant overrides.
+            (mix as java.nio.Buffer).position(offset)
+            mix.get(mixSlice, 0, bandElements)
+            (target as java.nio.Buffer).position(offset)
+            target.get(targetSlice, 0, bandElements)
+
+            var rowBase = 0
+            for (b in 0 until bandBins) {
+                for (frame in 0 until usableFrames) {
+                    val m = mixSlice[rowBase + frame]
+                    if (m > 1e-6f && m.isFinite()) {
+                        val t = targetSlice[rowBase + frame]
+                        if (t.isFinite()) {
+                            val ratio = t / m
+                            if (ratio.isFinite()) {
+                                sums[frame] += ratio.coerceIn(0f, 1f)
+                                counts[frame] += 1
+                            }
+                        }
                     }
                 }
+                rowBase += FIXED_FRAMES
             }
-            curve[frame] = if (count > 0) (sum / count).toFloat() else 0f
         }
-        return curve
+
+        return FloatArray(usableFrames) { frame ->
+            val c = counts[frame]
+            if (c > 0) (sums[frame] / c).toFloat() else 0f
+        }
     }
 
     fun release() {

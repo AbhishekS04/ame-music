@@ -1425,6 +1425,7 @@ class PlaybackService : MediaLibraryService() {
                     .build()
             }
             val videoId = dataSpec.uri.getQueryParameter("v")
+                ?.takeIf { id -> id.isNotBlank() && id.length <= 128 && id.none { it == '"' || it == '\'' || it == '\\' || it == '\n' || it == '\r' || it == ';' } }
                 ?: return@Resolver dataSpec
             // Direct Source Stream holds every playback open of a track that
             // is neither playing nor next inside the window: read-ahead and
@@ -1924,6 +1925,12 @@ class PlaybackService : MediaLibraryService() {
 
                 override fun outgoingEcho(delaySeconds: Float, send: Float, dry: Float) =
                     spareFilter.setEcho(delaySeconds, send, dry)
+
+                override fun incomingVocalDip(gainDb: Float) =
+                    activeFilter.setVocalDip(gainDb)
+
+                override fun outgoingVocalDip(gainDb: Float) =
+                    spareFilter.setVocalDip(gainDb)
 
                 override fun parkEchoes() {
                     transitionFilterA.parkEcho()
@@ -3419,6 +3426,13 @@ class PlaybackService : MediaLibraryService() {
      * the same on-disk cache the other is playing out of rather than
      * re-resolving a stream URL for audio that is already local.
      */
+    private fun activeAudioAttributes(): AudioAttributes =
+        if (AppSettings.spatialAudio.value || AppSettings.dolbyAtmos.value) {
+            buildSpatialAudioAttributes(this)
+        } else {
+            AUDIO_ATTRIBUTES
+        }
+
     private fun buildPlayer(
         spatial: SpatialAudioProcessor,
         equalizer: EqualizerProcessor,
@@ -3429,7 +3443,7 @@ class PlaybackService : MediaLibraryService() {
         .setRenderersFactory(silenceSkippingRenderers(spatial, equalizer, filter, loudness))
         .setMediaSourceFactory(requireNotNull(mediaSourceFactory))
         .setLoadControl(farBufferingLoadControl())
-        .setAudioAttributes(AUDIO_ATTRIBUTES, /* handleAudioFocus = */ ownsSession)
+        .setAudioAttributes(activeAudioAttributes(), /* handleAudioFocus = */ ownsSession && AppSettings.pauseOnOtherAudio.value)
         .setHandleAudioBecomingNoisy(ownsSession)
         // Back restarts the track once you're this far into it; only a
         // press before that steps to the previous one.
@@ -3501,7 +3515,7 @@ class PlaybackService : MediaLibraryService() {
      * the song you are listening to, which is whichever one the session is on.
      */
     private fun setSessionOwner(target: ExoPlayer, owns: Boolean) {
-        target.setAudioAttributes(AUDIO_ATTRIBUTES, /* handleAudioFocus = */ owns)
+        target.setAudioAttributes(activeAudioAttributes(), /* handleAudioFocus = */ owns && AppSettings.pauseOnOtherAudio.value)
         target.setHandleAudioBecomingNoisy(owns)
     }
 
@@ -5471,125 +5485,50 @@ class PlaybackService : MediaLibraryService() {
         val lookup = scope.async(Dispatchers.IO + TrackLog.about(videoId)) {
             withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target) }
         }
-        // Started now rather than after the modules have had their say, and
-        // wrapped rather than thrown from: it is awaited only on the paths
-        // that need it, and an async that fails without ever being awaited is
-        // an unhandled exception in this service's scope.
-        val fallback = scope.async(Dispatchers.IO + TrackLog.about(videoId)) {
-            if (isYouTubeEnabled) {
-                runCatching { StreamResolver.resolve(videoId) }
-            } else {
-                Result.failure(IllegalStateException("YouTube Music source is disabled"))
-            }
-        }
-
-        // First past the post. A null because [lookup] won is a module miss; a
-        // null because [fallback] won means YouTube has a URL and the modules
-        // are still looking — [lookup.isActive] below is what tells those
-        // apart, which is the question the old head start answered by timing
-        // out rather than by asking.
-        val quick: SourceStream? = select {
-            lookup.onAwait { it }
-            // A fallback that finished without a URL has not won anything.
-            //
-            // This clause used to yield null unconditionally, which treats "the
-            // YouTube walk is over" as "YouTube has a URL" — true only while
-            // failing was the slow outcome. It no longer is: [StreamResolver]
-            // now answers a known-unplayable track immediately, so the losing
-            // leg crosses the line first and, before this, took the track down
-            // with it while a module lookup that was about to succeed was still
-            // running. Exactly the case in the report — an age-gated track that
-            // YouTube would never serve and a catalogue that had it all along.
-            fallback.onAwait { resolved -> if (resolved.isSuccess) null else lookup.await() }
-        }
-
-        // A manifest cannot be substituted here, however good it is. This
-        // function runs on the loader thread, *inside* the open of a media
-        // source that was built minutes ago from an extensionless
-        // `ame://` URI — so the source is already progressive and cannot
-        // be told otherwise, and handing it a manifest is a track that fails
-        // at 0ms rather than a track that plays lossless. See [StreamContainer]
-        // for the log of exactly that.
-        //
-        // Nothing is thrown away for it. What the modules found is passed to
-        // the second look already answered, which is the same handover a lookup
-        // that merely lost the race gets — and [QualityUpgrade]'s swap does
-        // declare the type, so the manifest plays there. The cost is a seam a
-        // few seconds in instead of a clean start, which is the trade this
-        // whole path is built to make.
-        if (quick != null && StreamContainer.isManifest(quick.url)) {
-            val url = runCatching { fallback.await().getOrThrow() }.getOrNull()
-            if (url != null) {
-                TrackLog.d(
-                    "Ame",
-                    "'${target.title}' was offered ${quick.format.summary} as a manifest; " +
-                        "starting on YouTube and swapping to it under the music",
-                    about = videoId,
-                )
-                val handed = QualityUpgrade.settledForLess(
+        // When Direct Source Stream is OFF and YouTube is enabled, always start
+        // playback immediately on YouTube Opus (tiny, fast to buffer) while
+        // keeping the Hi-Res / Lossless lookup running in parallel and handing
+        // it to [QualityUpgrade] for a seamless runtime swap once buffered.
+        // Only fall back to waiting on the addon/module if YouTube itself fails.
+        if (isYouTubeEnabled) {
+            val ytResult = runCatching { StreamResolver.resolve(videoId) }
+                .onFailure {
+                    if (it is CancellationException) {
+                        lookup.cancel()
+                        throw it
+                    }
+                }
+            if (ytResult.isSuccess) {
+                val url = ytResult.getOrThrow()
+                val pending = QualityUpgrade.settledForLess(
                     mediaId = videoId,
                     target = target,
-                    inFlight = CompletableDeferred(quick),
+                    inFlight = lookup,
                     playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
                 )
-                if (!handed) NerdStats.onLosslessRaceEnd(videoId)
+                if (!pending) {
+                    lookup.cancel()
+                    NerdStats.onLosslessRaceEnd(videoId)
+                }
                 return Resolved.YouTube(url)
             }
-            // YouTube cannot serve it either, so there is nothing to start on
-            // and nothing to swap from. The manifest goes out as it is: it will
-            // fail its first read, and [replayAsManifest] rebuilds the item
-            // with the type declared and prepares it again. A cut before the
-            // first note beats a track that does not play at all.
-            TrackLog.w(
-                "Ame",
-                "'${target.title}' has only a manifest and YouTube cannot serve it; " +
-                    "letting it fail once to declare its type",
-                about = videoId,
-            )
-            NerdStats.onLosslessRaceEnd(videoId)
-            return Resolved.Module(quick)
-        }
-
-        if (quick != null) {
-            // The modules got there first, so the YouTube walk is genuinely
-            // spare work now. Cancelling drops only this service's wait on it;
-            // [StreamResolver] parents the walk itself elsewhere and lets it
-            // finish into its own cache.
-            fallback.cancel()
-            // Everything that was asked for, ahead of the fallback: the
-            // ordinary good case, and the one with no seam in it.
-            if (!quick.belowRequest) {
+            // YouTube failed (e.g. age-gated or unavailable) — fall back to the
+            // parallel addon/module lookup so the track can still play.
+            val fallbackStream = lookup.await()
+            if (fallbackStream != null) {
                 NerdStats.onLosslessRaceEnd(videoId)
-                return Resolved.Module(quick)
+                return Resolved.Module(fallbackStream)
             }
-            // Less than was asked for — but a lossy copy from a module still
-            // beats going back to YouTube for one. Worth a second look, and
-            // with this lookup already finished that look starts from scratch.
-            val settled = QualityUpgrade.settledForLess(
-                mediaId = videoId,
-                target = target,
-                playing = quick.format,
-                servedBy = quick.sourceConfigId,
-            )
-            if (!settled) NerdStats.onLosslessRaceEnd(videoId)
-            return Resolved.Module(quick)
+            NerdStats.onLosslessRaceEnd(videoId)
+            throw ytResult.exceptionOrNull()
+                ?: java.io.IOException("Stream resolution failed for $videoId")
         }
 
-        val url = fallback.await().getOrThrow()
-        // Marked pending only here, with the fallback's own bitrate in hand:
-        // that figure is the answer to "better than what?" the second look
-        // measures candidates against, and it isn't known until the client
-        // walk has picked a format. A lookup still running is handed over to
-        // be waited on rather than repeated; one that already finished with
-        // nothing leaves the second look to find its own candidates.
-        val pending = QualityUpgrade.settledForLess(
-            mediaId = videoId,
-            target = target,
-            inFlight = lookup.takeIf { lookup.isActive },
-            playing = NerdStats.pickedBitrateKbps(videoId)?.let { StreamFormat(kbps = it) },
-        )
-        if (!pending) NerdStats.onLosslessRaceEnd(videoId)
-        return Resolved.YouTube(url)
+        // YouTube source is explicitly disabled — wait on ranked addons/modules directly.
+        val moduleOnly = lookup.await()
+            ?: throw java.io.IOException("YouTube Music source is disabled and no alternate source served '${target.title}'")
+        NerdStats.onLosslessRaceEnd(videoId)
+        return Resolved.Module(moduleOnly)
     }
 
     /**
@@ -7033,26 +6972,24 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             AppSettings.skipSilence.collect { on -> eachPlayer { it.skipSilenceEnabled = on } }
         }
-        // Watch for spatial audio changes and update audio attributes
+        // Watch spatial audio + external audio-focus settings and update active attributes
         scope.launch {
             kotlinx.coroutines.flow.combine(
                 AppSettings.spatialAudio,
-                AppSettings.dolbyAtmos
-            ) { spatial, dolby -> spatial || dolby }
-                .collect { spatialEnabled ->
-                    if (spatialEnabled) {
-                        // Try to activate OEM spatial audio (DeepField, Dirac, etc.)
-                        activateOEMSpatialAudio(this@PlaybackService)
-                        // Apply spatial audio attributes
-                        val attrs = buildSpatialAudioAttributes(this@PlaybackService)
-                        eachPlayer { it.setAudioAttributes(attrs, false) }
-                    } else {
-                        // Deactivate OEM spatial audio
-                        deactivateOEMSpatialAudio(this@PlaybackService)
-                        // Revert to normal attributes
-                        eachPlayer { it.setAudioAttributes(AUDIO_ATTRIBUTES, false) }
-                    }
+                AppSettings.dolbyAtmos,
+                AppSettings.pauseOnOtherAudio,
+            ) { spatial, dolby, pauseOnOther ->
+                (spatial || dolby) to pauseOnOther
+            }.collect { (spatialEnabled, pauseOnOther) ->
+                val attrs = if (spatialEnabled) {
+                    activateOEMSpatialAudio(this@PlaybackService)
+                    buildSpatialAudioAttributes(this@PlaybackService)
+                } else {
+                    deactivateOEMSpatialAudio(this@PlaybackService)
+                    AUDIO_ATTRIBUTES
                 }
+                eachPlayer { it.setAudioAttributes(attrs, pauseOnOther && it === player) }
+            }
         }
         // Watch system audio changes and sync our toggles with reality
         scope.launch {
@@ -8434,25 +8371,54 @@ class PlaybackService : MediaLibraryService() {
      */
     private inner class MediaLibraryCallback : MediaLibrarySession.Callback {
 
+        private fun isTrustedSystemMediaController(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): Boolean {
+            if (controller.uid == android.os.Process.myUid()) return true
+            if (session.isMediaNotificationController(controller)) return true
+            if (session.isAutoCompanionController(controller)) return true
+            if (session.isAutomotiveController(controller)) return true
+            if (controller.uid < android.os.Process.FIRST_APPLICATION_UID) return true
+            val pkg = controller.packageName
+            if (pkg.isBlank()) return false
+            val isSystemApp = runCatching {
+                val flags = packageManager.getApplicationInfo(pkg, 0).flags
+                (flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+                    android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+            }.getOrDefault(false)
+            return isSystemApp && pkg in TRUSTED_SYSTEM_MEDIA_PACKAGES
+        }
+
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
+            val isSelf = controller.uid == android.os.Process.myUid()
+            if (!isSelf && !isTrustedSystemMediaController(session, controller)) {
+                TrackLog.w("Ame", "Rejected untrusted MediaSession controller: ${controller.packageName} (uid=${controller.uid})")
+                return MediaSession.ConnectionResult.reject()
+            }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
                 .add(favoriteCommand)
-                .add(boundedContextCommand)
-                .add(clearBoundedContextCommand)
                 .add(autoplayCommand)
                 .add(shuffleCommand)
                 .add(startStationCommand)
-                .add(revertToOriginalCommand)
-                .add(swapToVersionCommand)
-                .add(beginRadioQueueCommand)
-                .add(commitRadioQueueCommand)
-                .add(upgradeQualityCommand)
-                .add(swapVersionCommand)
-                .add(queueDragCommand)
+                .apply {
+                    // Internal queue/version/bounded-context commands are strictly own-app only.
+                    if (isSelf) {
+                        add(boundedContextCommand)
+                        add(clearBoundedContextCommand)
+                        add(revertToOriginalCommand)
+                        add(swapToVersionCommand)
+                        add(beginRadioQueueCommand)
+                        add(commitRadioQueueCommand)
+                        add(upgradeQualityCommand)
+                        add(swapVersionCommand)
+                        add(queueDragCommand)
+                    }
+                }
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
@@ -8477,6 +8443,21 @@ class PlaybackService : MediaLibraryService() {
             customCommand: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> {
+            val isSelf = controller.uid == android.os.Process.myUid()
+            when (customCommand.customAction) {
+                ACTION_START_BOUNDED_CONTEXT,
+                ACTION_CLEAR_BOUNDED_CONTEXT,
+                ACTION_REVERT_TO_ORIGINAL,
+                ACTION_SWAP_TO_VERSION,
+                ACTION_BEGIN_RADIO_QUEUE,
+                ACTION_COMMIT_RADIO_QUEUE,
+                ACTION_UPGRADE_QUALITY,
+                ACTION_SWAP_VERSION,
+                ACTION_QUEUE_DRAG,
+                -> if (!isSelf) {
+                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+                }
+            }
             when (customCommand.customAction) {
                 ACTION_START_BOUNDED_CONTEXT -> startBoundedContext(args)
                 ACTION_CLEAR_BOUNDED_CONTEXT -> clearBoundedContext()
@@ -9790,6 +9771,20 @@ class PlaybackService : MediaLibraryService() {
          * would throw away a top-up that did land.
          */
         const val PARTY_QUEUE_ECHO_TIMEOUT_MS = 5_000L
+
+        private val TRUSTED_SYSTEM_MEDIA_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.google.android.projection.gearhead",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.wearable.app",
+            "com.samsung.android.app.watchmanager",
+            "com.samsung.android.mdx",
+            "com.samsung.android.honeyboard",
+            "com.sec.android.app.launcher",
+            "com.android.car.media",
+        )
     }
 }
 

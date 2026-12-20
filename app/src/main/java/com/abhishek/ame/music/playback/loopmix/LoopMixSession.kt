@@ -271,18 +271,18 @@ class LoopMixSession private constructor(
                     ),
                 )
 
-                // Gains: the outgoing deck takes over from its song, the incoming loop
-                // rises over the entry and the ramp, the outgoing one falls away.
+                // Constant-power-balanced gains: out² + in² stays near 1.0 across
+                // the ramp so there is no mid-mix +3 dB loudness bloom or limiter pump.
                 val h = LoopMix.HANDOVER_SEC
                 renderer.setEnvelope(
                     LoopMixRenderer.OUT, LoopMixRenderer.KIND_GAIN,
                     doubleArrayOf(-h, 0.0, clock.enterEnd, clock.rampEnd, clock.releaseAt),
-                    floatArrayOf(0f, 1f, 1f, 0.6f, 0f),
+                    floatArrayOf(0f, 1f, 0.88f, 0.42f, 0f),
                 )
                 renderer.setEnvelope(
                     LoopMixRenderer.IN, LoopMixRenderer.KIND_GAIN,
-                    doubleArrayOf(0.0, clock.enterEnd, clock.rampEnd),
-                    floatArrayOf(0f, 0.55f, 1f),
+                    doubleArrayOf(0.0, clock.enterEnd, clock.rampEnd, clock.releaseAt),
+                    floatArrayOf(0f, 0.48f, 0.90f, 1f),
                 )
                 // Bass: the incoming loop comes in without it; they swap over one bar mid-ramp.
                 val swapFrom = max(0.0, clock.handoffAt - clock.swapBar / 2)

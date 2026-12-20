@@ -33,18 +33,32 @@ internal object EncryptedPrefs {
     private val opened = HashMap<String, SharedPreferences>()
 
     @Synchronized
-    fun open(context: Context, name: String, plainName: String): SharedPreferences =
-        opened.getOrPut(name) { resolve(context.applicationContext, name, plainName) }
+    fun open(context: Context, name: String, plainName: String): SharedPreferences {
+        opened[name]?.let { return it }
+        val (prefs, isEncrypted) = resolve(context.applicationContext, name, plainName)
+        // Only cache the encrypted store permanently so a transient Keystore glitch
+        // does not trap the entire process on a plaintext fallback.
+        if (isEncrypted) {
+            opened[name] = prefs
+        }
+        return prefs
+    }
 
-    private fun resolve(context: Context, name: String, plainName: String): SharedPreferences {
+    private fun resolve(context: Context, name: String, plainName: String): Pair<SharedPreferences, Boolean> {
         val encrypted = try {
             create(context, name)
         } catch (e: Throwable) {
             val staleKeyset = isUnverifiable(e) &&
                 context.getSharedPreferences(name, Context.MODE_PRIVATE).contains(KEYSET_ENTRY)
             if (!staleKeyset) {
+                // Retry once for transient Keystore Binder errors before degrading.
+                val retried = runCatching { create(context, name) }.getOrNull()
+                if (retried != null) {
+                    moveIn(context, plainName, retried, name)
+                    return retried to true
+                }
                 Log.w(TAG, "EncryptedSharedPreferences unavailable for $name, falling back: ${describe(e)}")
-                return context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
+                return context.getSharedPreferences(plainName, Context.MODE_PRIVATE) to false
             }
             Log.w(TAG, "$name's keyset no longer matches this device's Keystore (${describe(e)}); recreating it")
             context.deleteSharedPreferences(name)
@@ -52,11 +66,11 @@ internal object EncryptedPrefs {
                 create(context, name)
             } catch (retry: Throwable) {
                 Log.w(TAG, "$name could not be recreated, falling back: ${describe(retry)}")
-                return context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
+                return context.getSharedPreferences(plainName, Context.MODE_PRIVATE) to false
             }
         }
         moveIn(context, plainName, encrypted, name)
-        return encrypted
+        return encrypted to true
     }
 
     private fun create(context: Context, name: String): SharedPreferences =

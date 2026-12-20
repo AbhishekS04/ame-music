@@ -97,13 +97,11 @@ class BeatTracker(
                 // second thread pool that contends with real-time audio/UI threads.
                 options.setInterOpNumThreads(1)
                 options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                // ORT's arena allocator keeps every block it has ever needed, which for this
-                // graph is tens of megabytes of native heap retained for the life of the
-                // session, far past the model's own size, on a process that also has to
-                // survive in the background. Analysis runs a handful of times per track, so
-                // allocating per run is the right trade.
+                // Static memory pattern planning cuts per-layer malloc/free overhead
+                // during inference while keeping the arena disabled; sessions are
+                // released on idle TTL so background RAM returns to zero.
                 options.setCPUArenaAllocator(false)
-                options.setMemoryPatternOptimization(false)
+                options.setMemoryPatternOptimization(true)
                 OrtEnvironment.getEnvironment().createSession(file.absolutePath, options).also {
                     session = it
                     sessionThreads = threads
@@ -153,21 +151,21 @@ class BeatTracker(
         val bpm = tempoFromBeats(beats)
         if (!bpm.isFinite() || bpm <= 0.0) return null
 
-        // Every downbeat is a beat. The two heads are predicted independently, so their peaks can
-        // land a frame apart; snapping each downbeat onto the nearest beat keeps the bar grid a
-        // strict subset of the beat grid, which is what the planner assumes when it snaps a
-        // transition to a downbeat.
-        val downbeats = pickPeaks(downbeatLogits)
-            .map { it / fps + offsetSeconds }
-            .map { time -> beats.minByOrNull { abs(it - time) } ?: beats.first() }
-            .distinct()
-            .sorted()
+        val beatInterval = 60.0 / bpm
+        val rawDownbeatFrames = pickPeaks(downbeatLogits)
+        val downbeats = regularizeDownbeats(
+            beats = beats,
+            beatFrames = beatFrames,
+            downbeatLogits = downbeatLogits,
+            rawDownbeatTimes = rawDownbeatFrames.map { it / fps + offsetSeconds },
+            beatInterval = beatInterval,
+        )
 
         return Grid(
             beats = beats,
             downbeats = downbeats,
             bpm = bpm,
-            beatInterval = 60.0 / bpm,
+            beatInterval = beatInterval,
             firstBeat = beats.first(),
             beatConfidence = gridConfidence(
                 beats,
@@ -387,6 +385,130 @@ class BeatTracker(
             val medLogit = if (finiteLogits.isEmpty()) 0.0 else median(finiteLogits)
             val strength = 1.0 / (1.0 + exp(-(medLogit - 0.5)))
             return max(0.0, min(0.95, regular * (0.65 + 0.32 * strength)))
+        }
+
+        /**
+         * Snaps predicted downbeats onto the beat grid and regularizes them with
+         * a lightweight meter-aware Viterbi bar tracker (4/4 or 3/4).
+         *
+         * This eliminates isolated false downbeat spikes on beat 2/3 (which would
+         * otherwise put a mix off-bar) and fills single missed downbeats during
+         * drum fills, while still adapting cleanly to real turnaround bars or
+         * genuine meter shifts.
+         */
+        fun regularizeDownbeats(
+            beats: List<Double>,
+            beatFrames: List<Double>,
+            downbeatLogits: FloatArray,
+            rawDownbeatTimes: List<Double>,
+            beatInterval: Double,
+        ): List<Double> {
+            if (beats.isEmpty()) return emptyList()
+            val maxSnap = if (beatInterval.isFinite() && beatInterval > 0.0) beatInterval * 0.4 else 0.25
+            val rawSnapped = rawDownbeatTimes.mapNotNull { time ->
+                val nearest = beats.minByOrNull { abs(it - time) } ?: return@mapNotNull null
+                if (abs(nearest - time) <= maxSnap) nearest else null
+            }.distinct().sorted()
+
+            if (beats.size < MIN_BEATS || beatFrames.size != beats.size || downbeatLogits.isEmpty() ||
+                !beatInterval.isFinite() || beatInterval <= 0.0
+            ) {
+                return rawSnapped
+            }
+
+            val gaps = beats.zipWithNext { a, b -> b - a }.filter { it.isFinite() && it > 0.0 }
+            if (gaps.isEmpty()) return rawSnapped
+            val regular = gaps.count { abs(it - beatInterval) <= beatInterval * 0.14 }.toDouble() / gaps.size
+            if (regular < 0.65 || rawSnapped.size < 2) return rawSnapped
+
+            // Per-beat downbeat probability from the peak downbeat logit in +-2 frames.
+            val probs = DoubleArray(beats.size) { i ->
+                val center = beatFrames[i].roundToInt().coerceIn(0, downbeatLogits.lastIndex)
+                var best = Float.NEGATIVE_INFINITY
+                val from = max(0, center - 2)
+                val to = min(downbeatLogits.lastIndex, center + 2)
+                for (k in from..to) {
+                    val v = downbeatLogits[k]
+                    if (v.isFinite() && v > best) best = v
+                }
+                if (best.isFinite()) 1.0 / (1.0 + exp(-best.toDouble())) else 0.0
+            }
+
+            // Pick meter (4/4 vs 3/4) by checking which meter+phase gives the cleanest
+            // separation between downbeat probabilities and off-beat probabilities.
+            var bestMeter = 4
+            var bestSeparation = Double.NEGATIVE_INFINITY
+            for (meter in intArrayOf(4, 3)) {
+                val prior = if (meter == 4) 0.06 else 0.0
+                for (phase in 0 until meter) {
+                    var onSum = 0.0
+                    var onCount = 0
+                    var offSum = 0.0
+                    var offCount = 0
+                    for (i in probs.indices) {
+                        if (i % meter == phase) {
+                            onSum += probs[i]
+                            onCount++
+                        } else {
+                            offSum += probs[i]
+                            offCount++
+                        }
+                    }
+                    if (onCount == 0 || offCount == 0) continue
+                    val sep = (onSum / onCount) - (offSum / offCount) + prior
+                    if (sep > bestSeparation) {
+                        bestSeparation = sep
+                        bestMeter = meter
+                    }
+                }
+            }
+            if (bestSeparation < 0.18) return rawSnapped
+
+            // Viterbi DP over bar position 0..(bestMeter - 1), where state 0 is the downbeat.
+            val m = bestMeter
+            val n = beats.size
+            val dp = Array(n) { DoubleArray(m) { Double.NEGATIVE_INFINITY } }
+            val back = Array(n) { IntArray(m) }
+            for (s in 0 until m) {
+                dp[0][s] = if (s == 0) probs[0] * 1.8 - 0.45 else (1.0 - probs[0]) * 0.45
+            }
+            for (i in 1 until n) {
+                val gap = beats[i] - beats[i - 1]
+                val step = (gap / beatInterval).roundToInt().coerceIn(1, m)
+                val stepExact = abs(gap - step * beatInterval) <= beatInterval * 0.28
+                for (curr in 0 until m) {
+                    val emit = if (curr == 0) probs[i] * 1.8 - 0.45 else (1.0 - probs[i]) * 0.45
+                    var bestScore = Double.NEGATIVE_INFINITY
+                    var bestPrev = 0
+                    for (prev in 0 until m) {
+                        val expected = (prev + step) % m
+                        val trans = when {
+                            curr == expected && step == 1 -> 0.0
+                            curr == expected && stepExact -> -0.15
+                            else -> -2.2
+                        }
+                        val candidate = dp[i - 1][prev] + trans + emit
+                        if (candidate > bestScore) {
+                            bestScore = candidate
+                            bestPrev = prev
+                        }
+                    }
+                    dp[i][curr] = bestScore
+                    back[i][curr] = bestPrev
+                }
+            }
+
+            var state = (0 until m).maxByOrNull { dp[n - 1][it] } ?: 0
+            val states = IntArray(n)
+            for (i in n - 1 downTo 0) {
+                states[i] = state
+                if (i > 0) state = back[i][state]
+            }
+            val regularized = ArrayList<Double>(n / m + 2)
+            for (i in 0 until n) {
+                if (states[i] == 0) regularized += beats[i]
+            }
+            return if (regularized.size >= 2) regularized else rawSnapped
         }
     }
 }

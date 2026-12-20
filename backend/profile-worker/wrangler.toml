@@ -1,0 +1,15 @@
+name = "ame-profiles"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ame_profiles"
+database_id = "47208ccd-f2b2-4e01-9635-094b5ba13eee"
+migrations_dir = "migrations/profiles"
+
+[[d1_databases]]
+binding = "MEDIA_DB"
+database_name = "ame_media"
+database_id = "54407f46-256b-45e1-8ad6-c5de0b1fd5fb"
+migrations_dir = "migrations/media"

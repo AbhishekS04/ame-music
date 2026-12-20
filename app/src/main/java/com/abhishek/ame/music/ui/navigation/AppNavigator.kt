@@ -16,6 +16,8 @@ import com.abhishek.ame.music.ui.screens.SettingsChoiceKind
  * one — see [RouteEntry.detailDepth].
  */
 sealed interface AppRoute {
+    data class Profile(val friendId: String? = null) : AppRoute
+    data object EditProfile : AppRoute
     data object Settings : AppRoute
     data object AccountScrobbling : AppRoute
     data object GoogleDriveBackup : AppRoute

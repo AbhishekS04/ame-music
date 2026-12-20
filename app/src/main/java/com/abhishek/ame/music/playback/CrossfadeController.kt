@@ -781,7 +781,12 @@ class CrossfadeController(
                 delay(
                     when (phase) {
                         Phase.IDLE -> IDLE_STEP_MS
-                        Phase.ARMING -> ARM_STEP_MS
+                        Phase.ARMING -> {
+                            val out = outgoing
+                            val nearBeat = smartFadeActive && out != null && fadeEndMs > 0L &&
+                                (fadeEndMs - fadeMs) - out.currentPosition <= ARM_FINE_WINDOW_MS
+                            if (nearBeat) ARM_FINE_STEP_MS else ARM_STEP_MS
+                        }
                         Phase.FADING -> FADE_STEP_MS
                         Phase.SLEEP_FADE -> FADE_STEP_MS
                         Phase.BAILING -> BAIL_STEP_MS
@@ -1107,6 +1112,20 @@ class CrossfadeController(
         val currentAnalysis = analysisFor(currentItem)
         val nextAnalysis = analysisFor(nextItem)
         val analysisState = AppSettings.smartAnalysis.value
+        // Ask for synced lyrics once per outgoing & incoming track so the planner
+        // never cuts the outgoing singer's last line AND never cues past the
+        // incoming singer's opening verse.
+        askLyrics(currentItem, duration)
+        askLyrics(nextItem, nextDuration)
+        val lyricTailFloor = lyricSpans[currentItem.mediaId]?.spans
+            ?.maxOfOrNull { it.end }
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { it + 1.25 }
+            ?: 0.0
+        val incomingFirstLyricCeiling = lyricSpans[nextItem.mediaId]?.spans
+            ?.minOfOrNull { it.start }
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: Double.POSITIVE_INFINITY
         // The DJ planner is Automix now; there is no separate mode switch.
         val advanced = true
 
@@ -1120,6 +1139,8 @@ class CrossfadeController(
             fadeSeconds = fallbackSeconds,
             mode = CrossfadeMode.SMART,
             advanced = advanced,
+            protectedTailFloor = lyricTailFloor,
+            incomingFirstVocalCeiling = incomingFirstLyricCeiling,
         )
         // One line per distinct verdict rather than one per 250ms tick, so the
         // log says what the planner decided for this pair without burying it.
@@ -1143,7 +1164,7 @@ class CrossfadeController(
 
         // The loop mix first: a pair it can do never reaches the blend below.
         val loop = loopPlanFor(
-            player, currentItem, nextItem, currentAnalysis, nextAnalysis, duration, nextDuration, analysisState,
+            player, currentItem, nextItem, currentAnalysis, nextAnalysis, duration, nextDuration, analysisState, lyricTailFloor,
         )
         if (loop != null && nextStreamReady(nextItem)) {
             val loopStartMs = (loop.out.loopStart * 1000).roundToLong()
@@ -1685,10 +1706,11 @@ class CrossfadeController(
         rideFilters(0f, outgoingAt.takeIf { it > 0f }?.coerceAtMost(1f))
         if (rampSteps > 0) rampOutgoing(out)
 
-        // Wait for the track to actually reach the fade point. [fadeEndMs] is
-        // the track's own duration in standard mode, or a Automix plan's
-        // analyzed mix-out anchor when it ends before the file does.
-        val atFadePoint = fadeEndMs <= 0L || fadeEndMs - out.currentPosition <= fadeMs
+        // Wait for the track to actually reach the fade point. Use the smoothed
+        // clock on SMART blends so beat-matched entries trigger within ~4ms of
+        // the exact downbeat instead of quantizing to coarse player ticks.
+        val currentOutPos = if (smartFadeActive) outClock.read(out) else out.currentPosition.toDouble()
+        val atFadePoint = fadeEndMs <= 0L || fadeEndMs - currentOutPos <= fadeMs
         if (!atFadePoint) return
         if (ready) {
             startFade()
@@ -2421,6 +2443,7 @@ class CrossfadeController(
         durationMs: Long,
         nextDurationMs: Long,
         state: SmartAnalysis,
+        protectedTailFloor: Double = 0.0,
     ): LoopMix.Plan? {
         val pair = "${current.mediaId}->${next.mediaId}"
         loopRefusalFor(player, current, next, state)?.let { why ->
@@ -2451,6 +2474,7 @@ class CrossfadeController(
             earliestOutSec = player.currentPosition / 1000.0 + LOOP_SETUP_SECONDS,
             sungOut = outLyrics.spans,
             sungIn = inLyrics.spans,
+            protectedTailFloor = protectedTailFloor,
             why = why,
         )
         loopPlanKey = key
@@ -3195,6 +3219,16 @@ class CrossfadeController(
                 filters.incomingEcho(delaySeconds, send, dry)
             }
         }
+
+        override fun incomingVocalDip(gainDb: Float) {
+            if (!aimIncoming) return
+            if (handedOff) filters.incomingVocalDip(gainDb) else filters.outgoingVocalDip(gainDb)
+        }
+
+        override fun outgoingVocalDip(gainDb: Float) {
+            if (!aimOutgoing) return
+            if (handedOff) filters.outgoingVocalDip(gainDb) else filters.incomingVocalDip(gainDb)
+        }
     }
 
     /**
@@ -3335,6 +3369,13 @@ class CrossfadeController(
      * before, so nothing changes for a pair that doesn't collide or for either
      * track lacking a vocal mask.
      */
+    /** Transparent 1.9 kHz vocal-pocket cut (dB) on the outgoing deck when voices collide. */
+    private fun vocalPocketDb(progress: Float, clash: Double): Float {
+        if (clash <= 0.02) return 0f
+        val p = progress.coerceIn(0f, 1f).toDouble()
+        return (-VOCAL_POCKET_MAX_DIP_DB * clash.coerceIn(0.0, 1.0) * p.pow(0.65)).toFloat()
+    }
+
     private fun rideVocalSeparation(progress: Float) {
         val amount = render.vocalOverlap.coerceIn(0.0, 1.0)
         if (amount <= 0.0) {
@@ -3342,18 +3383,17 @@ class CrossfadeController(
             return
         }
         val open = TransitionFilterProcessor.OPEN_HZ.toDouble()
-        // Both endpoints scaled by the collision, so a marginal clash is nudged
-        // and a full one is properly separated, rather than everything getting
-        // the same treatment at different speeds.
         val floor = glide(open, VOCAL_SEPARATION_FLOOR_HZ, amount)
         tracks.outgoing(
             glide(open, floor, progress.toDouble().pow(FILTER_SWEEP_SHAPE)).toFloat(),
             TransitionFilterProcessor.OFF_HZ,
         )
+        tracks.outgoingVocalDip(vocalPocketDb(progress, amount))
         tracks.incoming(
             TransitionFilterProcessor.OPEN_HZ,
             entryHighPass(progress, amount, VOCAL_SEPARATION_HIGH_PASS_HZ, ENTRY_OPEN_BY),
         )
+        tracks.incomingVocalDip(0f)
     }
 
     /**
@@ -3411,7 +3451,9 @@ class CrossfadeController(
         // once, on a beat — only one kick is ever playing.
         val handover = ((progress - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
         tracks.outgoing(cutoff.toFloat(), bassCutoff(handover))
+        tracks.outgoingVocalDip(vocalPocketDb(progress, render.clash))
         tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(entryCorner, bassCutoff(1.0 - handover)))
+        tracks.incomingVocalDip(0f)
     }
 
     /**
@@ -3444,7 +3486,9 @@ class CrossfadeController(
             render.vocalEntryOpenBy,
         )
         tracks.outgoing(outgoingTone, bassCutoff(handover))
+        tracks.outgoingVocalDip(vocalPocketDb(progress, render.clash))
         tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(incomingEntry, bassCutoff(1.0 - handover)))
+        tracks.incomingVocalDip(0f)
     }
 
     /**
@@ -3526,7 +3570,9 @@ class CrossfadeController(
             ),
         )
         tracks.incoming(TransitionFilterProcessor.OPEN_HZ, entry)
+        tracks.incomingVocalDip(0f)
         tracks.outgoing(blendExitLowPass(progress, clash), bassCutoff(handover))
+        tracks.outgoingVocalDip(vocalPocketDb(progress, clash))
     }
 
     /**
@@ -4239,7 +4285,10 @@ class CrossfadeController(
          * below the presence and sibilance a lead vocal is picked out by, and
          * above enough of its body that the track still reads as itself.
          */
-        const val VOCAL_SEPARATION_FLOOR_HZ = 1_600.0
+        /** Max vocal-presence mid-band dip (dB) carved into the outgoing deck on vocal collision. */
+        const val VOCAL_POCKET_MAX_DIP_DB = 7.5
+
+        const val VOCAL_SEPARATION_FLOOR_HZ = 2_000.0
 
         /**
          * Where the incoming track's high-pass starts in [rideVocalSeparation].
@@ -4294,8 +4343,8 @@ class CrossfadeController(
         const val BLEND_ENTRY_CLASH_OPEN_BY = 0.7
 
         /** Where [BLEND_EXIT_FROM] and [BLEND_EXIT_LOW_PASS_HZ] go at a full collision. */
-        const val BLEND_EXIT_CLASH_FROM = 0.12
-        const val BLEND_EXIT_CLASH_LOW_PASS_HZ = 1_100.0
+        const val BLEND_EXIT_CLASH_FROM = 0.14
+        const val BLEND_EXIT_CLASH_LOW_PASS_HZ = 1_550.0
 
         /**
          * Where the outgoing track starts losing its top on a beat-matched
@@ -4351,7 +4400,11 @@ class CrossfadeController(
          * is ready, not about a control loop's step size.
          */
         const val ARM_STEP_MS = 40L
-        const val FADE_STEP_MS = 30L
+        /** Fine-grained arming cadence right before beat 1 so beatmatched blends launch within ~4ms. */
+        const val ARM_FINE_WINDOW_MS = 600L
+        const val ARM_FINE_STEP_MS = 8L
+        /** ~60Hz automation for silky fader, EQ, and filter rides. */
+        const val FADE_STEP_MS = 16L
 
         /** A new position report landed somewhere in the last fade tick; half of one is the best guess. */
         const val HALF_TICK_NANOS = FADE_STEP_MS * 500_000L

@@ -79,16 +79,35 @@ class LoopMixTest {
 
     @Test
     fun prefersBarsTheVocalMaskCallsInstrumental() {
-        // sung throughout except 150-170 s on the way out and 20-35 s on the way in
-        val out = analysis(120.0, 200.0, listOf(vocals(130.0, 200.0, 0.8f, listOf(150.0 to 170.0))))
-        val inn = analysis(120.0, 180.0, listOf(vocals(0.0, 45.0, 0.8f, listOf(20.0 to 35.0))))
+        // Outgoing: sung until 176s, then clean instrumental outro 176-198s.
+        // Incoming: clean instrumental intro 0-18s, then sung from 18s onward.
+        val out = analysis(120.0, 200.0, listOf(vocals(155.0, 200.0, 0.8f, listOf(176.0 to 200.0))))
+        val inn = analysis(120.0, 180.0, listOf(vocals(0.0, 35.0, 0.8f, listOf(0.0 to 18.0))))
         val plan = assertNotNull(plan(out, inn, null, null))
-        assertTrue(plan.out.loopStart >= 150)
-        assertTrue(plan.out.loopEnd <= 170 + 0.8)
+        assertTrue(plan.out.loopStart >= 176)
+        assertTrue(plan.out.loopEnd <= 199.5)
         assertTrue(plan.out.vocal <= LoopMix.MAX_SUNG_SHARE)
-        assertTrue(plan.inn.loopStart >= 20)
-        assertTrue(plan.inn.loopEnd <= 35 + 0.8)
+        assertTrue(plan.inn.loopStart >= 0.0)
+        assertTrue(plan.inn.loopEnd <= 18.0 + 0.8)
         assertEquals(LoopMix.Check.MASK, plan.out.checkedBy)
+    }
+
+    @Test
+    fun refusesToSkipFinalVocalChorusToGrabAnEarlierBreak() {
+        // Instrumental break at 155-170s, but final vocal chorus runs 170-198s:
+        // LoopMix must NEVER hijack the song before its final vocal finishes.
+        val out = analysis(120.0, 200.0, listOf(vocals(140.0, 200.0, 0.8f, listOf(155.0 to 170.0))))
+        val inn = analysis(120.0, 180.0, listOf(vocals(0.0, 35.0, 0.8f, listOf(0.0 to 18.0))))
+        assertNull(plan(out, inn, null, null))
+    }
+
+    @Test
+    fun refusesHarmonicKeyClashWhenKeysAreConfident() {
+        val out = analysis(120.0, 200.0).copy(key = "C major", keyConfidence = 0.85)
+        val clash = analysis(120.0, 180.0).copy(key = "F♯ major", keyConfidence = 0.85)
+        val relative = analysis(120.0, 180.0).copy(key = "A minor", keyConfidence = 0.85)
+        assertNull(plan(out, clash))
+        assertNotNull(plan(out, relative))
     }
 
     @Test
@@ -232,47 +251,61 @@ class LoopMixTest {
     }
 
     @Test
-    fun skipsALoopASyncedLineOverlapsAndOneALineIsStillEndingInto() {
-        // out song: sung until 172.2 s, then a line from 189 s; the latest clean 4 bars end before 189
-        val sung = listOf(LoopMix.Span(150.0, 172.2), LoopMix.Span(189.0, 199.0))
+    fun skipsALoopASyncedLineOverlapsAndStartsAfterTheLastSungLine() {
+        // Outgoing song: sung until 182.2s, followed by a clean instrumental outro 182.2..200s.
+        val sung = listOf(LoopMix.Span(150.0, 172.2), LoopMix.Span(175.0, 182.2))
         val plan = assertNotNull(plan(analysis(120.0, 200.0), analysis(120.0, 180.0), sung, clear))
         for (span in sung) assertTrue(plan.out.loopStart - 0.3 >= span.end || plan.out.loopEnd <= span.start)
+        assertTrue(plan.out.loopStart >= 182.2)
         assertEquals(LoopMix.Check.LYRICS, plan.out.checkedBy)
     }
 
     @Test
+    fun refusesLoopMixWhenSyncedLyricsContinueToTheEnd() {
+        val sung = listOf(LoopMix.Span(150.0, 172.2), LoopMix.Span(189.0, 199.0))
+        assertNull(plan(analysis(120.0, 200.0), analysis(120.0, 180.0), sung, clear))
+    }
+
+    @Test
     fun callsASoftVerseSung() {
-        // mask 0.3 everywhere but 176-186 s, as Afsos measured
-        val out = analysis(120.0, 200.0, listOf(vocals(130.0, 200.0, 0.3f, listOf(176.0 to 186.0))))
+        // Soft verse (mask 0.3) until 186s, then instrumental outro 186-199.5s.
+        val out = analysis(120.0, 200.0, listOf(vocals(155.0, 200.0, 0.3f, listOf(186.0 to 199.5))))
         val plan = assertNotNull(plan(out, analysis(120.0, 180.0), null, clear))
-        assertTrue(plan.out.loopStart >= 176.5)
-        assertTrue(plan.out.loopEnd <= 186)
+        assertTrue(plan.out.loopStart >= 186.0)
+        assertTrue(plan.out.loopEnd <= 199.5)
         assertEquals(LoopMix.Check.MASK, plan.out.checkedBy)
     }
 
     @Test
-    fun fallsBackToA1BarLoopWhenOnlyOneCleanBarExists() {
-        // sung everywhere in the search but 180.5-182.5 (one bar)
-        val sung = listOf(LoopMix.Span(100.0, 180.2), LoopMix.Span(182.6, 199.0))
-        val plan = assertNotNull(plan(analysis(120.0, 200.0), analysis(120.0, 180.0), sung, clear))
-        assertEquals(1, plan.out.bars)
-        assertEquals(4 * 0.5, plan.out.loopEnd - plan.out.loopStart, 1e-9)
+    fun fallsBackTo2BarLoopAndRefusesChoppy1BarStutters() {
+        // Clean 2-bar outro (4s at 120 BPM): 194.5..198.5 after final lyric at 194.0.
+        val twoBarSung = listOf(LoopMix.Span(150.0, 194.0))
+        val twoBarPlan = assertNotNull(plan(analysis(120.0, 200.0), analysis(120.0, 180.0), twoBarSung, clear))
+        assertEquals(2, twoBarPlan.out.bars)
+
+        // Only 1 clean bar exists at the end (196.5..198.5): refused so planner uses clean DJ blend instead.
+        val oneBarSung = listOf(LoopMix.Span(150.0, 196.0))
+        assertNull(plan(analysis(120.0, 200.0), analysis(120.0, 180.0), oneBarSung, clear))
     }
 
     @Test
     fun anOpenLinesGuessedTailIsLeftToTheMask() {
-        // Line-synced lyrics: a line every 8 s from 140 s, none with an end, so each reads as
-        // sung until the next. The mask says the singing stops 3 s into each line.
-        val lines = (0 until 8).map { LoopMix.Line((140_000 + it * 8_000).toLong(), null, blank = false) }
+        // Line-synced lyrics: last line starts at 184s with no stated end, so its guessed
+        // tail stretches to 194s; only the first 2s (184..186s) are certain, and the mask
+        // confirms vocals stop at 187s leaving a clean 4-bar outro from 187..199s.
+        val lines = listOf(
+            LoopMix.Line(176_000L, null, blank = false),
+            LoopMix.Line(184_000L, null, blank = false),
+        )
         val spans = LoopMix.sungSpans(lines)
-        val quiet = (0 until 8).map { (140.0 + it * 8 + 3) to (140.0 + it * 8 + 8) }
-        val out = analysis(120.0, 200.0, listOf(vocals(130.0, 200.0, 0.8f, quiet)))
+        val quiet = listOf(187.0 to 199.5)
+        val out = analysis(120.0, 200.0, listOf(vocals(160.0, 200.0, 0.8f, quiet)))
         val plan = assertNotNull(plan(out, analysis(120.0, 180.0), spans, clear))
         assertEquals(LoopMix.Check.LYRICS_AND_MASK, plan.out.checkedBy)
         // never over a line's first words
         for (span in spans) assertTrue(plan.out.loopStart - 0.3 >= span.certainUntil || plan.out.loopEnd <= span.start)
         // and without a mask, the guessed tails still block it
-        assertNull(plan(analysis(120.0, 200.0, quiet = listOf(176.0 to 200.0)), analysis(120.0, 180.0), spans, clear))
+        assertNull(plan(analysis(120.0, 200.0, quiet = listOf(196.0 to 200.0)), analysis(120.0, 180.0), spans, clear))
     }
 
     @Test

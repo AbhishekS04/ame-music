@@ -1,6 +1,7 @@
 package com.abhishek.ame.music.data.webdav
 
 import com.abhishek.ame.music.data.model.Song
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
 /**
@@ -90,6 +91,19 @@ object WebDavConfig {
     }
 }
 
-/** Publishes the saved server's credentials to the shared HTTP client. */
-fun WebDavAuth.update(url: String, username: String, password: String) =
-    update(WebDavConfig.hostOf(url), WebDavConfig.basicAuthHeader(username, password))
+/** Publishes the saved server's credentials and exact origin/path scope to the shared HTTP client. */
+fun WebDavAuth.update(url: String, username: String, password: String) {
+    val header = WebDavConfig.basicAuthHeader(username, password)
+    val parsed = WebDavConfig.normalizeUrl(url).toHttpUrlOrNull()
+    if (parsed == null || header.isNullOrBlank()) {
+        update(null, null)
+    } else {
+        updateOrigin(
+            scheme = parsed.scheme,
+            host = parsed.host,
+            port = parsed.port,
+            basePath = parsed.encodedPath,
+            header = header,
+        )
+    }
+}

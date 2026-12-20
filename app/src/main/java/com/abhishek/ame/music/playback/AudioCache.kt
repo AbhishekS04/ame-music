@@ -165,6 +165,12 @@ object AudioCache {
      */
     private const val PREFETCH_DELAY_MS = 8_000L
 
+    /**
+     * Brief settle before Automix pulls full-track Opus copies for analysis, so
+     * a newly tapped track gets uncontended radio bandwidth for its first chunk.
+     */
+    private const val ANALYSIS_HEAD_DELAY_MS = 2_500L
+
     /** How long to leave the player alone with an entry before trying again. */
     private const val RETRY_DELAY_MS = 5_000L
 
@@ -1922,6 +1928,8 @@ object AudioCache {
         if (!analysisHeadsInFlight.add(videoId)) return
         scope.launch {
             try {
+                // Give ExoPlayer's initial chunk uncontended bandwidth on track tap.
+                delay(ANALYSIS_HEAD_DELAY_MS)
                 val total = runCatching { StreamResolver.contentLength(videoId) }
                     .onFailure {
                         TrackLog.w(TAG, "contentLength failed for $videoId: ${it.message}", videoId)

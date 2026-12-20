@@ -147,7 +147,11 @@ class ChunkedDataSource(
      */
     private fun report(spec: DataSpec, e: Exception) {
         if (reportRefusal && e is HttpDataSource.InvalidResponseCodeException) {
-            StreamResolver.onPlaybackRefused(spec.uri.toString(), e.responseCode)
+            val url = spec.uri.toString()
+            StreamResolver.onPlaybackRefused(url, e.responseCode)
+            if (e.responseCode == 403 || e.responseCode == 404 || e.responseCode == 410) {
+                StreamChoice.forgetUrl(url)
+            }
         }
     }
 

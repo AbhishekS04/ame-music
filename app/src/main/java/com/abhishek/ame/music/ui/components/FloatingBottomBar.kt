@@ -13,11 +13,13 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
@@ -49,13 +51,13 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abhishek.ame.music.data.settings.AppSettings
 import com.abhishek.ame.music.ui.haptics.Haptic
 import com.abhishek.ame.music.ui.haptics.rememberHaptics
+import com.abhishek.ame.music.ui.components.BAR_GUTTER
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
@@ -115,7 +117,7 @@ private val GESTURE_BAR_FLOOR = 15.dp
  * numbers are a pair: change one and the bar's height moves unless the other
  * moves against it.
  */
-internal val TAB_VERTICAL_PADDING = 6.5.dp
+internal val TAB_VERTICAL_PADDING = 8.dp
 
 /** The gap between a tab's glyph and its label, in both bars. */
 internal val TAB_ICON_LABEL_GAP = 1.dp
@@ -196,48 +198,11 @@ fun FloatingBottomBar(
     val haptics = rememberHaptics()
     val density = LocalDensity.current
     val currentSelectedIndex by rememberUpdatedState(selectedIndex)
-
-    var rowSize by remember { mutableStateOf(IntSize.Zero) }
     val gapPx = with(density) { 6.dp.toPx() }
     val n = tabs.size
-
-    // With weight(1f) + spacedBy(gap):
-    //   tabWidth = (rowWidth - gap*(n-1)) / n
-    //   tab i left edge = i * (tabWidth + gap) = i * (rowWidth + gap) / n
-    val tabWidthPx = if (rowSize.width > 0 && n > 0) {
-        (rowSize.width - gapPx * (n - 1)) / n
-    } else 0f
-    val tabStepPx = if (rowSize.width > 0 && n > 0) {
-        (rowSize.width + gapPx) / n
-    } else 0f
-
-    // The drag below runs in one coroutine for the life of the bar, so it
-    // reads everything that can change under it through these. Read plainly,
-    // each would stay what it was on the first touch.
-    val currentTabStepPx by rememberUpdatedState(tabStepPx)
     val currentLastIndex by rememberUpdatedState(tabs.lastIndex)
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
-
-    val pillTargetPx = if (tabStepPx > 0f) {
-        selectedIndex * tabStepPx + dragOffset
-    } else 0f
-
-    val animatedPillOffset by animateFloatAsState(
-        targetValue = pillTargetPx,
-        animationSpec = glassSpec,
-        label = "pillOffset",
-    )
-
-    // How much of a tab's stride is still ahead of the indicator: 0 at rest,
-    // toward 1 in the middle of a move or under a drag that has run away from
-    // it. The stretch below is a function of this and nothing else, which is
-    // what keeps it honest — the shape can only be deformed while it is
-    // actually behind where it is going.
-    val lag = if (tabStepPx > 0f) {
-        (abs(pillTargetPx - animatedPillOffset) / tabStepPx).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
+    var rowHeightPx by remember { mutableIntStateOf(0) }
 
     var lastHapticTab by remember { mutableIntStateOf(selectedIndex) }
 
@@ -246,12 +211,13 @@ fun FloatingBottomBar(
         lastHapticTab = selectedIndex
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .windowInsetsPadding(floatingBarInsets)
-            .padding(horizontal = NAV_BAR_GUTTER)
+            .padding(horizontal = BAR_GUTTER)
             .padding(bottom = NAV_BAR_LIFT)
             .fillMaxWidth()
+            .heightIn(min = 60.dp)
             .clip(pillShape)
             .then(
                 if (reduceDynamicBlur) {
@@ -267,19 +233,33 @@ fun FloatingBottomBar(
             )
             .border(GLASS_EDGE_WIDTH, GLASS_EDGE_COLOR, pillShape)
             .padding(horizontal = PILL_INSET, vertical = PILL_INSET),
+        contentAlignment = Alignment.CenterStart,
     ) {
+        val innerWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val tabWidthPx = if (n > 0) (innerWidthPx - gapPx * (n - 1)).coerceAtLeast(0f) / n else 0f
+        val tabStepPx = if (n > 0) (innerWidthPx + gapPx) / n else 0f
+        val currentTabStepPx by rememberUpdatedState(tabStepPx)
+        val pillTargetPx = selectedIndex * tabStepPx + dragOffset
+
+        val animatedPillOffset by animateFloatAsState(
+            targetValue = pillTargetPx,
+            animationSpec = glassSpec,
+            label = "pillOffset",
+        )
+        val lag = if (tabStepPx > 0f) {
+            (abs(pillTargetPx - animatedPillOffset) / tabStepPx).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val pillHeightDp = if (rowHeightPx > 0) with(density) { rowHeightPx.toDp() } else 52.dp
+
         if (tabWidthPx > 0f) {
             Box(
                 modifier = Modifier
                     .width(with(density) { tabWidthPx.toDp() })
-                    .height(with(density) { rowSize.height.toDp() })
+                    .height(pillHeightDp)
                     .graphicsLayer {
                         translationX = animatedPillOffset
-                        // Around its own centre, so the indicator draws out
-                        // both ways rather than growing a tail off one edge —
-                        // a leading edge that ran ahead of the glyph it is
-                        // meant to be behind would read as two things moving,
-                        // not one thing stretching.
                         scaleX = 1f + lag * STRETCH
                         scaleY = 1f - lag * STRETCH * SQUASH
                     }
@@ -291,12 +271,9 @@ fun FloatingBottomBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .onSizeChanged { rowSize = it }
+                .heightIn(min = 52.dp)
+                .onSizeChanged { rowHeightPx = it.height }
                 .pointerInput(Unit) {
-                    // Every drag measures from the tab selected when it starts.
-                    // A stale index here measured them all from the tab the bar
-                    // first opened on: a drag right of it still landed, while
-                    // one to the left clamped back onto it and read as no change.
                     var totalDrag = 0f
                     var dragStartIndex = currentSelectedIndex
                     detectHorizontalDragGestures(

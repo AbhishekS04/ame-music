@@ -19,6 +19,8 @@ constexpr double kPi = 3.14159265358979323846;
 
 /** Pre-allocated audio-thread working buffer size (matches PrecisionAudioSink::DEFAULT_CAPACITY_FRAMES). */
 constexpr int kInitialBlockFrames = 4096;
+/** Equal-power micro-crossfade across loop wraps (~11ms) so bar repeats never click. */
+constexpr double kLoopSeamSeconds = 0.011;
 /** Maximum safe double-to-int64 conversion ceiling (well below INT64_MAX). */
 constexpr double kMaxInt64Release = 4.0e18;
 
@@ -121,6 +123,45 @@ int64_t Deck::sampleAt(int64_t unwrapped) const {
   }
   const int64_t available = int64_t(std::min(left.size(), right.size()));
   return (index >= 0 && index < available) ? index : -1;
+}
+
+void Deck::readSample(int64_t unwrapped, int64_t seamFrames, float& outL, float& outR) const {
+  const int64_t index = sampleAt(unwrapped);
+  if (index < 0) {
+    outL = 0.f;
+    outR = 0.f;
+    return;
+  }
+  float l = left[index];
+  float r = right[index];
+
+  // Smooth equal-power loop-wrap splice: over the final [seamFrames] before any
+  // wrap (never on the final release pass), blend into the actual pre-roll audio
+  // immediately preceding [loopStart] so waveform phase & slope match seamlessly.
+  const int64_t length = loopEnd - loopStart;
+  const int64_t safeSeam = std::min(seamFrames, length / 8);
+  if (safeSeam > 8 && loopStart >= safeSeam && unwrapped >= loopStart) {
+    const bool willRelease = IsFiniteDouble(releaseAt) && releaseAt < kMaxInt64Release &&
+                             double(unwrapped + safeSeam) >= releaseAt;
+    if (!willRelease) {
+      const int64_t pos = (unwrapped - loopStart) % length;
+      const int64_t fadeStart = length - safeSeam;
+      if (pos >= fadeStart) {
+        const int64_t preIndex = loopStart - safeSeam + (pos - fadeStart);
+        const int64_t available = int64_t(std::min(left.size(), right.size()));
+        if (preIndex >= 0 && preIndex < available) {
+          const double t = double(pos - fadeStart) / double(safeSeam);
+          const float angle = float(t * (kPi * 0.5));
+          const float gOut = std::cos(angle);
+          const float gIn = std::sin(angle);
+          l = l * gOut + left[preIndex] * gIn;
+          r = r * gOut + right[preIndex] * gIn;
+        }
+      }
+    }
+  }
+  outL = l;
+  outR = r;
 }
 
 double Deck::trackSecondsAt(double unwrapped, double sampleRate) const {
@@ -259,6 +300,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   const double startTime = deck.knotTimes.front() / sr - deck.preroll - outLatency / sr;
   const double frameStart = double(frame);
   const double frameEnd = double(frame + frames);
+  const int64_t seamFrames = std::max<int64_t>(0, int64_t(std::llround(kLoopSeamSeconds * sr)));
   if (!deck.started) {
     if (blockEnd <= startTime) return;
     // Seeded at this block's start, its read pointer the stretch's own latency
@@ -275,9 +317,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     }
     const int64_t first = int64_t(std::llround(deck.readPos)) - seekLength;
     for (int i = 0; i < seekLength; ++i) {
-      const int64_t index = deck.sampleAt(first + i);
-      inLeft_[i] = index >= 0 ? deck.left[index] : 0.f;
-      inRight_[i] = index >= 0 ? deck.right[index] : 0.f;
+      deck.readSample(first + i, seamFrames, inLeft_[i], inRight_[i]);
     }
     float* seekInput[2] = {inLeft_.data(), inRight_.data()};
     deck.stretch.reset();
@@ -317,9 +357,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   }
   const int64_t readFrom = int64_t(std::floor(deck.readPos));
   for (int i = 0; i < inputSamples; ++i) {
-    const int64_t index = deck.sampleAt(readFrom + i);
-    inLeft_[i] = index >= 0 ? deck.left[index] : 0.f;
-    inRight_[i] = index >= 0 ? deck.right[index] : 0.f;
+    deck.readSample(readFrom + i, seamFrames, inLeft_[i], inRight_[i]);
   }
   deck.readPos += double(inputSamples);
 

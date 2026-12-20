@@ -211,6 +211,9 @@ object LyricsRepository {
             LyricsSource.PAXSENIX_SPOTIFY -> PaxSenix.spotifyLyrics(title, artist, durationMs)
             LyricsSource.PAXSENIX_MUSIXMATCH -> PaxSenix.musixmatchLyrics(title, artist, durationMs)
             LyricsSource.KUGOU -> KuGou.lyrics(title, artist, durationMs, album)
+            LyricsSource.NETEASE -> NetEaseLyrics.lyrics(title, artist, durationMs)
+            LyricsSource.JIOSAAVN -> JioSaavnLyrics.lyrics(title, artist, durationMs)
+            LyricsSource.LYRICS_OVH -> LyricsOvhLyrics.lyrics(title, artist)
             LyricsSource.MEGALOBIZ -> Megalobiz.lyrics(title, artist)
             LyricsSource.GENIUS -> Genius.lyrics(title, artist)
         }

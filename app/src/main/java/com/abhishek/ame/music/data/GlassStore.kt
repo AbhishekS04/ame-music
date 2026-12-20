@@ -1,12 +1,13 @@
 package com.abhishek.ame.music.data
 
-import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import androidx.annotation.StringRes
 import com.abhishek.ame.music.R
+import com.abhishek.ame.music.ui.glass.DeviceGlassTier
 import com.abhishek.ame.music.ui.glass.GlassEffectConfig
 import com.abhishek.ame.music.ui.glass.GlassStyle
+import com.abhishek.ame.music.ui.glass.detectDeviceGlassTier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,35 +39,50 @@ enum class GlassProfile(
      * falls back to on phones that cannot run the shaders. Costs about as much
      * as drawing a rectangle, because that is what it is.
      */
-    Performance("performance", R.string.glass_performance, R.string.glass_performance_note),
-
-    /** The app's own look: what everything here was designed against. */
-    Balanced("balanced", R.string.glass_balanced, R.string.glass_balanced_note),
-
     /**
-     * Deeper frost, stronger refraction, and the dispersion at the edges.
-     *
-     * The parts that read as real glass in a still image and are the first to
-     * cost frames on a phone with anything else going on.
+     * Clean tinted glass with nothing sampled from behind it.
+     * Costs about as much as drawing a rectangle.
      */
-    Quality("quality", R.string.glass_quality, R.string.glass_quality_note);
+    Translucent("translucent", R.string.glass_performance, R.string.glass_performance_note),
+
+    /** Solid frosted blur without refractive lens bending or chromatic distortion. */
+    Frost("frost", R.string.glass_frost, R.string.glass_frost_note),
+
+    /** Full Liquid Glass: refractive lens, vibrancy, blurred backdrop, and specular rim. */
+    Full("full", R.string.glass_full, R.string.glass_full_note);
 
     /** The material this profile means, before any of the sliders. */
     fun config(): GlassEffectConfig = when (this) {
-        Performance -> GlassEffectConfig(
+        Translucent -> GlassEffectConfig(
             style = GlassStyle.TRANSPARENT,
-            surfaceOpacity = 0.55f,
+            highlightOpacity = 0.26f,
+            surfaceOpacity = 0.86f,
+            freezeOnScroll = true,
+            richFrostColors = true,
         )
 
-        Balanced -> GlassEffectConfig()
-
-        Quality -> GlassEffectConfig(
-            vibrancy = 1.4f,
-            blurRadius = 4f,
-            lensHeight = 0.5f,
-            lensAmount = 0.8f,
-            chromaticAberration = true,
+        Frost -> GlassEffectConfig(
+            style = GlassStyle.BLUR,
+            vibrancy = 1.50f,
+            blurRadius = 22f,
+            lensHeight = 0f,
+            lensAmount = 0f,
+            highlightOpacity = 0.24f,
+            surfaceOpacity = 0.58f,
+            freezeOnScroll = true,
+            richFrostColors = true,
         )
+
+        Full -> GlassEffectConfig()
+    }
+
+    companion object {
+        fun fromKey(key: String?): GlassProfile? = when (key) {
+            "translucent", "performance" -> Translucent
+            "frost" -> Frost
+            "full", "balanced", "quality" -> Full
+            else -> null
+        }
     }
 }
 
@@ -86,8 +102,10 @@ class GlassStore(private val context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
 
+    val deviceTier: DeviceGlassTier = detectDeviceGlassTier(context)
+
     private val _profile = MutableStateFlow(
-        GlassProfile.entries.firstOrNull { it.key == prefs.getString(KEY_PROFILE, null) }
+        GlassProfile.fromKey(prefs.getString(KEY_PROFILE, null))
             ?: defaultProfile(context),
     )
     val profile: StateFlow<GlassProfile> = _profile.asStateFlow()
@@ -132,6 +150,26 @@ class GlassStore(private val context: Context) {
     fun setMiniPlayerEnabled(value: Boolean) = putBoolean(KEY_MINI_PLAYER, value)
 
     fun setNavBarEnabled(value: Boolean) = putBoolean(KEY_NAV_BAR, value)
+
+    fun setStyle(style: GlassStyle) {
+        prefs.edit().putString(KEY_STYLE, style.name).apply()
+        _config.value = read()
+    }
+
+    fun setBackdropScaleOverride(scale: Float?) {
+        val edit = prefs.edit()
+        if (scale == null) {
+            edit.remove(KEY_BACKDROP_SCALE)
+        } else {
+            edit.putFloat(KEY_BACKDROP_SCALE, scale.coerceIn(0.20f, 1f))
+        }
+        edit.apply()
+        _config.value = read()
+    }
+
+    fun setFreezeOnScroll(value: Boolean) = putBoolean(KEY_FREEZE_ON_SCROLL, value)
+
+    fun setRichFrostColors(value: Boolean) = putBoolean(KEY_RICH_FROST, value)
 
     /** How strongly the selected tab is washed; see [read]. */
     fun setPuckOpacity(value: Float) = putFloat(KEY_PUCK, value)
@@ -213,7 +251,7 @@ class GlassStore(private val context: Context) {
             clear()
             writeAllPrefs(this, values)
         }.apply()
-        _profile.value = GlassProfile.entries.firstOrNull { it.key == prefs.getString(KEY_PROFILE, null) }
+        _profile.value = GlassProfile.fromKey(prefs.getString(KEY_PROFILE, null))
             ?: defaultProfile(context)
         _config.value = read()
         _barFolds.value = prefs.getBoolean(KEY_BAR_FOLDS, true)
@@ -238,6 +276,15 @@ class GlassStore(private val context: Context) {
      */
     private fun read(): GlassEffectConfig {
         val base = _profile.value.config()
+        val storedStyle = prefs.getString(KEY_STYLE, null)?.let { saved ->
+            GlassStyle.entries.firstOrNull { it.name == saved }
+        }
+        val scaleOverride = if (prefs.contains(KEY_BACKDROP_SCALE)) {
+            prefs.getFloat(KEY_BACKDROP_SCALE, 0.5f).coerceIn(0.20f, 1f)
+        } else {
+            base.backdropScaleOverride
+        }
+        val defaultFreezeOnScroll = base.freezeOnScroll || deviceTier != DeviceGlassTier.HIGH
         return base.copy(
             globalEnabled = prefs.getBoolean(KEY_GLOBAL_ENABLED, base.globalEnabled),
             vibrancy = prefs.getFloat(KEY_VIBRANCY, base.vibrancy),
@@ -248,6 +295,10 @@ class GlassStore(private val context: Context) {
             highlightOpacity = prefs.getFloat(KEY_RIM, base.highlightOpacity),
             chromaticAberration = prefs.getBoolean(KEY_DISPERSION, base.chromaticAberration),
             depthEffect = prefs.getBoolean(KEY_DEPTH, base.depthEffect),
+            style = storedStyle ?: base.style,
+            backdropScaleOverride = scaleOverride,
+            freezeOnScroll = prefs.getBoolean(KEY_FREEZE_ON_SCROLL, defaultFreezeOnScroll),
+            richFrostColors = prefs.getBoolean(KEY_RICH_FROST, base.richFrostColors),
             playerEnabled = prefs.getBoolean(KEY_PLAYER, base.playerEnabled),
             miniPlayerEnabled = prefs.getBoolean(KEY_MINI_PLAYER, base.miniPlayerEnabled),
             navBarEnabled = prefs.getBoolean(KEY_NAV_BAR, base.navBarEnabled),
@@ -269,15 +320,10 @@ class GlassStore(private val context: Context) {
         )
     }
 
-    private fun defaultProfile(context: Context): GlassProfile {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val isLowRam = am?.isLowRamDevice == true
-        val isOldAndroid = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-        return if (isLowRam || isOldAndroid) {
-            GlassProfile.Performance
-        } else {
-            GlassProfile.Balanced
-        }
+    private fun defaultProfile(context: Context): GlassProfile = when (detectDeviceGlassTier(context)) {
+        DeviceGlassTier.LOW -> GlassProfile.Translucent
+        DeviceGlassTier.MID -> GlassProfile.Frost
+        DeviceGlassTier.HIGH -> GlassProfile.Full
     }
 
     companion object {
@@ -306,6 +352,10 @@ class GlassStore(private val context: Context) {
         const val KEY_NAV_BAR = "nav_bar"
         const val KEY_BAR_FOLDS = "bar_folds"
         const val KEY_PUCK = "puck"
+        const val KEY_STYLE = "style"
+        const val KEY_BACKDROP_SCALE = "backdrop_scale"
+        const val KEY_FREEZE_ON_SCROLL = "freeze_on_scroll"
+        const val KEY_RICH_FROST = "rich_frost"
         const val KEY_TINT_HUE = "tint_hue"
         const val KEY_TINT_SYSTEM = "tint_system"
         const val KEY_TINT_STRENGTH = "tint_strength"

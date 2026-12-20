@@ -12,14 +12,18 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -51,6 +55,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
@@ -325,6 +330,8 @@ fun PlayerDrawer(
         }
     }
 
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -345,6 +352,9 @@ fun PlayerDrawer(
     ) {
         Box(
             modifier = Modifier
+                .statusBarsPadding()
+                .padding(top = 12.dp)
+                .imePadding()
                 .widthIn(max = DRAWER_MAX_WIDTH)
                 .fillMaxWidth()
                 .graphicsLayer {
@@ -386,7 +396,7 @@ fun PlayerDrawer(
                         onClick = {},
                     )
                     .then(if (drawerFollowsListScroll) Modifier.nestedScroll(nestedScrollConnection) else Modifier)
-                    .navigationBarsPadding()
+                    .then(if (imeBottomPx == 0) Modifier.navigationBarsPadding() else Modifier)
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -443,10 +453,11 @@ fun PlayerDrawer(
                 }
 
                 if (scrollable) {
-                    // Scrollable Content Area
+                    // Scrollable Content Area (shrinks gracefully when IME is open)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {

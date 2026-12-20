@@ -44,6 +44,26 @@ internal fun sessionId(cookie: String, dataSyncId: String?): String =
 internal fun profileId(pageId: String?, dataSyncId: String?, name: String): String =
     pageId ?: dataSyncId ?: "profile:${sha256(name).take(16)}"
 
+/**
+ * Stable per-account/per-channel key for scoping local listening stats and
+ * Replay data. Prefers the Google email (or account id) + channel id so stats
+ * survive cookie rotations and logout/re-login while staying isolated between
+ * different signed-in Google accounts and brand channels.
+ */
+fun statsScopeKey(session: GoogleAccountSession?, selectedProfileId: String? = session?.activeProfileId): String? {
+    val active = session ?: return null
+    val profile = active.profiles.firstOrNull { it.profileId == selectedProfileId }
+        ?: active.profiles.firstOrNull()
+    val accountPart = active.email.trim().lowercase(java.util.Locale.ROOT).takeIf { it.isNotBlank() }
+        ?: active.accountId.takeIf { it.isNotBlank() }
+        ?: return null
+    val profilePart = profile?.pageId?.takeIf { it.isNotBlank() }
+        ?: profile?.dataSyncId?.takeIf { it.isNotBlank() }
+        ?: selectedProfileId?.takeIf { it.isNotBlank() && !it.startsWith("profile:") }
+        ?: "default"
+    return "$accountPart::$profilePart"
+}
+
 private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
     .digest(value.toByteArray())
     .joinToString("") { "%02x".format(it) }

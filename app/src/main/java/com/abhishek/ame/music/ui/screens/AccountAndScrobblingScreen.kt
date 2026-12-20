@@ -40,6 +40,7 @@ fun AccountAndScrobblingScreen(
     signedIn: Boolean,
     account: Account?,
     channelName: String?,
+    onOpenProfile: () -> Unit,
     onSignIn: () -> Unit,
     onSwitchChannel: () -> Unit,
     onSignOut: () -> Unit,
@@ -85,7 +86,7 @@ fun AccountAndScrobblingScreen(
                 signedIn = signedIn,
                 account = account,
                 onSignIn = onSignIn,
-                onClick = onSwitchChannel,
+                onClick = onOpenProfile,
                 grouped = true,
             )
             if (signedIn) {
@@ -95,6 +96,13 @@ fun AccountAndScrobblingScreen(
                     title = stringResource(R.string.listen_as),
                     subtitle = channelName ?: stringResource(R.string.default_youtube_profile),
                     onClick = onSwitchChannel,
+                )
+                FullWidthDivider()
+                SettingsRow(
+                    icon = SfIcons.AddAccount,
+                    title = stringResource(R.string.add_account),
+                    subtitle = stringResource(R.string.tap_to_sign_in_google),
+                    onClick = onSignIn,
                 )
                 FullWidthDivider()
                 DestructiveRow(label = stringResource(R.string.sign_out), onClick = onSignOut)

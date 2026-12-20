@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -56,6 +58,8 @@ object InnerTubeXResolver {
         /** InnerTubeX's catalog id for the exact client variant; what exclusions key on. */
         val profileId: String,
         val headers: Map<String, String>,
+        /** True when the client enforces a later-range auth boundary (e.g. ANDROID_VR at 1 MiB). */
+        val requireBoundedRange: Boolean = false,
     )
 
     /**
@@ -90,6 +94,9 @@ object InnerTubeXResolver {
         playerDir = File(filesDir, "innertubex_players").apply { mkdirs() }
         scope.launch {
             cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)
+            // Mint the anonymous visitor id immediately so the very first song tap
+            // doesn't wait for sw.js_data or race with signed-in session scope.
+            syncFastSession()
             warm(WARM_DELAY_MS)
         }
     }
@@ -106,9 +113,8 @@ object InnerTubeXResolver {
             delay(delayMs)
             val start = MonotonicClock.nowMs()
             runCatching {
-                innerTube.cookie = Innertube.cookie
-                innerTube.visitorData = Innertube.ensureVisitorData()
-                innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+                syncFastSession()
+                syncAuthSession()
                 extractor.prewarm()
             }.onFailure { if (it is CancellationException) throw it }
                 .onFailure { TrackLog.w(TAG, "InnerTubeX warm-up failed: ${it.message}") }
@@ -201,6 +207,46 @@ object InnerTubeXResolver {
         logger = logger,
     )
 
+    /**
+     * Dedicated anonymous InnerTube + extractor for direct fast-path clients
+     * (e.g. VISIONOS). Keeping its visitorData strictly anonymous prevents
+     * signed-in WEB_REMIX `VISITOR_DATA` (from `music.youtube.com`) from causing
+     * HTTP 400 FAILED_PRECONDITION on unauthenticated player endpoints, and
+     * prevents concurrent session mutations from aborting in-flight resolves
+     * with "InnerTube session changed".
+     */
+    private val fastInnerTube = InnerTube(http, logger = logger)
+    private val fastExtractor = InnerTubeExtractor(
+        configParser = YtConfigParserImpl(http, fastInnerTube, remoteStore, logger),
+        cipherService = cipherService,
+        innerTube = fastInnerTube,
+        tokenProvider = tokenProvider,
+        logger = logger,
+    )
+    private val fastSessionLock = Mutex()
+    private val authSessionLock = Mutex()
+
+    private suspend fun syncFastSession(refreshVisitorData: Boolean = false) {
+        val locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+        val vd = Innertube.ensureAnonymousVisitorData(refresh = refreshVisitorData)
+        fastSessionLock.withLock {
+            if (fastInnerTube.cookie != null) fastInnerTube.cookie = null
+            if (vd != null && fastInnerTube.visitorData != vd) fastInnerTube.visitorData = vd
+            if (fastInnerTube.locale != locale) fastInnerTube.locale = locale
+        }
+    }
+
+    private suspend fun syncAuthSession() {
+        val cookie = Innertube.cookie
+        val vd = Innertube.ensureVisitorData()
+        val locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+        authSessionLock.withLock {
+            if (innerTube.cookie != cookie) innerTube.cookie = cookie
+            if (vd != null && innerTube.visitorData != vd) innerTube.visitorData = vd
+            if (innerTube.locale != locale) innerTube.locale = locale
+        }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** What each minted URL was, so its fetch can be dressed and its refusal attributed. */
@@ -230,21 +276,62 @@ object InnerTubeXResolver {
         requireM4a: Boolean = false,
         uploaded: Boolean = false,
     ): Extracted? {
-        innerTube.cookie = Innertube.cookie
-        innerTube.visitorData = Innertube.ensureVisitorData()
-        innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
-        val stream = extractor.extract(
-            videoId = videoId,
-            hints = ContentHints(isUploaded = true.takeIf { uploaded })
-                .withStreamCapabilities(allowHls = false, allowSabr = false, allowBoundedRange = true),
-            excludedClients = excludedFor(videoId) + skipClients,
-            audioQuality = when {
-                requireM4a -> AudioQuality.MP4
-                maxKbps <= LOW_KBPS -> AudioQuality.LOW
-                else -> AudioQuality.AUTO
-            },
-            clientPlaybackNonce = generateClientPlaybackNonce(),
-        ) ?: return null
+        val excludedClients = excludedFor(videoId) + skipClients
+        val quality = when {
+            requireM4a -> AudioQuality.MP4
+            maxKbps <= LOW_KBPS -> AudioQuality.LOW
+            else -> AudioQuality.AUTO
+        }
+        val stream = if (!uploaded) {
+            syncFastSession()
+            val fastHints = ContentHints()
+                .withStreamCapabilities(
+                    allowHls = false,
+                    allowSabr = false,
+                    allowBoundedRange = true,
+                    allowProgressive = false,
+                )
+            val fast = runCatching {
+                fastExtractor.extract(
+                    videoId = videoId,
+                    hints = fastHints,
+                    excludedClients = excludedClients,
+                    audioQuality = quality,
+                    clientPlaybackNonce = generateClientPlaybackNonce(),
+                )
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+            if (fast != null) {
+                fast
+            } else if (!Innertube.cookie.isNullOrBlank()) {
+                // Fall back to the authenticated extractor for age-restricted,
+                // members-only, or session-gated tracks when signed in.
+                syncAuthSession()
+                extractor.extract(
+                    videoId = videoId,
+                    hints = fastHints,
+                    excludedClients = excludedClients,
+                    audioQuality = quality,
+                    clientPlaybackNonce = generateClientPlaybackNonce(),
+                )
+            } else {
+                null
+            }
+        } else {
+            syncAuthSession()
+            extractor.extract(
+                videoId = videoId,
+                hints = ContentHints(isUploaded = true)
+                    .withStreamCapabilities(
+                        allowHls = false,
+                        allowSabr = false,
+                        allowBoundedRange = true,
+                        allowProgressive = false,
+                    ),
+                excludedClients = excludedClients,
+                audioQuality = quality,
+                clientPlaybackNonce = generateClientPlaybackNonce(),
+            )
+        } ?: return null
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
         val extracted = Extracted(
@@ -256,6 +343,7 @@ object InnerTubeXResolver {
             clientName = stream.clientName,
             profileId = stream.profileId,
             headers = stream.headers,
+            requireBoundedRange = stream.requireBoundedRange,
         )
         if (minted.size >= MAX_REMEMBERED) minted.clear()
         minted[extracted.url] = extracted
@@ -302,9 +390,7 @@ object InnerTubeXResolver {
         skipClients: Set<String> = emptySet(),
         ageRestricted: Boolean = false,
     ): VideoStream? {
-        innerTube.cookie = Innertube.cookie
-        innerTube.visitorData = Innertube.ensureVisitorData()
-        innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+        syncAuthSession()
         val stream = extractor.extract(
             videoId = videoId,
             hints = ContentHints(

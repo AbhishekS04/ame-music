@@ -13,6 +13,8 @@
         <exclude domain="sharedpref" path="ame_last_played.xml" />
         <exclude domain="sharedpref" path="ame_bounded_context.xml" />
         <exclude domain="sharedpref" path="ame_party_queue_stash.xml" />
+        <exclude domain="sharedpref" path="ame_listen_together.xml" />
+        <exclude domain="file" path="profile/profile_state.json" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="ame_auth.xml" />
@@ -23,5 +25,7 @@
         <exclude domain="sharedpref" path="ame_last_played.xml" />
         <exclude domain="sharedpref" path="ame_bounded_context.xml" />
         <exclude domain="sharedpref" path="ame_party_queue_stash.xml" />
+        <exclude domain="sharedpref" path="ame_listen_together.xml" />
+        <exclude domain="file" path="profile/profile_state.json" />
     </device-transfer>
 </data-extraction-rules>

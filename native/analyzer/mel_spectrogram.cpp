@@ -24,7 +24,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <complex>
 #include <vector>
 
 namespace ame::smart {
@@ -37,33 +36,8 @@ constexpr double kMaxHz = 11000.0;
 // The model was trained on log1p(1000 * magnitude); the multiplier is what
 // spreads quiet detail across the network's useful input range, so it is
 // part of the model contract rather than a taste setting.
-constexpr double kLogMultiplier = 1000.0;
-constexpr double kAmplitudeFloor = 1e-10;
-
-// Unnormalized in-place radix-2 FFT. kBeatSpectrogramFft is a power of two,
-// so no generic padding is performed.
-void Fft(std::vector<std::complex<double>>& values) {
-  const size_t size = values.size();
-  for (size_t index = 1, swapped = 0; index < size; ++index) {
-    size_t bit = size >> 1;
-    for (; swapped & bit; bit >>= 1) swapped ^= bit;
-    swapped ^= bit;
-    if (index < swapped) std::swap(values[index], values[swapped]);
-  }
-  for (size_t length = 2; length <= size; length <<= 1) {
-    const std::complex<double> root = std::polar(1.0, -2.0 * kPi / length);
-    for (size_t start = 0; start < size; start += length) {
-      std::complex<double> weight(1, 0);
-      for (size_t offset = 0; offset < length / 2; ++offset) {
-        const auto even = values[start + offset];
-        const auto odd = values[start + offset + length / 2] * weight;
-        values[start + offset] = even + odd;
-        values[start + offset + length / 2] = even - odd;
-        weight *= root;
-      }
-    }
-  }
-}
+constexpr float kLogMultiplier = 1000.0f;
+constexpr float kAmplitudeFloor = 1e-10f;
 
 // Slaney mel scale: linear below 1 kHz, logarithmic above. This is the
 // variant torchaudio uses by default, and it is not interchangeable with
@@ -88,69 +62,151 @@ double MelToHz(double mel) {
 
 // One triangular mel filter, stored as the run of FFT bins it actually
 // covers.
-//
-// Sparse rather than a dense [bins][mels] matrix on purpose: a triangle
-// spans a handful of bins, so the dense form is 98% zeros and costs
-// 513 x 128 multiplies per frame -- around 800 million for a four-minute
-// track, several seconds of pure zero-multiplying. Storing the run makes
-// the same work about 1,000 multiplies per frame.
 struct MelFilter {
   size_t first_bin = 0;
-  std::vector<double> weights;
+  std::vector<float> weights;
 };
 
-// Triangular filters, deliberately *not* area-normalized: torchaudio's
-// `norm=None` default leaves the triangles at unit peak, and the model was
-// trained on that. Slaney-normalizing here would scale every band by its
-// own width and quietly change the input distribution.
-std::vector<MelFilter> MelFilterbank(double sample_rate) {
-  const size_t bins = kBeatSpectrogramFft / 2 + 1;
-  const double mel_min = HzToMel(kMinHz);
-  const double mel_max = HzToMel(kMaxHz);
+struct BeatFftTables {
+  std::vector<size_t> bit_rev;
+  std::vector<float> twiddle_re;
+  std::vector<float> twiddle_im;
+  std::vector<float> window;
+  std::vector<MelFilter> filters;
 
-  std::vector<double> edges(kBeatSpectrogramMels + 2);
-  for (size_t index = 0; index < edges.size(); ++index) {
-    edges[index] = MelToHz(
-      mel_min + (mel_max - mel_min) * static_cast<double>(index) / (kBeatSpectrogramMels + 1)
-    );
-  }
-
-  std::vector<MelFilter> filters(kBeatSpectrogramMels);
-  for (size_t mel = 0; mel < kBeatSpectrogramMels; ++mel) {
-    const double left = edges[mel];
-    const double centre = edges[mel + 1];
-    const double right = edges[mel + 2];
-    // The triangle is non-zero strictly between its outer edges.
-    const auto to_bin = [&](double hz) {
-      return hz * kBeatSpectrogramFft / sample_rate;
-    };
-    const size_t first = static_cast<size_t>(std::max(0.0, std::floor(to_bin(left))));
-    const size_t last = std::min(bins - 1, static_cast<size_t>(std::ceil(to_bin(right))));
-    if (last < first) continue;
-
-    MelFilter filter;
-    filter.first_bin = first;
-    filter.weights.reserve(last - first + 1);
-    for (size_t bin = first; bin <= last; ++bin) {
-      const double hz = static_cast<double>(bin) * sample_rate / kBeatSpectrogramFft;
-      const double rising = centre > left ? (hz - left) / (centre - left) : 0.0;
-      const double falling = right > centre ? (right - hz) / (right - centre) : 0.0;
-      filter.weights.push_back(std::max(0.0, std::min(rising, falling)));
+  BeatFftTables() {
+    constexpr size_t n = kBeatSpectrogramFft;
+    bit_rev.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      size_t x = i;
+      size_t r = 0;
+      for (size_t bit = n >> 1; bit > 0; bit >>= 1) {
+        r = (r << 1) | (x & 1u);
+        x >>= 1;
+      }
+      bit_rev[i] = r;
     }
-    filters[mel] = std::move(filter);
+
+    twiddle_re.reserve(n);
+    twiddle_im.reserve(n);
+    for (size_t length = 2; length <= n; length <<= 1) {
+      const size_t half = length >> 1;
+      const double step = -2.0 * kPi / static_cast<double>(length);
+      for (size_t k = 0; k < half; ++k) {
+        const double angle = step * static_cast<double>(k);
+        twiddle_re.push_back(static_cast<float>(std::cos(angle)));
+        twiddle_im.push_back(static_cast<float>(std::sin(angle)));
+      }
+    }
+
+    // Periodic Hann, matching torch.hann_window(periodic=True).
+    window.resize(n);
+    for (size_t index = 0; index < n; ++index) {
+      window[index] = static_cast<float>(
+        0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(index) / static_cast<double>(n))
+      );
+    }
+
+    // Triangular filters, deliberately *not* area-normalized (`norm=None`).
+    const size_t bins = kBeatSpectrogramFft / 2 + 1;
+    const double mel_min = HzToMel(kMinHz);
+    const double mel_max = HzToMel(kMaxHz);
+    const double sample_rate = kBeatSpectrogramSampleRate;
+
+    std::vector<double> edges(kBeatSpectrogramMels + 2);
+    for (size_t index = 0; index < edges.size(); ++index) {
+      edges[index] = MelToHz(
+        mel_min + (mel_max - mel_min) * static_cast<double>(index) / (kBeatSpectrogramMels + 1)
+      );
+    }
+
+    filters.resize(kBeatSpectrogramMels);
+    for (size_t mel = 0; mel < kBeatSpectrogramMels; ++mel) {
+      const double left = edges[mel];
+      const double centre = edges[mel + 1];
+      const double right = edges[mel + 2];
+      const auto to_bin = [&](double hz) {
+        return hz * kBeatSpectrogramFft / sample_rate;
+      };
+      const size_t first = static_cast<size_t>(std::max(0.0, std::floor(to_bin(left))));
+      const size_t last = std::min(bins - 1, static_cast<size_t>(std::ceil(to_bin(right))));
+      if (last < first) continue;
+
+      MelFilter filter;
+      filter.first_bin = first;
+      filter.weights.reserve(last - first + 1);
+      for (size_t bin = first; bin <= last; ++bin) {
+        const double hz = static_cast<double>(bin) * sample_rate / kBeatSpectrogramFft;
+        const double rising = centre > left ? (hz - left) / (centre - left) : 0.0;
+        const double falling = right > centre ? (right - hz) / (right - centre) : 0.0;
+        filter.weights.push_back(static_cast<float>(std::max(0.0, std::min(rising, falling))));
+      }
+      filters[mel] = std::move(filter);
+    }
   }
-  return filters;
+};
+
+const BeatFftTables& Tables() {
+  static const BeatFftTables kTables;
+  return kTables;
 }
 
-// Periodic Hann, matching torch.hann_window(periodic=True): the divisor is
-// the window length, not length - 1. The symmetric variant used elsewhere in
-// this addon would be a different window and a different spectrum.
-std::vector<double> HannWindow(size_t size) {
-  std::vector<double> window(size);
-  for (size_t index = 0; index < size; ++index) {
-    window[index] = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(index) / size);
+void FftFloat(float* re, float* im, const BeatFftTables& tables) {
+  constexpr size_t n = kBeatSpectrogramFft;
+  const size_t* rev = tables.bit_rev.data();
+  for (size_t i = 0; i < n; ++i) {
+    const size_t j = rev[i];
+    if (i < j) {
+      std::swap(re[i], re[j]);
+      std::swap(im[i], im[j]);
+    }
   }
-  return window;
+
+  const float* w_re = tables.twiddle_re.data();
+  const float* w_im = tables.twiddle_im.data();
+  size_t tw_offset = 0;
+  for (size_t length = 2; length <= n; length <<= 1) {
+    const size_t half = length >> 1;
+    const float* wr_stage = w_re + tw_offset;
+    const float* wi_stage = w_im + tw_offset;
+    for (size_t start = 0; start < n; start += length) {
+      float* r0 = re + start;
+      float* i0 = im + start;
+      float* r1 = r0 + half;
+      float* i1 = i0 + half;
+      for (size_t k = 0; k < half; ++k) {
+        const float wr = wr_stage[k];
+        const float wi = wi_stage[k];
+        const float or_val = r1[k] * wr - i1[k] * wi;
+        const float oi_val = r1[k] * wi + i1[k] * wr;
+        const float er_val = r0[k];
+        const float ei_val = i0[k];
+        r0[k] = er_val + or_val;
+        i0[k] = ei_val + oi_val;
+        r1[k] = er_val - or_val;
+        i1[k] = ei_val - oi_val;
+      }
+    }
+    tw_offset += half;
+  }
+}
+
+void WriteMelRow(
+  const float* magnitude,
+  const std::vector<MelFilter>& filters,
+  float* row
+) {
+  for (size_t mel = 0; mel < kBeatSpectrogramMels; ++mel) {
+    const auto& filter = filters[mel];
+    float energy = 0.0f;
+    const float* weights = filter.weights.data();
+    const size_t count = filter.weights.size();
+    const float* mag = magnitude + filter.first_bin;
+    for (size_t offset = 0; offset < count; ++offset) {
+      energy += mag[offset] * weights[offset];
+    }
+    row[mel] = std::log1p(kLogMultiplier * std::max(energy, kAmplitudeFloor));
+  }
 }
 
 }  // namespace
@@ -179,40 +235,74 @@ BeatSpectrogram ComputeBeatSpectrogram(
   if (padded.size() < kBeatSpectrogramFft) return result;
   const size_t frames = (padded.size() - kBeatSpectrogramFft) / kBeatSpectrogramHop + 1;
 
-  const auto window = HannWindow(kBeatSpectrogramFft);
-  const auto filters = MelFilterbank(sample_rate);
-  const size_t bins = kBeatSpectrogramFft / 2 + 1;
-  // torchaudio's `normalized=True` divides the transform by the square root
-  // of the window length.
-  const double normalization = std::sqrt(static_cast<double>(kBeatSpectrogramFft));
+  const auto& tables = Tables();
+  const float* win = tables.window.data();
+  constexpr size_t n = kBeatSpectrogramFft;
+  constexpr size_t half = n / 2;
+  constexpr size_t bins = half + 1;
+  // torchaudio's `normalized=True` divides the transform by sqrt(n_fft).
+  const float inv_norm = 1.0f / std::sqrt(static_cast<float>(n));
 
   result.frames = frames;
   result.values.assign(frames * kBeatSpectrogramMels, 0.0f);
 
-  std::vector<std::complex<double>> spectrum(kBeatSpectrogramFft);
-  std::vector<double> magnitude(bins);
+  std::vector<float> re(n);
+  std::vector<float> im(n);
+  std::vector<float> mag0(bins);
+  std::vector<float> mag1(bins);
+  const float* src = padded.data();
 
-  for (size_t frame = 0; frame < frames; ++frame) {
-    const size_t start = frame * kBeatSpectrogramHop;
-    for (size_t index = 0; index < kBeatSpectrogramFft; ++index) {
-      spectrum[index] = std::complex<double>(padded[start + index] * window[index], 0.0);
+  // Pack pairs of real frames (frame, frame + 1) into real/imag of a single
+  // complex FFT to cut FFT work in half while keeping bit-accurate magnitudes.
+  size_t frame = 0;
+  for (; frame + 1 < frames; frame += 2) {
+    const float* s0 = src + frame * kBeatSpectrogramHop;
+    const float* s1 = src + (frame + 1) * kBeatSpectrogramHop;
+    for (size_t index = 0; index < n; ++index) {
+      const float w = win[index];
+      re[index] = s0[index] * w;
+      im[index] = s1[index] * w;
     }
-    Fft(spectrum);
-    for (size_t bin = 0; bin < bins; ++bin) {
-      magnitude[bin] = std::abs(spectrum[bin]) / normalization;
+    FftFloat(re.data(), im.data(), tables);
+
+    mag0[0] = std::fabs(re[0]) * inv_norm;
+    mag1[0] = std::fabs(im[0]) * inv_norm;
+    mag0[half] = std::fabs(re[half]) * inv_norm;
+    mag1[half] = std::fabs(im[half]) * inv_norm;
+
+    for (size_t bin = 1; bin < half; ++bin) {
+      const size_t mirror = n - bin;
+      const float zr_k = re[bin];
+      const float zi_k = im[bin];
+      const float zr_m = re[mirror];
+      const float zi_m = im[mirror];
+
+      const float xr = 0.5f * (zr_k + zr_m);
+      const float xi = 0.5f * (zi_k - zi_m);
+      const float yr = 0.5f * (zi_k + zi_m);
+      const float yi = 0.5f * (zr_m - zr_k);
+
+      mag0[bin] = std::sqrt(xr * xr + xi * xi) * inv_norm;
+      mag1[bin] = std::sqrt(yr * yr + yi * yi) * inv_norm;
     }
-    float* row = result.values.data() + frame * kBeatSpectrogramMels;
-    for (size_t mel = 0; mel < kBeatSpectrogramMels; ++mel) {
-      const auto& filter = filters[mel];
-      double energy = 0;
-      for (size_t offset = 0; offset < filter.weights.size(); ++offset) {
-        energy += magnitude[filter.first_bin + offset] * filter.weights[offset];
-      }
-      row[mel] = static_cast<float>(
-        std::log1p(kLogMultiplier * std::max(energy, kAmplitudeFloor))
-      );
-    }
+
+    WriteMelRow(mag0.data(), tables.filters, result.values.data() + frame * kBeatSpectrogramMels);
+    WriteMelRow(mag1.data(), tables.filters, result.values.data() + (frame + 1) * kBeatSpectrogramMels);
   }
+
+  if (frame < frames) {
+    const float* s0 = src + frame * kBeatSpectrogramHop;
+    for (size_t index = 0; index < n; ++index) {
+      re[index] = s0[index] * win[index];
+      im[index] = 0.0f;
+    }
+    FftFloat(re.data(), im.data(), tables);
+    for (size_t bin = 0; bin < bins; ++bin) {
+      mag0[bin] = std::sqrt(re[bin] * re[bin] + im[bin] * im[bin]) * inv_norm;
+    }
+    WriteMelRow(mag0.data(), tables.filters, result.values.data() + frame * kBeatSpectrogramMels);
+  }
+
   return result;
 }
 

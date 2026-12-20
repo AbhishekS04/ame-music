@@ -64,7 +64,9 @@ import com.abhishek.ame.music.ui.glass.floatingtabbar.FloatingTabBarDefaults
 import com.abhishek.ame.music.ui.glass.floatingtabbar.FloatingTabBarScrollConnection
 import com.abhishek.ame.music.ui.glass.floatingtabbar.LocalGeometricFloatingTabBar
 import com.abhishek.ame.music.ui.glass.liquidGlass
+import com.abhishek.ame.music.ui.glass.GlassComponent
 import com.abhishek.ame.music.ui.glass.GlassEffectConfig
+import com.abhishek.ame.music.ui.glass.GlassStyle
 import com.abhishek.ame.music.ui.glass.LocalGlassEffectConfig
 import com.abhishek.ame.music.ui.glass.LocalAppBackdrop
 import androidx.compose.ui.graphics.luminance
@@ -135,14 +137,35 @@ fun GlassNavBar(
     val backdrop = LocalAppBackdrop.current
 
     val glassConfig = LocalGlassEffectConfig.current
+    val navBarConfig = remember(glassConfig) {
+        if (glassConfig.isEnabledFor(GlassComponent.NAV_BAR)) glassConfig
+        else glassConfig.copy(style = GlassStyle.TRANSPARENT)
+    }
+    val miniPlayerConfig = remember(glassConfig) {
+        if (glassConfig.isEnabledFor(GlassComponent.MINI_PLAYER)) glassConfig
+        else glassConfig.copy(style = GlassStyle.TRANSPARENT)
+    }
     val barGlass = Modifier.liquidGlass(
-        config = glassConfig,
+        config = navBarConfig,
         shape = pillShape,
         highlightAlpha = 0.3f,
     )
-    val filmColor = Color.White.copy(alpha = if (isDark) 0.12f else 0.45f)
-    val puckWash = if (isDark) Color.Black.copy(alpha = (glassConfig.puckOpacity * 1.3f).coerceAtMost(0.5f))
-                   else Color.Black.copy(alpha = (glassConfig.puckOpacity * 0.13f).coerceAtMost(0.11f))
+    val miniPlayerGlass = Modifier.liquidGlass(
+        config = miniPlayerConfig,
+        shape = pillShape,
+        highlightAlpha = 0.3f,
+    )
+    val filmColor = if (isDark && (navBarConfig.style == GlassStyle.TRANSPARENT || (navBarConfig.style == GlassStyle.BLUR && navBarConfig.richFrostColors))) {
+        Color.Transparent
+    } else {
+        Color.White.copy(alpha = if (isDark) 0.12f else 0.45f)
+    }
+    val puckWash = when {
+        !isDark -> Color.Black.copy(alpha = (glassConfig.puckOpacity * 0.13f).coerceAtMost(0.11f))
+        navBarConfig.style == GlassStyle.TRANSPARENT || (navBarConfig.style == GlassStyle.BLUR && navBarConfig.richFrostColors) ->
+            Color.White.copy(alpha = (glassConfig.puckOpacity * 0.55f).coerceIn(0.10f, 0.22f))
+        else -> Color.Black.copy(alpha = (glassConfig.puckOpacity * 1.3f).coerceAtMost(0.5f))
+    }
 
     val searchIndex = remember(tabs) {
         val idx = tabs.indexOfFirst {
@@ -249,7 +272,7 @@ fun GlassNavBar(
                     onBlockedControl = onBlockedControl,
                     dock = dock,
                     pull = pull,
-                    modifier = accessoryModifier.then(barGlass),
+                    modifier = accessoryModifier.then(miniPlayerGlass),
                 )
             }
         },
@@ -269,7 +292,7 @@ fun GlassNavBar(
                     onBlockedControl = onBlockedControl,
                     dock = dock,
                     pull = pull,
-                    modifier = accessoryModifier.fillMaxWidth().then(barGlass),
+                    modifier = accessoryModifier.fillMaxWidth().then(miniPlayerGlass),
                 )
             }
         },
@@ -473,28 +496,32 @@ private fun GlassNowPlaying(
                     color = secondary,
                 )
             }
-            if (isLoading) {
-                Box(Modifier.size(glyphSlot), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        color = contentColor,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(if (isInline) 18.dp else 20.dp),
-                    )
-                }
-            } else {
+            val playMotion = rememberTransportMotion()
+            PlayPauseSlot(
+                isPlaying = isPlaying,
+                isLoading = isLoading,
+                spinnerSlotSize = glyphSlot,
+                spinnerSize = if (isInline) 18.dp else 20.dp,
+                spinnerStrokeWidth = 2.dp,
+                spinnerColor = contentColor,
+            ) { playing ->
                 IconButton(
                     onClick = {
-                        haptics.play(if (isPlaying) Haptic.Pause else Haptic.Resume)
+                        haptics.play(if (playing) Haptic.Pause else Haptic.Resume)
+                        playMotion.trigger()
                         onPlayPause()
                     },
+                    interactionSource = playMotion.interactionSource,
                     modifier = Modifier.size(glyphSlot),
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = stringResource(if (isPlaying) R.string.pause else R.string.play),
-                        tint = contentColor,
-                        modifier = Modifier.size(glyphSize),
-                    )
+                    PlayPauseMorph(isPlaying = playing) { shownPlaying ->
+                        Icon(
+                            imageVector = if (shownPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = stringResource(if (shownPlaying) R.string.pause else R.string.play),
+                            tint = contentColor,
+                            modifier = playMotion.applyTo(Modifier.size(glyphSize)),
+                        )
+                    }
                 }
             }
             // Dropped inline: the collapsed row is sharing its width with the
@@ -503,16 +530,23 @@ private fun GlassNowPlaying(
             if (!isInline) {
                 // Glyph centres 44dp apart, as Apple's are.
                 Spacer(Modifier.width(4.dp))
+                val nextMotion = rememberTransportMotion(
+                    nudgeDirection = 1f,
+                    heightScale = 0.85f,
+                )
                 IconButton(
                     onClick = {
                         haptics.play(Haptic.SkipNext)
+                        nextMotion.trigger()
                         onNext()
                     },
+                    interactionSource = nextMotion.interactionSource,
                     enabled = !controlsLocked,
                     modifier = Modifier.size(glyphSlot),
                 ) {
                     MiniPlayerNextGlyph(
                         tint = contentColor.copy(alpha = if (controlsLocked) 0.3f else 1f),
+                        motion = nextMotion,
                     )
                 }
             }

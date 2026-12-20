@@ -96,6 +96,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -162,6 +163,7 @@ import com.abhishek.ame.music.ui.components.thumbnailBorder
 import com.abhishek.ame.music.ui.performance.resolvePerformanceRefreshRate
 import com.abhishek.ame.music.ui.performance.supportedPerformanceRefreshRates
 import com.abhishek.ame.music.data.model.Account
+import com.abhishek.ame.music.data.profile.ProfileStore
 import com.abhishek.ame.music.data.LocalMediaRepository
 import com.abhishek.ame.music.data.NerdStats
 import com.abhishek.ame.music.data.scrobbling.LastFM
@@ -172,6 +174,8 @@ import com.abhishek.ame.music.data.settings.BitPerfectMode
 import com.abhishek.ame.music.playback.AudioOutputStatus
 import com.abhishek.ame.music.playback.audio.bitperfect.BitPerfectOutput
 import com.abhishek.ame.music.data.settings.AutomixPerformanceMode
+import com.abhishek.ame.music.playback.smart.AutomixEngineManager
+import com.abhishek.ame.music.playback.smart.AutomixEngineStatus
 import com.abhishek.ame.music.R
 import com.abhishek.ame.music.data.sources.DeviceCodecs
 import com.abhishek.ame.music.data.settings.AudioQuality
@@ -249,6 +253,7 @@ fun SettingsScreen(
     val smartFade by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
     val automixPerformance by AppSettings.automixPerformanceMode.collectAsStateWithLifecycle()
     val skipSilence by AppSettings.skipSilence.collectAsStateWithLifecycle()
+    val pauseOnOtherAudio by AppSettings.pauseOnOtherAudio.collectAsStateWithLifecycle()
     val dolbyAtmos by AppSettings.dolbyAtmos.collectAsStateWithLifecycle()
     val directSourceStream by AppSettings.directSourceStream.collectAsStateWithLifecycle()
     // A property of the hardware, so it is read once rather than remembered
@@ -499,19 +504,22 @@ fun SettingsScreen(
 
             SearchableSettingsGroup(search) {
                 val accountTitle = stringResource(R.string.account_integrations)
-                val profilePhotoUrl = account?.thumbnailUrl?.takeIf { signedIn && it.isNotBlank() }
+                val selfProfile by ProfileStore.self.collectAsStateWithLifecycle()
+                val profilePhotoModel: Any? = selfProfile.effectiveAvatarModel(
+                    account?.thumbnailUrl?.takeIf { signedIn && it.isNotBlank() },
+                )
                 // What the row opens is the scrobbling screen, so the services it
                 // signs into are worth typing at this field even though none of
                 // them is named on the row itself.
                 row(accountTitle, "scrobbling", "last.fm", "listenbrainz") {
                     SettingsRow(
                         icon = SfIcons.Person,
-                        leadingContent = if (profilePhotoUrl != null) {
+                        leadingContent = if (profilePhotoModel != null) {
                             {
-                                AsyncImage(
-                                    model = profilePhotoUrl,
+                                com.abhishek.ame.music.ui.components.ProfileMediaSurface(
+                                    model = profilePhotoModel,
                                     contentDescription = null,
-                                    contentScale = ContentScale.Crop,
+                                    allowAnimated = false,
                                     modifier = Modifier
                                         .size(26.dp)
                                         .clip(CircleShape)
@@ -948,6 +956,18 @@ fun SettingsScreen(
                     )
                 }
             }
+            val engineStatus by AutomixEngineManager.status.collectAsStateWithLifecycle()
+            row("AutoMix AI Engine", "automix", "engine", "model", "download", "ai", "neural") {
+                BypassedByBitPerfect(bitPerfectReady) {
+                    AutomixEngineRow(
+                        status = engineStatus,
+                        automixEnabled = smartFade,
+                        onDownload = { AutomixEngineManager.installOrDownload(context) },
+                        onCancel = { AutomixEngineManager.cancelDownload() },
+                        onRemove = { AutomixEngineManager.remove(context) },
+                    )
+                }
+            }
             val automixPerformanceTitle = stringResource(R.string.automix_performance)
             row(automixPerformanceTitle, "cpu", "battery") {
                 BypassedByBitPerfect(bitPerfectReady) {
@@ -987,6 +1007,21 @@ fun SettingsScreen(
                         onClick = { AppSettings.setSkipSilence(!skipSilence) },
                     )
                 }
+            }
+            val pauseOtherAudioTitle = stringResource(R.string.pause_on_other_audio)
+            row(pauseOtherAudioTitle, "focus", "other app", "pause", "source", "mix") {
+                SettingsRow(
+                    icon = SfIcons.GraphicEq,
+                    title = pauseOtherAudioTitle,
+                    subtitle = stringResource(R.string.pause_on_other_audio_subtitle),
+                    trailing = {
+                        IosSwitch(
+                            checked = pauseOnOtherAudio,
+                            onCheckedChange = AppSettings::setPauseOnOtherAudio,
+                        )
+                    },
+                    onClick = { AppSettings.setPauseOnOtherAudio(!pauseOnOtherAudio) },
+                )
             }
             // Spatial Audio toggle - Ame's internal stereo widening effect
             // Works on all devices, though Vivo DeepField may interfere
@@ -2211,6 +2246,109 @@ private fun formatCacheSize(mb: Int): String {
     return if (gb == gb.toInt().toFloat()) "${gb.toInt()} GB" else "%.1f GB".format(Locale.ROOT, gb)
 }
 
+/**
+ * One-time downloadable AutoMix AI Engine control directly below the AutoMix
+ * toggle. Pre-installed automatically on dev/benchmark builds; one-tap
+ * download on production builds, strictly idle whenever AutoMix is off.
+ */
+@Composable
+private fun AutomixEngineRow(
+    status: AutomixEngineStatus,
+    automixEnabled: Boolean,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    fun formatMb(bytes: Long): String = String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+
+    val subtitle = when (status) {
+        is AutomixEngineStatus.NotInstalled ->
+            "One-time download (${formatMb(status.downloadSizeBytes)}) · Beat, vocal & ending protection"
+        is AutomixEngineStatus.Installing -> {
+            val verb = if (status.fromBundle) "Installing" else "Downloading"
+            if (status.verifying) {
+                "Verifying neural models…"
+            } else {
+                val pct = (status.progress * 100f).roundToInt()
+                "$verb ${formatMb(status.downloadedBytes)} / ${formatMb(status.totalBytes)} · $pct%"
+            }
+        }
+        is AutomixEngineStatus.Ready -> {
+            val sizeText = formatMb(status.installedBytes)
+            if (automixEnabled) {
+                "Active · v${status.version} ($sizeText) · Beat, vocal & ending AI"
+            } else {
+                "Installed · Paused while AutoMix is off ($sizeText)"
+            }
+        }
+        is AutomixEngineStatus.Error -> status.message
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        SettingsRow(
+            icon = SfIcons.Download,
+            title = "AutoMix AI Engine",
+            subtitle = subtitle,
+            trailing = {
+                when (status) {
+                    is AutomixEngineStatus.NotInstalled -> {
+                        TextButton(onClick = onDownload) {
+                            Text(
+                                text = "Download",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                    is AutomixEngineStatus.Installing -> {
+                        TextButton(onClick = onCancel) {
+                            Text(
+                                text = stringResource(R.string.cancel),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                    is AutomixEngineStatus.Ready -> {
+                        TextButton(onClick = onRemove) {
+                            Text(
+                                text = "Remove",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                    is AutomixEngineStatus.Error -> {
+                        TextButton(onClick = onDownload) {
+                            Text(
+                                text = "Retry",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+            },
+            onClick = when (status) {
+                is AutomixEngineStatus.NotInstalled, is AutomixEngineStatus.Error -> onDownload
+                else -> null
+            },
+        )
+        if (status is AutomixEngineStatus.Installing) {
+            LinearProgressIndicator(
+                progress = { status.progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 56.dp, end = 16.dp, bottom = 10.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+            )
+        }
+    }
+}
+
 /** Who you're signed in as, straight from YouTube Music's account menu. */
 @Composable
 internal fun AccountCard(
@@ -2244,11 +2382,13 @@ internal fun AccountCard(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (account?.thumbnailUrl != null) {
-            AsyncImage(
-                model = account.thumbnailUrl,
+        val selfProfile by ProfileStore.self.collectAsStateWithLifecycle()
+        val displayAvatar: Any? = selfProfile.effectiveAvatarModel(account?.thumbnailUrl)
+        if (displayAvatar != null) {
+            com.abhishek.ame.music.ui.components.ProfileMediaSurface(
+                model = displayAvatar,
                 contentDescription = null,
-                contentScale = ContentScale.Crop,
+                allowAnimated = false,
                 modifier = Modifier.size(52.dp).clip(CircleShape).thumbnailBorder(CircleShape),
             )
         } else {
@@ -2269,8 +2409,8 @@ internal fun AccountCard(
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = account?.name
-                    ?: stringResource(if (signedIn) R.string.signed_in else R.string.not_signed_in),
+                text = selfProfile.customName.ifBlank { account?.name.orEmpty() }
+                    .ifBlank { stringResource(if (signedIn) R.string.signed_in else R.string.not_signed_in) },
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground,
                 maxLines = 1,

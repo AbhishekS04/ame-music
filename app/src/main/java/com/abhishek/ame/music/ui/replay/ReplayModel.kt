@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abhishek.ame.music.data.stats.ArtistFacts
 import com.abhishek.ame.music.data.stats.ListeningAgeStore
 import com.abhishek.ame.music.data.stats.ListeningStats
@@ -60,13 +61,14 @@ class ReplayState(
  */
 @Composable
 fun rememberReplayState(active: Boolean): Pair<ReplayState, (ReplayPeriod) -> Unit> {
+    val scopeRevision by ListeningStats.scopeRevision.collectAsStateWithLifecycle()
     var period by rememberSaveable { mutableStateOf(ReplayPeriod.THIS_YEAR) }
-    val periodCache = remember { mutableMapOf<ReplayPeriod, ReplaySummary>() }
-    var summary by remember { mutableStateOf<ReplaySummary?>(null) }
-    var loading by remember { mutableStateOf(true) }
-    var memberSince by remember { mutableStateOf<String?>(null) }
+    val periodCache = remember(scopeRevision) { mutableMapOf<ReplayPeriod, ReplaySummary>() }
+    var summary by remember(scopeRevision) { mutableStateOf<ReplaySummary?>(null) }
+    var loading by remember(scopeRevision) { mutableStateOf(true) }
+    var memberSince by remember(scopeRevision) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(active) {
+    LaunchedEffect(active, scopeRevision) {
         if (!active) return@LaunchedEffect
         // A directory listing, so off the composition's thread.
         memberSince = withContext(Dispatchers.IO) {
@@ -75,7 +77,7 @@ fun rememberReplayState(active: Boolean): Pair<ReplayState, (ReplayPeriod) -> Un
             }
         }
     }
-    LaunchedEffect(period, active) {
+    LaunchedEffect(period, active, scopeRevision) {
         if (!active) return@LaunchedEffect
         periodCache[period]?.let { cached -> summary = cached }
         // Only the first read shows a spinner. Switching period must not blank
