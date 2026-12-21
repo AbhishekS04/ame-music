@@ -4,6 +4,38 @@
 // headers through declarativeNetRequest rules instead.
 
 import shaka from 'shaka-player/dist/shaka-player.compiled';
+import { hasProxy, isExtensionActive, isGooglevideoUrl, proxyMediaUrl } from '@/extension/transport';
+
+const mediaProxyDisabled = new WeakSet<shaka.Player>();
+
+export function setMediaProxyEnabled(player: shaka.Player, enabled: boolean): void {
+  if (enabled) mediaProxyDisabled.delete(player);
+  else mediaProxyDisabled.add(player);
+}
+
+export function encodeBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+  return btoa(binary);
+}
+
+export function rewriteMediaUrl(uri: string): string {
+  if (!isExtensionActive() && hasProxy() && isGooglevideoUrl(uri)) {
+    return proxyMediaUrl(uri);
+  }
+  return uri;
+}
+
+export function registerMediaProxyFilter(player: shaka.Player): void {
+  const networking = player.getNetworkingEngine();
+  if (!networking) return;
+  networking.registerRequestFilter((_type, request) => {
+    if (!mediaProxyDisabled.has(player) && !isExtensionActive() && hasProxy()) {
+      request.uris = request.uris.map(rewriteMediaUrl);
+    }
+  });
+}
 
 export function asMap<K, V>(object: Record<string, V>): Map<K, V> {
   const map = new Map<K, V>();

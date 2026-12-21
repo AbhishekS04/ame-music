@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { config } from '@/config';
 import { ytAuthSnapshot } from '@/extension/useYtAuth';
+import { safeStorageGet, safeStorageSet } from '@/lib/safe';
 import { ServerClock } from './clock';
 import { cleanCode, CODE_LENGTH, sanitizeServerUrl } from './invite';
 import {
@@ -121,7 +122,7 @@ export function partySettings(): Settings {
 }
 
 export function savePartySettings(change: Partial<Settings>): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...partySettings(), ...change }));
+  safeStorageSet(localStorage, SETTINGS_KEY, JSON.stringify({ ...partySettings(), ...change }));
 }
 
 /** The server parties are made on: the custom one if set, else Ame's. */
@@ -136,10 +137,10 @@ let server: string | null = null;
 export const clock = new ServerClock();
 
 function deviceId(): string {
-  let id = localStorage.getItem('ame:deviceId');
+  let id = safeStorageGet(localStorage, 'ame:deviceId');
   if (!id) {
     id = crypto.randomUUID();
-    localStorage.setItem('ame:deviceId', id);
+    safeStorageSet(localStorage, 'ame:deviceId', id);
   }
   return id;
 }
@@ -179,7 +180,11 @@ async function errorOf(response: Response): Promise<PartyError> {
 async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(url, { ...init, headers: { 'Content-Type': 'application/json', ...init.headers } });
+    response = await fetch(url, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...init.headers },
+      signal: init.signal ?? AbortSignal.timeout(15_000),
+    });
   } catch {
     throw new PartyError('unreachable', UNREACHABLE);
   }
@@ -190,7 +195,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 function adoptMembership(base: string, membership: PartyMembership): string {
   token = membership.token;
   server = base;
-  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ code: membership.code, token, server }));
+  safeStorageSet(sessionStorage, SESSION_KEY, JSON.stringify({ code: membership.code, token, server }));
   clock.reset();
   const party = snapshotOf(membership.party);
   useParty.setState({
@@ -413,7 +418,15 @@ function connect(): void {
     const { code } = useParty.getState();
     if (id !== loopId || !code || !token || !server) return;
     useParty.setState({ connection: 'connecting' });
-    const ws = new WebSocket(`${server.replace(/^http/, 'ws')}/ws/parties/${code}`, ['ame.v1', `ame.token.${token}`]);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`${server.replace(/^http/, 'ws')}/ws/parties/${code}`, ['ame.v1', `ame.token.${token}`]);
+    } catch {
+      const wait = backoff / 2 + Math.random() * (backoff + 1);
+      backoff = Math.min(backoff * 2, 30_000);
+      timers.push(setTimeout(open, wait));
+      return;
+    }
     socket = ws;
     let opened = false;
     ws.onopen = () => {
@@ -457,7 +470,10 @@ async function checkMembership(): Promise<void> {
   const { code } = useParty.getState();
   if (!code || !token || !server) return;
   try {
-    const response = await fetch(`${server}/api/parties/${code}`, { headers: { Authorization: `Bearer ${token}` } });
+    const response = await fetch(`${server}/api/parties/${code}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
     if (response.status === 401 || response.status === 404) {
       const why = await errorOf(response);
       await leaveParty();
@@ -533,7 +549,7 @@ function onFrame(text: string): void {
       break;
     }
     case 'members': {
-      const members = ((frame.members as unknown[]) ?? []).map((m) => memberOf(m as never));
+      const members = (Array.isArray(frame.members) ? frame.members : []).map((m) => memberOf(m as never));
       const maxMembers = typeof frame.maxMembers === 'number' ? frame.maxMembers : state.maxMembers;
       // Absent on an older server: keep what's held, so an upgrade doesn't silently unlock a party.
       const hostOnlyControl = typeof frame.hostOnlyControl === 'boolean' ? frame.hostOnlyControl : state.hostOnlyControl;

@@ -3,8 +3,15 @@ import { SquareLockup } from '@/components/music/Lockups';
 import { EmptyState, LoadError, NeedsExtension, stateStyles } from '@/components/music/States';
 import type { MusicItem } from '@/data/music/types';
 import { useSpotifyPlaylists } from '@/data/spotify/queries';
+import { hasProxy, isExtensionActive } from '@/extension/transport';
 import { useExtension } from '@/extension/useExtension';
-import { openSpotifySignIn, useRefreshSpotifyAuth, useSetSpotifyConnected, useSpotifyAuth } from '@/extension/useSpotifyAuth';
+import {
+  openSpotifySignIn,
+  useRefreshSpotifyAuth,
+  useSetSpotifyConnected,
+  useSetWebSpDc,
+  useSpotifyAuth,
+} from '@/extension/useSpotifyAuth';
 import { PlainSkeleton } from '@/skeletons/PageSkeletons';
 import { seeAllGrid } from './pageStyles';
 
@@ -19,8 +26,9 @@ export default function SpotifyPage() {
   const playlists = useSpotifyPlaylists();
   const connect = useSetSpotifyConnected();
   const retry = useRefreshSpotifyAuth();
+  const setWebSpDc = useSetWebSpDc();
 
-  if (extension.state === 'missing') return <NeedsExtension what="your Spotify playlists" />;
+  if (extension.state === 'missing' && !hasProxy()) return <NeedsExtension what="your Spotify playlists" />;
   if (auth.state === 'checking') return <PlainSkeleton />;
   if (auth.state === 'unavailable') {
     return (
@@ -45,10 +53,21 @@ export default function SpotifyPage() {
           <p className={stateStyles.detail}>{detail}</p>
           <button
             className={stateStyles.button}
-            disabled={connect.isPending || retry.isPending}
-            onClick={() =>
-              !state.browserSignedIn ? openSpotifySignIn() : !state.connected ? connect.mutate(true) : retry.mutate()
-            }
+            disabled={connect.isPending || retry.isPending || setWebSpDc.isPending}
+            onClick={() => {
+              if (!state.browserSignedIn) {
+                if (isExtensionActive()) {
+                  openSpotifySignIn();
+                } else {
+                  const spDc = window.prompt('Paste your open.spotify.com sp_dc cookie value:');
+                  if (spDc?.trim()) setWebSpDc.mutate(spDc.trim());
+                }
+              } else if (!state.connected) {
+                connect.mutate(true);
+              } else {
+                retry.mutate();
+              }
+            }}
           >
             {action}
           </button>

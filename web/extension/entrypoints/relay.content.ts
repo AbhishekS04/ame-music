@@ -38,16 +38,22 @@ export default defineContentScript({
     });
 
     let port: Browser.runtime.Port | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     const connect = () => {
-      if (port || document.hidden) return;
-      port = browser.runtime.connect({ name: EVENTS_PORT });
+      if (port || document.hidden || !browser.runtime?.id) return;
+      clearTimeout(reconnectTimer);
+      try {
+        port = browser.runtime.connect({ name: EVENTS_PORT });
+      } catch {
+        return;
+      }
       port.onMessage.addListener((payload: BridgeEvent) => {
         const message: BridgeEventMessage = { channel: BRIDGE_CHANNEL, direction: 'event', payload };
         window.postMessage(message, location.origin);
       });
       port.onDisconnect.addListener(() => {
         port = null;
-        setTimeout(connect, RECONNECT_MS);
+        if (browser.runtime?.id) reconnectTimer = setTimeout(connect, RECONNECT_MS);
       });
     };
     document.addEventListener('visibilitychange', connect);

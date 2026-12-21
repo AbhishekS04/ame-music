@@ -3,6 +3,7 @@ import { fileURLToPath, URL } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv } from 'vite';
+import { devProxyPlugin } from './devProxy';
 
 // The development extension's id, pinned by its manifest `key`
 // (web/extension/dev-key/). Read at build time so the page can message it.
@@ -27,7 +28,7 @@ function requirePartyServer(mode: string): void {
 export default defineConfig(({ command, mode }) => {
   if (command === 'build') requirePartyServer(mode);
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), devProxyPlugin()],
     define: {
       DEV_EXTENSION_ID: JSON.stringify(devExtensionId()),
     },
@@ -38,6 +39,26 @@ export default defineConfig(({ command, mode }) => {
     // Emscripten glue breaks under dep pre-bundling, and the worker is a module.
     optimizeDeps: { exclude: ['essentia.js'] },
     worker: { format: 'es' },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules\/(react|react-dom|react-router|scheduler)\//,
+                priority: 20,
+              },
+              {
+                name: 'vendor-query',
+                test: /node_modules\/(@tanstack\/react-query|@tanstack\/query-core|zustand)\//,
+                priority: 15,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       // The extension's externally_connectable and DNR rules name this origin
       // exactly, so the port must not drift to 5174 when 5173 is busy.

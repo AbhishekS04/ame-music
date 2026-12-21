@@ -10,4 +10,6 @@ export const config = {
   androidAppUrl: import.meta.env.VITE_ANDROID_APP_URL || 'https://github.com/AbhishekS04/ame-music/releases/latest',
   /** Ame's Listen Together server. vite.config.ts refuses a production build without it. */
   partyServerUrl: import.meta.env.VITE_PARTY_SERVER_URL ?? '',
+  /** Backend proxy base URL for extensionless mode; defaults to partyServerUrl. */
+  proxyUrl: (import.meta.env.VITE_PROXY_URL || import.meta.env.VITE_PARTY_SERVER_URL || '').replace(/\/+$/, ''),
 } as const;

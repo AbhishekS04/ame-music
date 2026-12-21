@@ -78,13 +78,13 @@ export const PROFILE_PRESETS: Record<GlassProfile, Partial<GlassConfig>> = {
   },
   quality: {
     vibrancy: 1.4,
-    blurRadius: 3,
+    blurRadius: 4,
     lensHeight: 0.5,
     lensAmount: 0.8,
     chromaticAberration: true,
     depthEffect: false,
-    surfaceOpacity: 0.30,
-    highlightOpacity: 0.65,
+    surfaceOpacity: 0.34,
+    highlightOpacity: 0.55,
   },
 };
 
@@ -163,11 +163,11 @@ export const useGlass = create<GlassState>()((set, get) => ({
  */
 export function glassCssVars(config: GlassConfig): Record<`--${string}`, string> {
   const liquid = config.profile !== 'performance';
-  const blur = liquid ? Math.round(config.blurRadius * 6) : 0;
+  const blur = liquid ? Math.round(config.blurRadius * 3) : 0;
   const saturate = liquid ? 1 + 0.5 * config.vibrancy : 1;
-  const brightness = liquid ? 1 + 0.04 * config.vibrancy : 1;
+  const brightness = liquid ? 1 + 0.03 * config.vibrancy : 1;
   const lens = liquid ? config.lensAmount : 0;
-  const rim = liquid ? 1 + config.lensHeight * 2 : 1;
+  const rim = liquid ? 0.8 + config.lensHeight * 0.6 : 0.8;
   const highlight = liquid ? config.highlightOpacity : 0.15;
   return {
     '--glass-blur': `${blur}px`,

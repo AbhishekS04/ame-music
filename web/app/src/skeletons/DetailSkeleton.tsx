@@ -7,7 +7,7 @@ export function DetailSkeleton({ rows = 12, rowArtwork = false }: { rows?: numbe
   return (
     <div aria-busy="true" aria-label="Loading">
       <div
-        className="mx-(--body-gutter) mb-10 grid grid-cols-[auto_1fr] items-end gap-x-[34px] pt-[52px] max-sm:grid-cols-[1fr] max-sm:justify-items-center max-sm:gap-y-4 max-sm:pt-4"
+        className="mx-auto mb-10 grid w-full max-w-[1160px] grid-cols-[auto_1fr] items-end gap-x-[34px] px-(--body-gutter) pt-[52px] max-sm:grid-cols-[1fr] max-sm:justify-items-center max-sm:gap-y-4 max-sm:pt-4"
         aria-hidden="true"
       >
         <SkeletonBlock className="w-[270px] max-lg:w-[220px] max-sm:w-[min(270px,70vw)]" aspectRatio="1" radius="var(--radius-artwork-large)" />
@@ -23,7 +23,7 @@ export function DetailSkeleton({ rows = 12, rowArtwork = false }: { rows?: numbe
           </div>
         </div>
       </div>
-      <div className="mx-(--body-gutter)" aria-hidden="true">
+      <div className="mx-auto w-full max-w-[1160px] px-(--body-gutter)" aria-hidden="true">
         {Array.from({ length: rows }, (_, i) => (
           <div key={i} className={`${row} ${rowArtwork ? 'h-14 grid-cols-[52px_1fr_auto]' : 'h-[46px] grid-cols-[40px_1fr_auto]'}`}>
             {rowArtwork ? (

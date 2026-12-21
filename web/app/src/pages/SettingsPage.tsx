@@ -6,7 +6,8 @@ import { PageHeader } from '@/components/PageHeader';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { useDiscord } from '@/extension/useDiscord';
 import { useExtension } from '@/extension/useExtension';
-import { useYtAuth } from '@/extension/useYtAuth';
+import { hasProxy } from '@/extension/transport';
+import { useSetConnected, useSetProxyYtCookie, useYtAuth } from '@/extension/useYtAuth';
 import { useParty } from '@/party/useParty';
 import { useHistorySettings } from '@/playback/historyReporting';
 import { Select } from '@/components/Select';
@@ -57,6 +58,8 @@ function youtubeText(auth: ReturnType<typeof useYtAuth>): string {
 export default function SettingsPage() {
   const extension = useExtension();
   const yt = useYtAuth();
+  const setProxyYtCookie = useSetProxyYtCookie();
+  const setYtConnected = useSetConnected();
   const discord = useDiscord();
   const party = useParty();
   const autoplay = usePlayer((s) => s.autoplay);
@@ -70,6 +73,7 @@ export default function SettingsPage() {
   const { setAutoplay, setCrossfade, setAutomix, setAutomixBars, setShowNerdStats } = usePlayer.getState();
   const [lyrics, setLyrics] = useState(false);
   const present = extension.state === 'present';
+  const canUseProxy = present || hasProxy();
   const discordText =
     discord.state === 'ready' && discord.discord.connected
       ? discord.discord.enabled
@@ -88,14 +92,31 @@ export default function SettingsPage() {
           <div className={settingsUi.integration}>
             <Glyph Icon={SiYoutubemusic} color="#ffffff" ink="#ff0033" />
             <span className={settingsUi.integrationName}>YouTube Music</span>
-            <span className={settingsUi.value}>{youtubeText(yt)}</span>
+            <span className={settingsUi.value}>
+              <span>{youtubeText(yt)}</span>
+              {!present && hasProxy() && yt.state === 'ready' && (
+                <button
+                  className={settingsUi.inlineButton}
+                  onClick={() => {
+                    if (yt.auth.signedIn) {
+                      setYtConnected.mutate(false);
+                    } else {
+                      const cookie = window.prompt('Paste your music.youtube.com Cookie header (must include SAPISID):');
+                      if (cookie?.trim()) setProxyYtCookie.mutate(cookie.trim());
+                    }
+                  }}
+                >
+                  {yt.auth.signedIn ? 'Disconnect' : 'Sign In'}
+                </button>
+              )}
+            </span>
           </div>
           <div className={settingsUi.integration}>
             <Glyph Icon={SiSpotify} color="#1ed760" />
             <span className={settingsUi.integrationName}>Spotify</span>
-            {present ? <SpotifyIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
+            {canUseProxy ? <SpotifyIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
           </div>
-          {present && discord.state === 'ready' && discord.discord.available && (
+          {canUseProxy && discord.state === 'ready' && discord.discord.available && (
             <LinkRow to="/settings/discord" icon={<Glyph Icon={SiDiscord} color="#5865f2" />} title="Discord" value={discordText} />
           )}
           <LinkRow
@@ -134,7 +155,7 @@ export default function SettingsPage() {
           <div className={settingsUi.integration}>
             <Glyph Icon={SiApplemusic} color="#fa2d48" />
             <span className={settingsUi.integrationName}>Extension Access</span>
-            {present ? <AppleMusicIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
+            {canUseProxy ? <AppleMusicIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
           </div>
           <AppleMusicToggles />
         </section>
@@ -207,7 +228,7 @@ export default function SettingsPage() {
           </button>
           <div className={settingsUi.integrationPlain}>
             <span className={settingsUi.integrationName}>Lyric Sources Access</span>
-            {present ? <LyricSourcesAccess /> : <span className={settingsUi.value}>Needs the extension</span>}
+            {canUseProxy ? <LyricSourcesAccess /> : <span className={settingsUi.value}>Needs the extension</span>}
           </div>
         </section>
 

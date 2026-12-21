@@ -29,8 +29,12 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 function forbidden(url: string): Error {
-  const { origin, pathname } = new URL(url);
-  return Object.assign(new Error(`yt.fetch doesn't serve ${origin}${pathname}`), { code: 'forbidden' });
+  try {
+    const { origin, pathname } = new URL(url);
+    return Object.assign(new Error(`yt.fetch doesn't serve ${origin}${pathname}`), { code: 'forbidden' });
+  } catch {
+    return Object.assign(new Error('yt.fetch received an invalid URL'), { code: 'forbidden' });
+  }
 }
 
 /**
@@ -58,6 +62,7 @@ export async function ytFetch(request: YtFetchParams): Promise<HttpResponse> {
     headers: request.headers ?? {},
     body: body as BodyInit | undefined,
     credentials: 'omit',
+    signal: AbortSignal.timeout(20_000),
   });
   return serialise(response);
 }

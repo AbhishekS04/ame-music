@@ -6,16 +6,19 @@ interface BannerProps {
   detail: string;
   action: ReactNode;
   onDismiss?: () => void;
+  exiting?: boolean;
 }
 
 /**
  * The full-width key-colour band Apple pins under the player for signed-out
  * visitors (report §1). An invitation, not an error.
  */
-export function Banner({ title, detail, action, onDismiss }: BannerProps) {
+export function Banner({ title, detail, action, onDismiss, exiting }: BannerProps) {
   return (
     <div
-      className="relative z-(--z-web-chrome) flex min-h-[71px] items-center gap-4 bg-key-bg px-[30px] py-3 text-white max-sm:pr-4 max-sm:pl-5"
+      className={`relative z-(--z-web-chrome) flex min-h-[71px] items-center gap-4 bg-key-bg px-[30px] py-3 text-white max-sm:pr-4 max-sm:pl-5 motion-reduce:animate-none ${
+        exiting ? 'pointer-events-none animate-banner-out' : 'animate-banner-in'
+      }`}
       role="region"
       aria-label={title}
     >
@@ -26,7 +29,7 @@ export function Banner({ title, detail, action, onDismiss }: BannerProps) {
       <div className="shrink-0">{action}</div>
       {onDismiss && (
         <button
-          className="-mr-3.5 grid size-7 place-items-center rounded-full text-white opacity-85 hover:bg-[#ffffff26] hover:opacity-100"
+          className="-mr-3.5 grid size-7 place-items-center rounded-full text-white opacity-85 transition-[background-color,opacity,transform] duration-120 ease-out hover:bg-[#ffffff26] hover:opacity-100 active:scale-90"
           onClick={onDismiss}
           aria-label="Dismiss"
         >
@@ -38,4 +41,4 @@ export function Banner({ title, detail, action, onDismiss }: BannerProps) {
 }
 
 export const bannerButtonClass =
-  'inline-flex h-8 items-center whitespace-nowrap rounded-pill bg-white px-4 type-body-emphasized text-black hover:bg-[#ffffffe0]';
+  'inline-flex h-8 items-center whitespace-nowrap rounded-pill bg-white px-4 type-body-emphasized text-black transition-[background-color,transform] duration-120 ease-out hover:bg-[#ffffffe0] active:scale-95';

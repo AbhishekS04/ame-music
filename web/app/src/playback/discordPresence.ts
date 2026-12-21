@@ -1,9 +1,11 @@
 import { useEffect } from 'react';
 import type { DiscordNowPlaying } from '@ame/shared/bridge';
 import { getBridge } from '@/extension/bridge';
+import { getDiscordToken } from '@/extension/transport';
 import { useDiscord, useDiscordOptions } from '@/extension/useDiscord';
 import { sizedArtwork } from '@/lib/artwork';
 import { getAudio, usePlayer } from '@/state/player';
+import { pushWebDiscordPresence } from './discordWebGateway';
 
 /**
  * Tells the extension what's playing, for the Discord card (prompt §7.2).
@@ -47,11 +49,13 @@ export function startPublisher(): () => void {
     const { status } = usePlayer.getState();
     const options = useDiscordOptions.getState().options;
     const bridge = getBridge();
-    if (!bridge) return;
+    const hasWebToken = !bridge && Boolean(getDiscordToken());
+    if (!bridge && !hasWebToken) return;
     if (status === 'paused' || status === 'idle' || status === 'error') {
       if (sent === 'clear') return;
       sent = 'clear';
-      void bridge.call('discord.presence', { track: null, options }).catch(() => (sent = null));
+      if (bridge) void bridge.call('discord.presence', { track: null, options }).catch(() => (sent = null));
+      else pushWebDiscordPresence(null, options);
       return;
     }
     if (status !== 'playing') return; // loading or buffering: wait for the music
@@ -61,7 +65,8 @@ export function startPublisher(): () => void {
     if (!forced && sent === key) return;
     forced = false;
     sent = key;
-    void bridge.call('discord.presence', { track, options }, { timeoutMs: 30_000 }).catch(() => (sent = null));
+    if (bridge) void bridge.call('discord.presence', { track, options }, { timeoutMs: 30_000 }).catch(() => (sent = null));
+    else pushWebDiscordPresence(track, options);
   };
   // Status flips in bursts (loading → buffering → playing); answer the last one,
   // keeping any forced push from earlier in the burst.

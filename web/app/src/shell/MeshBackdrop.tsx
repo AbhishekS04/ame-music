@@ -10,8 +10,11 @@ const backdrop =
 
 const FRAME_MS = 1000 / 30;
 const FADE_MS = 1200;
+/** Soft Gaussian gradients have no high-frequency detail; 0.35x CSS pixels cuts GPU fragment work ~8x. */
+const MESH_SCALE = 0.35;
+const CELL_COUNT = GRID * GRID;
 /** Before the artwork is read, and when it can't be: a neutral dark grey. */
-const FALLBACK: Rgb[] = Array.from({ length: GRID * GRID }, () => [52, 52, 56]);
+const FALLBACK: Rgb[] = Array.from({ length: CELL_COUNT }, () => [52, 52, 56]);
 
 const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
 function useReducedMotion(): boolean {
@@ -44,26 +47,52 @@ const BLOBS = Array.from({ length: GRID * GRID }, (_, i) => {
   };
 });
 
-/** Where every blob is at [seconds]: x and y as fractions of the screen, the reach as one of its longer side. */
-function blobsAt(seconds: number): [number, number, number][] {
-  return BLOBS.map(({ x, y, phase: [px, py, pr], speed: [sx, sy, sr] }) => [
-    x + 0.16 * Math.sin(seconds * sx + px),
-    y + 0.2 * Math.cos(seconds * sy + py),
-    0.62 * (0.85 + 0.2 * Math.sin(seconds * sr + pr)),
-  ]);
+/** Writes each blob's [x, y, reach] at [seconds] into [out] without allocating. */
+function writeBlobsAt(seconds: number, out: Float32Array): void {
+  for (let i = 0; i < BLOBS.length; i += 1) {
+    const { x, y, phase: [px, py, pr], speed: [sx, sy, sr] } = BLOBS[i]!;
+    const base = i * 3;
+    out[base] = x + 0.16 * Math.sin(seconds * sx + px);
+    out[base + 1] = y + 0.2 * Math.cos(seconds * sy + py);
+    out[base + 2] = 0.62 * (0.85 + 0.2 * Math.sin(seconds * sr + pr));
+  }
+}
+
+function mixInto(from: Rgb[], to: Rgb[], k: number, out: Rgb[]): Rgb[] {
+  for (let i = 0; i < to.length; i += 1) {
+    const f = from[i]!;
+    const t = to[i]!;
+    const dst = out[i]!;
+    dst[0] = f[0] + (t[0] - f[0]) * k;
+    dst[1] = f[1] + (t[1] - f[1]) * k;
+    dst[2] = f[2] + (t[2] - f[2]) * k;
+  }
+  return out;
 }
 
 function mix(from: Rgb[], to: Rgb[], k: number): Rgb[] {
-  return to.map((c, i) => c.map((v, j) => from[i]![j]! + (v - from[i]![j]!) * k) as Rgb);
+  return to.map((c, i) => [from[i]![0] + (c[0] - from[i]![0]) * k, from[i]![1] + (c[1] - from[i]![1]) * k, from[i]![2] + (c[2] - from[i]![2]) * k]);
 }
 
-function average(cells: Rgb[]): Rgb {
-  const sum = cells.reduce<Rgb>((a, c) => [a[0] + c[0], a[1] + c[1], a[2] + c[2]], [0, 0, 0]);
-  return sum.map((v) => v / cells.length) as Rgb;
+function averageInto(cells: Rgb[], out: Rgb): Rgb {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  for (let i = 0; i < cells.length; i += 1) {
+    const c = cells[i]!;
+    r += c[0];
+    g += c[1];
+    b += c[2];
+  }
+  const n = cells.length || 1;
+  out[0] = r / n;
+  out[1] = g / n;
+  out[2] = b / n;
+  return out;
 }
 
 interface Renderer {
-  draw: (cells: Rgb[], seconds: number) => void;
+  draw: (cells: Rgb[], seconds: number, cssWidth: number, cssHeight: number) => void;
   dispose: () => void;
 }
 
@@ -73,14 +102,17 @@ interface Renderer {
  * a clean mid-tone, not a muddy one), then a triangular dither of under one
  * 8-bit step that changes every frame. That last part is what keeps smooth
  * dark gradients from banding without the visible grain a fixed texture gives.
+ *
+ * uBase and uCol are uploaded in linear light (pow 2.2 precomputed on CPU)
+ * to avoid 17 pow() calls per pixel in the fragment shader.
  */
 const VERTEX = `attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }`;
 const FRAGMENT = `
 precision highp float;
 uniform vec2 uRes;
 uniform vec3 uBase;
-uniform vec3 uCol[${GRID * GRID}];
-uniform vec3 uBlob[${GRID * GRID}];
+uniform vec3 uCol[${CELL_COUNT}];
+uniform vec3 uBlob[${CELL_COUNT}];
 uniform float uFrame;
 
 float hash(vec2 p) {
@@ -92,12 +124,12 @@ float hash(vec2 p) {
 void main() {
   vec2 px = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
   float side = max(uRes.x, uRes.y);
-  vec3 sum = pow(uBase, vec3(2.2)) * 0.35;
+  vec3 sum = uBase * 0.35;
   float weight = 0.35;
-  for (int i = 0; i < ${GRID * GRID}; i++) {
+  for (int i = 0; i < ${CELL_COUNT}; i++) {
     float d = distance(px, uBlob[i].xy * uRes) / (uBlob[i].z * side);
     float w = exp(-4.0 * d * d);
-    sum += pow(uCol[i], vec3(2.2)) * w;
+    sum += uCol[i] * w;
     weight += w;
   }
   vec3 color = pow(sum / weight, vec3(1.0 / 2.2));
@@ -133,23 +165,41 @@ function webglRenderer(canvas: HTMLCanvasElement): Renderer | null {
 
   const at = (name: string) => gl.getUniformLocation(program, name);
   const [uRes, uBase, uCol, uBlob, uFrame] = ['uRes', 'uBase', 'uCol', 'uBlob', 'uFrame'].map(at);
+  const uBaseBuf = new Float32Array(3);
+  const uColBuf = new Float32Array(CELL_COUNT * 3);
+  const uBlobBuf = new Float32Array(CELL_COUNT * 3);
+  const avgScratch: Rgb = [0, 0, 0];
   let frame = 0;
 
   return {
-    draw(cells, seconds) {
-      // One device pixel per CSS pixel at most: the mesh has no detail a denser canvas would show.
-      const scale = Math.min(window.devicePixelRatio || 1, 1);
-      const width = Math.max(1, Math.round(canvas.clientWidth * scale));
-      const height = Math.max(1, Math.round(canvas.clientHeight * scale));
+    draw(cells, seconds, cssWidth, cssHeight) {
+      const width = Math.max(1, Math.round(cssWidth * MESH_SCALE));
+      const height = Math.max(1, Math.round(cssHeight * MESH_SCALE));
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
       }
       gl.viewport(0, 0, width, height);
       gl.uniform2f(uRes!, width, height);
-      gl.uniform3fv(uBase!, average(cells).map((v) => v / 255));
-      gl.uniform3fv(uCol!, cells.flatMap((c) => c.map((v) => v / 255)));
-      gl.uniform3fv(uBlob!, blobsAt(seconds).flat());
+
+      averageInto(cells, avgScratch);
+      uBaseBuf[0] = Math.pow(avgScratch[0] / 255, 2.2);
+      uBaseBuf[1] = Math.pow(avgScratch[1] / 255, 2.2);
+      uBaseBuf[2] = Math.pow(avgScratch[2] / 255, 2.2);
+      gl.uniform3fv(uBase!, uBaseBuf);
+
+      for (let i = 0; i < cells.length; i += 1) {
+        const c = cells[i]!;
+        const base = i * 3;
+        uColBuf[base] = Math.pow(c[0] / 255, 2.2);
+        uColBuf[base + 1] = Math.pow(c[1] / 255, 2.2);
+        uColBuf[base + 2] = Math.pow(c[2] / 255, 2.2);
+      }
+      gl.uniform3fv(uCol!, uColBuf);
+
+      writeBlobsAt(seconds, uBlobBuf);
+      gl.uniform3fv(uBlob!, uBlobBuf);
+
       gl.uniform1f(uFrame!, (frame = (frame + 1) % 1024));
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
@@ -174,14 +224,18 @@ function canvasRenderer(canvas: HTMLCanvasElement): Renderer | null {
   if (!context) return null;
   canvas.width = SMALL_WIDTH;
   canvas.height = SMALL_HEIGHT;
+  const blobBuf = new Float32Array(CELL_COUNT * 3);
+  const avgScratch: Rgb = [0, 0, 0];
   return {
     draw(cells, seconds) {
-      context.fillStyle = css(average(cells), 1);
+      context.fillStyle = css(averageInto(cells, avgScratch), 1);
       context.fillRect(0, 0, SMALL_WIDTH, SMALL_HEIGHT);
       const side = Math.max(SMALL_WIDTH, SMALL_HEIGHT);
-      blobsAt(seconds).forEach(([bx, by, reach], i) => {
-        const x = bx * SMALL_WIDTH;
-        const y = by * SMALL_HEIGHT;
+      writeBlobsAt(seconds, blobBuf);
+      for (let i = 0; i < cells.length; i += 1) {
+        const x = blobBuf[i * 3]! * SMALL_WIDTH;
+        const y = blobBuf[i * 3 + 1]! * SMALL_HEIGHT;
+        const reach = blobBuf[i * 3 + 2]!;
         const color = cells[i]!;
         const gradient = context.createRadialGradient(x, y, 0, x, y, reach * side);
         gradient.addColorStop(0, css(color, 0.9));
@@ -189,7 +243,7 @@ function canvasRenderer(canvas: HTMLCanvasElement): Renderer | null {
         gradient.addColorStop(1, css(color, 0));
         context.fillStyle = gradient;
         context.fillRect(0, 0, SMALL_WIDTH, SMALL_HEIGHT);
-      });
+      }
     },
     dispose() {},
   };
@@ -210,6 +264,12 @@ export function MeshBackdrop({ artworkUrl, playing }: { artworkUrl: string | nul
   const [fallback, setFallback] = useState(false);
   // Kept outside React: the frame loop reads and writes these.
   const state = useRef({ from: FALLBACK, to: FALLBACK, fadeStart: -Infinity, seconds: 0, wake: () => {} });
+  const animateRef = useRef(animate);
+  animateRef.current = animate;
+
+  useEffect(() => {
+    if (animate) state.current.wake();
+  }, [animate]);
 
   useEffect(() => {
     if (!artworkUrl) return;
@@ -243,20 +303,24 @@ export function MeshBackdrop({ artworkUrl, playing }: { artworkUrl: string | nul
       return;
     }
     const s = state.current;
+    const mixScratch: Rgb[] = Array.from({ length: CELL_COUNT }, () => [0, 0, 0]);
+    let cssWidth = el.clientWidth || 1;
+    let cssHeight = el.clientHeight || 1;
     let frame = 0;
     let last = performance.now();
     let drawn = -Infinity;
     const tick = (now: number) => {
       frame = 0;
-      if (animate) s.seconds += Math.min(now - last, 100) / 1000;
+      const liveAnimate = animateRef.current;
+      if (liveAnimate) s.seconds += Math.min(now - last, 100) / 1000;
       last = now;
       const fade = Math.min(1, (now - s.fadeStart) / FADE_MS);
       if (now - drawn >= FRAME_MS - 1) {
         drawn = now;
         // Ease out, so the old colours let go quickly and the new ones settle.
-        renderer.draw(fade < 1 ? mix(s.from, s.to, 1 - (1 - fade) ** 3) : s.to, s.seconds);
+        renderer.draw(fade < 1 ? mixInto(s.from, s.to, 1 - (1 - fade) ** 3, mixScratch) : s.to, s.seconds, cssWidth, cssHeight);
       }
-      if (animate || fade < 1) frame = requestAnimationFrame(tick);
+      if (liveAnimate || fade < 1) frame = requestAnimationFrame(tick);
     };
     s.wake = () => {
       if (!frame) {
@@ -265,7 +329,17 @@ export function MeshBackdrop({ artworkUrl, playing }: { artworkUrl: string | nul
       }
     };
     // A paused mesh still has to follow the window's size.
-    const resized = new ResizeObserver(() => s.wake());
+    const resized = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        cssWidth = rect.width || 1;
+        cssHeight = rect.height || 1;
+      } else {
+        cssWidth = el.clientWidth || 1;
+        cssHeight = el.clientHeight || 1;
+      }
+      s.wake();
+    });
     resized.observe(el);
     const lost = (e: Event) => {
       e.preventDefault();
@@ -280,7 +354,7 @@ export function MeshBackdrop({ artworkUrl, playing }: { artworkUrl: string | nul
       renderer.dispose();
       s.wake = () => {};
     };
-  }, [animate, generation, fallback]);
+  }, [generation, fallback]);
 
   return (
     <div className={backdrop} aria-hidden="true" data-fallback={fallback || undefined}>

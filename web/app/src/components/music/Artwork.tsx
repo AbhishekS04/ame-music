@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { sizedArtwork } from '@/lib/artwork';
 
 interface ArtworkProps {
@@ -25,6 +25,19 @@ export function Artwork({ src, displayWidth, aspect = 1, radius, className, eage
   // googleusercontent answers bursts with 429 (lib/artwork.ts). A failed load
   // is retried once after a pause, then falls back to YouTube's own URL.
   const [attempt, setAttempt] = useState(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setLoaded(false);
+    setAttempt(0);
+    return () => {
+      if (retryTimer.current !== null) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+    };
+  }, [src]);
+
   const sized = src ? sizedArtwork(src, displayWidth, aspect) : null;
   const url = attempt >= 2 || sized === src ? src : sized;
   return (
@@ -47,8 +60,14 @@ export function Artwork({ src, displayWidth, aspect = 1, radius, className, eage
           draggable={false}
           onLoad={() => setLoaded(true)}
           onError={() => {
-            if (attempt === 0) setTimeout(() => setAttempt(1), 1500);
-            else if (attempt === 1 && url !== src) setAttempt(2);
+            if (attempt === 0 && retryTimer.current === null) {
+              retryTimer.current = setTimeout(() => {
+                retryTimer.current = null;
+                setAttempt(1);
+              }, 1500);
+            } else if (attempt === 1 && url !== src) {
+              setAttempt(2);
+            }
           }}
         />
       )}

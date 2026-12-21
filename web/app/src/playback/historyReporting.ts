@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { DetectedExtension } from '@ame/shared/bridge';
 import { getBridge } from '@/extension/bridge';
+import { getYtSessionCookie, hasProxy, proxyYtUrl } from '@/extension/transport';
 import { extensionQueryKey } from '@/extension/useExtension';
 import { ensureYtAuth } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
@@ -62,7 +63,8 @@ const newCpn = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) 
 
 function extensionSupportsStats(): boolean {
   const detected = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
-  return !!detected?.info.capabilities.includes('yt.stats');
+  if (detected?.info.capabilities.includes('yt.stats')) return true;
+  return !getBridge() && hasProxy() && Boolean(getYtSessionCookie());
 }
 
 type Raw = Record<string, unknown>;
@@ -127,15 +129,23 @@ async function statsUrl(base: string, cpn: string, extra: Record<string, string>
 
 async function ping(url: string): Promise<number> {
   const bridge = getBridge();
-  if (!bridge) throw new Error('no extension');
   const yt = await getSignedInnertube();
   const visitor = yt.session.context.client.visitorData;
-  const response = await bridge.call('yt.fetch', {
-    url,
-    method: 'GET',
-    headers: visitor ? { 'X-Goog-Visitor-Id': visitor } : {},
-    auth: true,
-  });
+  if (bridge) {
+    const response = await bridge.call('yt.fetch', {
+      url,
+      method: 'GET',
+      headers: visitor ? { 'X-Goog-Visitor-Id': visitor } : {},
+      auth: true,
+    });
+    if (response.status >= 400) throw new Error(`HTTP ${response.status}`);
+    return response.status;
+  }
+  const cookie = getYtSessionCookie();
+  if (!hasProxy() || !cookie) throw new Error('no extension or proxy session');
+  const headers: Record<string, string> = { 'X-Ame-Yt-Cookie': cookie };
+  if (visitor) headers['X-Goog-Visitor-Id'] = visitor;
+  const response = await fetch(proxyYtUrl(url), { method: 'GET', headers });
   if (response.status >= 400) throw new Error(`HTTP ${response.status}`);
   return response.status;
 }

@@ -9,8 +9,10 @@ import {
 import { useEffect, useState } from 'react';
 import type { DetectedExtension } from '@ame/shared/bridge';
 import { extensionQueryKey, useExtension } from '@/extension/useExtension';
+import { hasProxy } from '@/extension/transport';
 import { useYtAuth, ytAuthSnapshot } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
+import { safeDecodeURIComponent } from '@/lib/safe';
 import {
   addToPlaylist,
   fetchAlbum,
@@ -85,12 +87,13 @@ export const playlistQuery = (id: string) =>
     staleTime: STALE,
   });
 
-/** True once the extension has answered; queries wait on it. */
+/** True once the extension has answered (or the backend proxy is configured); queries wait on it. */
 export function useYouTubeReady(): { ready: boolean; missing: boolean } {
   const extension = useExtension();
+  const proxy = hasProxy();
   return {
-    ready: extension.state === 'present' && extension.extension.info.capabilities.includes('yt'),
-    missing: extension.state === 'missing',
+    ready: (extension.state === 'present' && extension.extension.info.capabilities.includes('yt')) || proxy,
+    missing: extension.state === 'missing' && !proxy,
   };
 }
 
@@ -102,9 +105,9 @@ export function useArtist(id: string) {
   const { ready } = useYouTubeReady();
   return useQuery({ ...artistQuery(id), enabled: ready });
 }
-export function useExplore() {
+export function useExplore(enabled = true) {
   const { ready } = useYouTubeReady();
-  return useQuery({ ...exploreQuery(), enabled: ready });
+  return useQuery({ ...exploreQuery(), enabled: ready && enabled });
 }
 export function useCategories() {
   const { ready } = useYouTubeReady();
@@ -147,14 +150,14 @@ export function useSuggestions(input: string) {
 /** Warms the first query of a page, for links' hover/focus prefetch (prompt §3). */
 export function prefetchPageData(pathname: string): void {
   const detected = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
-  if (!detected?.info.capabilities.includes('yt')) return;
+  if (!detected?.info.capabilities.includes('yt') && !hasProxy()) return;
   const [, kind, id] = pathname.split('/');
   if (!id) {
     if (kind === 'home') void queryClient.prefetchInfiniteQuery(homeQuery());
     if (kind === 'new') void queryClient.prefetchQuery(exploreQuery());
     return;
   }
-  const decoded = decodeURIComponent(id);
+  const decoded = safeDecodeURIComponent(id);
   if (kind === 'album') void queryClient.prefetchQuery(albumQuery(decoded));
   else if (kind === 'artist') void queryClient.prefetchQuery(artistQuery(decoded));
   else if (kind === 'playlist') void queryClient.prefetchInfiniteQuery(playlistQuery(decoded));

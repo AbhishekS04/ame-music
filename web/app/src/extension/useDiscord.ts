@@ -4,6 +4,12 @@ import type { DetectedExtension, DiscordPresenceOptions, DiscordState } from '@a
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { queryClient } from '@/lib/queryClient';
+import {
+  getWebDiscordState,
+  setWebDiscordEnabled,
+  setWebDiscordToken,
+  subscribeWebDiscord,
+} from '@/playback/discordWebGateway';
 import { extensionQueryKey, useExtension } from './useExtension';
 
 /**
@@ -30,7 +36,11 @@ export function discordSnapshot(): DiscordState {
 
 async function readState(): Promise<DiscordState> {
   const extension = detected();
-  if (!extension || !supported(extension)) return UNAVAILABLE;
+  if (!extension || !supported(extension)) {
+    const state = getWebDiscordState();
+    adopt(state);
+    return state;
+  }
   const state = await extension.bridge.call('discord.state', {});
   adopt(state);
   return state;
@@ -42,18 +52,25 @@ export function useDiscord(): DiscordStatus {
   const extension = useExtension();
   const present = extension.state === 'present' ? extension.extension : null;
   const enabled = supported(present);
-  const query = useQuery({ queryKey: discordQueryKey, queryFn: readState, enabled, staleTime: 30_000, refetchOnWindowFocus: true });
+  const query = useQuery({
+    queryKey: discordQueryKey,
+    queryFn: readState,
+    enabled: extension.state !== 'checking',
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
+  });
 
   useEffect(() => {
-    if (!present || !enabled) return;
-    return present.bridge.subscribe((event) => {
-      if (event.event === 'discord.state') adopt(event.data);
-    });
+    if (present && enabled) {
+      return present.bridge.subscribe((event) => {
+        if (event.event === 'discord.state') adopt(event.data);
+      });
+    }
+    return subscribeWebDiscord(adopt);
   }, [present, enabled]);
 
-  if (extension.state === 'checking' || (enabled && query.isPending)) return { state: 'checking' };
-  if (!enabled) return { state: 'unavailable' };
-  return { state: 'ready', discord: query.data ?? UNAVAILABLE };
+  if (extension.state === 'checking' || query.isPending) return { state: 'checking' };
+  return { state: 'ready', discord: query.data ?? getWebDiscordState() };
 }
 
 function bridgeCall() {
@@ -67,11 +84,32 @@ export function useDiscordConnect() {
 }
 
 export function useDiscordDisconnect() {
-  return useMutation({ mutationFn: () => bridgeCall().call('discord.disconnect', {}), onSuccess: adopt });
+  return useMutation({
+    mutationFn: async () => {
+      const extension = detected();
+      if (!extension) return setWebDiscordToken(null);
+      return extension.bridge.call('discord.disconnect', {});
+    },
+    onSuccess: adopt,
+  });
 }
 
 export function useDiscordEnabled() {
-  return useMutation({ mutationFn: (on: boolean) => bridgeCall().call('discord.setEnabled', { enabled: on }), onSuccess: adopt });
+  return useMutation({
+    mutationFn: async (on: boolean) => {
+      const extension = detected();
+      if (!extension) return setWebDiscordEnabled(on);
+      return extension.bridge.call('discord.setEnabled', { enabled: on });
+    },
+    onSuccess: adopt,
+  });
+}
+
+export function useSetWebDiscordToken() {
+  return useMutation({
+    mutationFn: async (token: string | null) => setWebDiscordToken(token),
+    onSuccess: adopt,
+  });
 }
 
 // ---- How the card reads --------------------------------------------------------

@@ -1,0 +1,6 @@
+name = "ame-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://amemusic.vercel.app,http://localhost:5173"

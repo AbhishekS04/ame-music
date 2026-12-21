@@ -10,7 +10,7 @@ import { playList } from './play';
 
 // Arrow buttons (report §2): 28×52 glass pills, only ≥1000px, shown on shelf hover.
 const arrow =
-  'absolute top-1/2 z-3 hidden h-13 w-7 -translate-y-1/2 place-items-center rounded-pill bg-thin-material text-secondary opacity-0 transition-[opacity,background-color,color] duration-(--duration-arrow) ease-linear [backdrop-filter:saturate(180%)_blur(60px)] hover:text-primary disabled:pointer-events-none lg:grid lg:enabled:group-hover/shelf:opacity-100';
+  'absolute top-1/2 z-3 hidden h-13 w-7 -translate-y-1/2 scale-95 place-items-center rounded-pill bg-thin-material text-secondary opacity-0 transition-[opacity,transform,background-color,color] duration-(--duration-arrow) ease-out [backdrop-filter:saturate(180%)_blur(60px)] hover:text-primary active:scale-90 disabled:pointer-events-none lg:grid lg:enabled:group-hover/shelf:scale-100 lg:enabled:group-hover/shelf:opacity-100';
 
 function renderItem(shelf: Shelf, item: MusicItem): ReactNode {
   switch (shelf.layout) {
@@ -89,7 +89,7 @@ function ShelfTitle({ title, to }: { title: string; to?: string | null }) {
         {to ? (
           <PrefetchLink to={to} className="group/title inline-flex items-center gap-0.5">
             {title}
-            <ChevronRight size={18} strokeWidth={2.6} className="text-secondary group-hover/title:text-primary" />
+            <ChevronRight size={18} strokeWidth={2.6} className="text-secondary transition-transform duration-150 ease-out group-hover/title:translate-x-0.5 group-hover/title:text-primary" />
           </PrefetchLink>
         ) : (
           title

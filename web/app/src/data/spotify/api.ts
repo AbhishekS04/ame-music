@@ -3,6 +3,14 @@ import { best, type MatchCandidate } from '@/data/match/trackMatcher';
 import { searchSongs } from '@/data/music/api';
 import type { Track } from '@/data/music/types';
 import { getBridge } from '@/extension/bridge';
+import { hasProxy } from '@/extension/transport';
+import {
+  webSpotifyCanvas,
+  webSpotifyPlaylistInfo,
+  webSpotifyPlaylists,
+  webSpotifySearchTracks,
+  webSpotifyTracks,
+} from './webSpotify';
 
 /**
  * Spotify through the extension (prompt §7.1): the library, a playlist's
@@ -12,17 +20,18 @@ import { getBridge } from '@/extension/bridge';
 
 export const LIKED_ID = 'liked';
 
-function bridge() {
-  const b = getBridge();
-  if (!b) throw new Error('The Ame extension is not installed');
-  return b;
-}
-
 /** Every playlist in the library, Liked Songs first, however many pages it takes. */
 export async function fetchSpotifyPlaylists(): Promise<SpotifyPlaylist[]> {
+  const b = getBridge();
   const out: SpotifyPlaylist[] = [];
   for (let offset = 0; ; ) {
-    const page = await bridge().call('spotify.playlists', { offset }, { timeoutMs: 30_000 });
+    const page = b
+      ? await b.call('spotify.playlists', { offset }, { timeoutMs: 30_000 })
+      : hasProxy()
+        ? await webSpotifyPlaylists(offset)
+        : (() => {
+            throw new Error('The Ame extension or backend proxy is not configured');
+          })();
     out.push(...page.items);
     offset += page.raw;
     if (page.raw === 0 || offset >= page.total) break;
@@ -31,14 +40,24 @@ export async function fetchSpotifyPlaylists(): Promise<SpotifyPlaylist[]> {
 }
 
 export function fetchSpotifyPlaylistInfo(playlistId: string) {
-  return bridge().call('spotify.playlist', { playlistId }, { timeoutMs: 30_000 });
+  const b = getBridge();
+  if (b) return b.call('spotify.playlist', { playlistId }, { timeoutMs: 30_000 });
+  if (hasProxy()) return webSpotifyPlaylistInfo(playlistId);
+  return Promise.reject(new Error('The Ame extension or backend proxy is not configured'));
 }
 
 /** Every track of a playlist; [onPage] gets the running list after each page, so a long one fills in. */
 export async function fetchSpotifyTracks(playlistId: string, onPage: (soFar: SpotifyTrack[], total: number) => void): Promise<SpotifyTrack[]> {
+  const b = getBridge();
   const out: SpotifyTrack[] = [];
   for (let offset = 0; ; ) {
-    const page = await bridge().call('spotify.tracks', { playlistId, offset }, { timeoutMs: 30_000 });
+    const page = b
+      ? await b.call('spotify.tracks', { playlistId, offset }, { timeoutMs: 30_000 })
+      : hasProxy()
+        ? await webSpotifyTracks(playlistId, offset)
+        : (() => {
+            throw new Error('The Ame extension or backend proxy is not configured');
+          })();
     out.push(...page.items);
     offset += page.raw;
     onPage([...out], page.total);
@@ -108,7 +127,12 @@ const canvases = new Map<string, string | null>();
  */
 export async function fetchCanvas(track: { videoId: string; title: string; artist: string; durationSec: number }): Promise<string | null> {
   if (canvases.has(track.videoId)) return canvases.get(track.videoId)!;
-  const hits = await bridge().call('spotify.searchTracks', { query: `${track.title} ${track.artist}` }, { timeoutMs: 20_000 });
+  const b = getBridge();
+  const hits = b
+    ? await b.call('spotify.searchTracks', { query: `${track.title} ${track.artist}` }, { timeoutMs: 20_000 })
+    : hasProxy()
+      ? await webSpotifySearchTracks(`${track.title} ${track.artist}`)
+      : [];
   const pick = best(
     hits.map((h) => ({
       title: h.title,
@@ -119,7 +143,13 @@ export async function fetchCanvas(track: { videoId: string; title: string; artis
     })),
     { title: track.title, artist: track.artist, durationSec: track.durationSec > 0 ? Math.round(track.durationSec) : null },
   );
-  const url = pick ? (await bridge().call('spotify.canvas', { trackId: pick.id }, { timeoutMs: 20_000 })).url : null;
+  const url = pick
+    ? b
+      ? (await b.call('spotify.canvas', { trackId: pick.id }, { timeoutMs: 20_000 })).url
+      : hasProxy()
+        ? await webSpotifyCanvas(pick.id)
+        : null
+    : null;
   canvases.set(track.videoId, url);
   if (canvases.size > 200) canvases.delete(canvases.keys().next().value!);
   return url;

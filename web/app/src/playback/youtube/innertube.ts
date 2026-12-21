@@ -1,5 +1,14 @@
 import type { Innertube, Types } from 'youtubei.js/web';
 import { getBridge } from '@/extension/bridge';
+import {
+  getYtSessionCookie,
+  hasProxy,
+  hasSapisidCookie,
+  isGooglevideoUrl,
+  isYouTubeProxyableUrl,
+  proxyMediaUrl,
+  proxyYtUrl,
+} from '@/extension/transport';
 import { ensureYtAuth, identityOf, noteMusicIdentity } from '@/extension/useYtAuth';
 import { trackLog } from '../trackLog';
 
@@ -46,6 +55,12 @@ export function getSignedInnertube(): Promise<Innertube> {
 
 /** The instance browse requests should use: signed in when the user is, anonymous otherwise. */
 export async function getMusicClient(): Promise<Innertube> {
+  if (!getBridge() && hasProxy()) {
+    const cookie = getYtSessionCookie();
+    const signed = Boolean(cookie && hasSapisidCookie(cookie));
+    noteMusicIdentity(signed ? 'proxy' : 'anonymous');
+    return signed ? getSignedInnertube() : getInnertube();
+  }
   const auth = await ensureYtAuth().catch(() => null);
   // A failed auth read browses anonymously, and says so, so the answer that
   // does come later reloads what was read meanwhile (useYtAuth.adopt).
@@ -57,6 +72,13 @@ const YOUTUBE_HOSTS = new Set(['music.youtube.com', 'www.youtube.com', 'youtube.
 
 /** Headers a page may send without triggering a CORS preflight. */
 const SAFELISTED = new Set(['accept', 'accept-language', 'content-language']);
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function withTimeoutSignal(signal?: AbortSignal | null): AbortSignal {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  if (!signal) return timeout;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal;
+}
 
 /**
  * youtubei answers CORS preflights with 400 (measured; web/fixtures/README.md),
@@ -69,6 +91,32 @@ const SAFELISTED = new Set(['accept', 'accept-language', 'content-language']);
 async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : null;
   const url = new URL(request ? request.url : input.toString());
+
+  if (!getBridge() && hasProxy()) {
+    const targetUrl = url.toString();
+    if (isGooglevideoUrl(targetUrl)) {
+      return fetch(proxyMediaUrl(targetUrl), init);
+    }
+    if (isYouTubeProxyableUrl(targetUrl)) {
+      const method = init?.method ?? request?.method ?? 'GET';
+      const source = new Headers(init?.headers ?? request?.headers);
+      const headers = new Headers();
+      for (const h of ['content-type', 'accept', 'accept-language', 'x-youtube-client-name', 'x-youtube-client-version', 'x-goog-visitor-id']) {
+        const val = source.get(h);
+        if (val) headers.set(h, val);
+      }
+      let body: BodyInit | null | undefined = init?.body;
+      if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+        body = await request.text();
+      }
+      return fetch(proxyYtUrl(targetUrl), {
+        method,
+        headers,
+        body: body ?? null,
+        signal: withTimeoutSignal(init?.signal ?? request?.signal),
+      });
+    }
+  }
 
   if (!YOUTUBE_HOSTS.has(url.hostname) || url.pathname.startsWith('/api/jnn/')) {
     return fetch(input, init);
@@ -91,7 +139,7 @@ async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit):
     method,
     headers,
     body: body ?? null,
-    signal: init?.signal ?? request?.signal ?? null,
+    signal: withTimeoutSignal(init?.signal ?? request?.signal),
     // Anonymous: the user's YouTube cookies never ride along on page requests.
     credentials: 'omit',
   });
@@ -112,7 +160,27 @@ async function signedFetch(input: RequestInfo | URL, init?: RequestInit): Promis
   if (!isInnertubeCall(url)) return simpleRequestFetch(input, init);
 
   const bridge = getBridge();
-  if (!bridge) throw new Error('Signed-in requests need the Ame extension');
+  if (!bridge) {
+    const cookie = getYtSessionCookie();
+    if (!hasProxy() || !cookie) throw new Error('Signed-in requests need the Ame extension or imported YouTube session');
+    const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';
+    const headers = new Headers();
+    const source = new Headers(init?.headers ?? request?.headers);
+    for (const h of ['content-type', 'accept', 'accept-language', 'x-youtube-client-name', 'x-youtube-client-version', 'x-goog-visitor-id']) {
+      const val = source.get(h);
+      if (val) headers.set(h, val);
+    }
+    headers.set('X-Ame-Yt-Cookie', cookie);
+    let body = init?.body ?? undefined;
+    if (body === undefined && request && method !== 'GET') body = await request.text();
+    if (body != null && typeof body !== 'string') body = await new Response(body).text();
+    return fetch(proxyYtUrl(url.toString()), {
+      method,
+      headers,
+      body: typeof body === 'string' ? body : null,
+      signal: withTimeoutSignal(init?.signal ?? request?.signal),
+    });
+  }
   const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';
   const headers: Record<string, string> = {};
   new Headers(init?.headers ?? request?.headers).forEach((value, key) => (headers[key] = value));

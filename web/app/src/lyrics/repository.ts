@@ -44,6 +44,7 @@ export type SourceState = 'pending' | 'found' | 'missing';
 
 const IDENTIFY_TIMEOUT_MS = 2500;
 const CACHE_TTL_MS = 12 * 60 * 60_000;
+const CACHE_MAX = 150;
 
 /** The recording behind a video id, once something worked it out (bounded, memory only). */
 const isrcs = new Map<string, string>();
@@ -90,7 +91,14 @@ export async function lookupLyrics(track: LyricsTrack, { only, onSource }: Looku
   // preferSyllables picks a different winner from the same answers, so it is part of the key.
   const key = `${track.videoId}|${track.durationMs}|${track.title}|${track.artist}|${only ?? ''}|${sequence.join(',')}|${preferSyllables}`;
   const cached = cache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.result;
+  if (cached) {
+    if (Date.now() - cached.at < CACHE_TTL_MS) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached.result;
+    }
+    cache.delete(key);
+  }
 
   const query: providers.LyricsQuery = {
     videoId: track.videoId,
@@ -189,6 +197,8 @@ export async function lookupLyrics(track: LyricsTrack, { only, onSource }: Looku
     else plain ??= found;
   }
   winner ??= lineSynced ?? plain;
+  cache.delete(key);
   cache.set(key, { at: Date.now(), result: winner });
+  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
   return winner;
 }

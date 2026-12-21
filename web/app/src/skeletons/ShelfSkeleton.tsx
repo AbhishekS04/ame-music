@@ -60,11 +60,11 @@ function Item({ kind, index = 0 }: { kind: ShelfKind; index?: number }) {
       const w1 = [72, 60, 80, 65, 76, 58, 84, 68][index % 8];
       const w2 = [42, 50, 36, 46, 38, 52, 44, 34][index % 8];
       return (
-        <div className="grid h-[55px] grid-cols-[40px_1fr] items-center gap-x-3 py-[7.5px] pr-3.5 pl-0">
-          <SkeletonBlock width={40} height={40} radius="var(--radius-artwork-small)" />
+        <div className="grid h-[60px] grid-cols-[48px_1fr] items-center gap-x-3 py-1 pr-2 pl-0">
+          <SkeletonBlock width={48} height={48} radius={7} />
           <div className={trackText}>
-            <SkeletonLine lineHeight={16} fontSize={13} width={`${w1}%`} />
-            <SkeletonLine lineHeight={15} fontSize={12} width={`${w2}%`} />
+            <SkeletonLine lineHeight={19} fontSize={15} width={`${w1}%`} />
+            <SkeletonLine lineHeight={16} fontSize={13} width={`${w2}%`} />
           </div>
         </div>
       );
